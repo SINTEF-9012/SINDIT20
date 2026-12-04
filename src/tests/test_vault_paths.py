@@ -368,24 +368,45 @@ def test_file_vault_listing_returns_only_own_paths(fs):
 
 def test_file_vault_listing_is_not_broken_by_a_concurrent_store(fs):
     """The listing route runs in a worker thread while a store can run on the
-    event loop: a store waits until the listing has its snapshot."""
+    event loop: a store waits until the listing has its snapshot.
+
+    The listing pauses after its first key until the writer is trying to take
+    the vault's lock; without that handshake (no lock, or the writer never
+    got there) the test fails instead of passing without concurrency."""
     alice = fs.get_vault("alice")
     alice.storeSecret("a", "1")
     alice.storeSecret("b", "2")
-    listing, stored = threading.Event(), threading.Event()
+    paused, writer_waits, stored = (threading.Event() for _ in range(3))
+    seen = {}
+
+    class SignallingLock:
+        """The vault's lock; tells when the writer thread tries to take it."""
+
+        def __init__(self, lock):
+            self._lock = lock
+
+        def __enter__(self):
+            if threading.current_thread() is writer:
+                writer_waits.set()
+            return self._lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self._lock.__exit__(*exc)
 
     class PausingKeys(dict):
         def __iter__(self):
             for index, key in enumerate(super().__iter__()):
                 yield key
                 if index == 0:
-                    listing.set()
-                    stored.wait(1)
+                    paused.set()
+                    seen["handshake"] = writer_waits.wait(5)
+                    seen["stored while listing"] = stored.is_set()
 
+    alice._lock = SignallingLock(getattr(alice, "_lock", threading.Lock()))
     alice.configs._properties = PausingKeys(alice.configs._properties)
 
     def store():
-        listing.wait(5)
+        paused.wait(5)
         alice.storeSecret("c", "3")
         stored.set()
 
@@ -395,6 +416,8 @@ def test_file_vault_listing_is_not_broken_by_a_concurrent_store(fs):
         assert alice.listSecretPaths() == ["a", "b"]
     finally:
         writer.join(5)
+    assert seen == {"handshake": True, "stored while listing": False}
+    assert stored.is_set()
     assert alice.listSecretPaths() == ["a", "b", "c"]
 
 
