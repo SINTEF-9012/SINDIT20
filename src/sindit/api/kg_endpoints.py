@@ -29,6 +29,10 @@ from sindit.knowledge_graph.graph_model import (
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.util.log import logger
+from sindit.connectors.streaming_path import (
+    InvalidStreamingPath,
+    check_streaming_paths,
+)
 
 from sindit.api.api import app
 
@@ -200,6 +204,7 @@ async def create_sindit_kg(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         return {"result": result}
@@ -222,6 +227,7 @@ async def create_asset(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         return {"result": result}
@@ -248,6 +254,7 @@ async def create_connection(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -278,6 +285,7 @@ async def create_asset_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -306,6 +314,7 @@ async def create_database_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -317,6 +326,17 @@ async def create_database_property(
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _check_streaming_paths(node) -> None:
+    """Reject a body with an unusable streamingPath, also in nested nodes (422).
+
+    Runs before anything is written. A missing or null streamingPath is allowed.
+    """
+    try:
+        check_streaming_paths(node)
+    except InvalidStreamingPath as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 # StreamingProperty
@@ -334,6 +354,7 @@ async def create_streaming_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -362,6 +383,7 @@ async def create_timeseries_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -393,6 +415,7 @@ async def create_file(
     **Deprecated**: This API is deprecated and may be removed in future versions.
     Use S3ObjectProperty instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -422,6 +445,7 @@ async def create_s3_object(
     a json-object that can be used to upload the object.
     Query the node to get the json-object with the upload url.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -449,6 +473,7 @@ async def create_property_collection(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -508,6 +533,7 @@ async def update_node(
     }
     ```
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.update_node(node, overwrite=overwrite)
         if result:

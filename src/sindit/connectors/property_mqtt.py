@@ -1,6 +1,10 @@
-import json
 from sindit.connectors.connector import Connector, Property
 from sindit.connectors.connector_mqtt import MQTTConnector
+from sindit.connectors.streaming_path import (
+    InvalidStreamingPath,
+    extract_by_path,
+    validate_streaming_path,
+)
 from sindit.knowledge_graph.graph_model import StreamingProperty
 
 from sindit.util.log import logger
@@ -19,6 +23,7 @@ class MQTTProperty(Property):
         self.timestamp = None
         self.value = None
         self.kg_connector = kg_connector
+        self._invalid_path_logged = False
 
     def attach(self, connector: Connector) -> None:
         # self.connector = connector
@@ -85,33 +90,26 @@ class MQTTProperty(Property):
                         )
 
     def _extract_value_from_json(self, json_data, path_or_code):
+        # The path is a declarative lookup only (see streaming_path). Paths that
+        # relied on the removed eval() fallback are plain keys that don't match.
         try:
-            if isinstance(json_data, str):
-                json_data = json.loads(json_data)
-            # Check if the input is a JSON path (slash-separated string)
-            if isinstance(path_or_code, str) and "/" in path_or_code:
-                keys = path_or_code.split("/")
-                value = json_data
-                for key in keys:
-                    if key in value:
-                        value = value[key]
-                    else:
-                        return None
-                return value
-            elif path_or_code in json_data:
-                return json_data[path_or_code]
-            # Otherwise, assume it's a Python code string
-            elif isinstance(path_or_code, str):
-                # Evaluate the path code within the context
-                value = eval(path_or_code, {}, {"data": json_data})
-                return value
-
-            else:
-                return None
-
-        except (KeyError, IndexError, TypeError, NameError):
-            # Return None or handle error if path is invalid
+            validate_streaming_path(path_or_code)
+        except InvalidStreamingPath as e:
+            self._warn_once(f"ignoring streamingPath: {e}")
             return None
+        value = extract_by_path(json_data, path_or_code)
+        if value is None:
+            self._warn_once(
+                "streamingPath matched nothing in the message; paths are keys or "
+                "slash-separated segments (e.g. sensor/readings/0/value) and are "
+                "never evaluated as expressions"
+            )
+        return value
+
+    def _warn_once(self, message: str) -> None:
+        if not self._invalid_path_logged:
+            logger.warning(f"Property {self.uri}: {message}")
+            self._invalid_path_logged = True
 
 
 class MQTTPropertyBuilder(ObjectBuilder):
