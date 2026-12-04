@@ -52,10 +52,10 @@ async def store_secret(
     if payload is not None:
         secret_path, secret_value = payload.secret_path, payload.secret_value
     elif secret_path is not None and secret_value is not None:
+        # The path is not logged: it is the caller's text.
         logger.warning(
-            "Secret '%s' was sent as a URL query parameter (deprecated); "
-            "send it in the JSON body instead",
-            secret_path,
+            "A secret was sent as URL query parameters (deprecated); "
+            "send it in the JSON body instead"
         )
     else:
         raise HTTPException(
@@ -68,7 +68,9 @@ async def store_secret(
         )
         return {"result": result}
     except Exception as e:
-        logger.error(f"Error storing secret {secret_path}: {e}")
+        # Neither the path (the caller's text) nor the value is logged.
+        # Only the error type: backend errors can quote the path.
+        logger.error("Error storing a secret (%s)", type(e).__name__)
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -92,12 +94,14 @@ async def store_secret(
         },
     },
 )
-async def list_secret_paths(
+def list_secret_paths(
     current_user: User = Depends(get_current_active_user),
 ) -> dict:
     """
     List all secret paths in the vault.
     """
+    # Not async: listing HashiCorp Vault makes one blocking request per
+    # folder, so FastAPI runs this in its thread pool.
     try:
         return {
             "secret_paths": vault_service.get_vault(
