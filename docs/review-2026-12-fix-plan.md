@@ -15,12 +15,12 @@ This document describes weaknesses that are not fixed yet. `main` is mirrored pu
 
 | # | Topic | Options | Recommendation | Status |
 |---|---|---|---|---|
-| 1 | Workspace isolation design (BE-01) | (a) workspace graph passed explicitly per request and per background worker; (b) one KG connector instance per workspace; (c) keep the global and lock it (serialises everything; background threads still wrong) | (a) | open |
-| 2 | Metamodel endpoints require login (X-07) | require auth; stay public but escaped | require auth, after the frontend routes them through its proxy | open |
-| 3 | Create semantics (X-01) | create endpoints reject an existing URI with 409; frontend checks first; both | backend 409 plus a frontend message | open |
-| 4 | EDC asset/contract id scheme (BE-15) | ids include the dataspace, with a one-off migration of existing offers; keep ids and add a lookup table | ids include the dataspace; migrate | open |
-| 5 | Username to workspace graph naming (BE-13) | collision-free encoding plus migration of existing graphs; reject colliding usernames at provisioning | reject collisions now | open |
-| 6 | Credentials in git history (BE-08, BE-09, BE-80) | rotate and remove going forward; additionally rewrite history (irreversible; the public mirror already has them) | rotate and remove going forward | open |
+| 1 | Workspace isolation design (BE-01) | (a) workspace graph passed explicitly per request and per background worker; (b) one KG connector instance per workspace; (c) keep the global and lock it (serialises everything; background threads still wrong) | (a) | decided (owner, 2026-12-04): (a) workspace passed explicitly per request and per background worker |
+| 2 | Metamodel endpoints require login (X-07) | require auth; stay public but escaped | require auth, after the frontend routes them through its proxy | decided (owner, 2026-12-04): require login on /metamodel (after frontend F1.3) |
+| 3 | Create semantics (X-01) | create endpoints reject an existing URI with 409; frontend checks first; both | backend 409 plus a frontend message | decided (owner, 2026-12-04): backend 409 on an existing URI plus a frontend message |
+| 4 | EDC asset/contract id scheme (BE-15) | ids include the dataspace, with a one-off migration of existing offers; keep ids and add a lookup table | ids include the dataspace; migrate | decided (owner, 2026-12-04): ids include the dataspace, with a one-off migration |
+| 5 | Username to workspace graph naming (BE-13) | collision-free encoding plus migration of existing graphs; reject colliding usernames at provisioning | reject collisions now | decided (owner, 2026-12-04): reject colliding usernames (no migration) |
+| 6 | Credentials in git history (BE-08, BE-09, BE-80) | rotate and remove going forward; additionally rewrite history (irreversible; the public mirror already has them) | rotate and remove going forward | decided (owner, 2026-12-04): rotate and remove going forward, no history rewrite |
 | 7 | Outbound request policy (BE-69) | allowlist; block private/link-local/metadata ranges; admin-only destinations | block private, link-local and metadata ranges by default, configurable allowlist | open |
 | 8 | CORS and trusted proxy headers (BE-70) | configure origins and trusted proxies via environment; keep as is | environment-configured, safe defaults | open |
 | 9 | Deprecated vault query-parameter endpoint (BE-71) | remove; keep with a deprecation date | remove | open |
@@ -29,11 +29,13 @@ This document describes weaknesses that are not fixed yet. `main` is mirrored pu
 | 12 | Active workspace per session or per user (X-06) | per session/tab; per user (today) | per session, after BE-01 | open |
 | 13 | Password cookie replacement (X-03) | refresh tokens as in sindit-frontend docs/auth-refresh-tokens.md; keep for now | refresh tokens | open |
 | 14 | Legacy components and /dashboards, /3d prototypes (FE-44) | delete; finish; hide behind a flag | delete what is unreachable; decide on the prototypes | open |
-| 15 | Dependency upgrades (BE-67, npm audit) | one upgrade item per repository; per package | one item per repository | open |
+| 15 | Dependency upgrades (BE-67, npm audit) | one upgrade item per repository; per package | one item per repository | decided (owner, 2026-12-04): one upgrade item per repository |
 | 16 | Integration branch | develop created from main for this plan | done (this plan is on develop) | decided |
 | 17 | Where the plan lives | committed on develop in docs/; local only | committed on develop (this file) | decided |
 | 18 | This plan on main (public mirror) | merge docs/ into main as is; remove or shorten the plan before the first develop-to-main merge; merge only after all must-fix items are deployed | merge only after the must-fix steps are deployed | open |
 | 19 | streamingPath syntax (B1.1, review finding on !5) | reject code-like characters (`()[]{}'";\`, `__`) with 422; reject only expression-looking paths | any text without control characters is a literal key or slash path; paths are never evaluated; an expression-style path is a literal key that matches only identical key text (a warning is logged once when a path matches nothing) | decided (owner, 2026-12-04) |
+
+Checkpoints that only concern deployed systems (credential rotation, deploy order) are done by the owner before deploying main; the run does not wait for them (owner, 2026-12-04).
 
 Answers given during a run are added here as the next numbers, with the options not chosen.
 
