@@ -116,7 +116,7 @@ The API requires a valid authentication token for most endpoints. Follow these s
 Tokens are signed with `SECRET_KEY` from the environment. Without it, the backend uses the key stored in the global vault at the path `SECRET_KEY`, and generates and stores one on first start, so tokens stay valid across restarts. The key is never logged. Startup fails if the vault cannot be read (other than "no key stored") or the new key cannot be stored.
 
 - Several replicas must share one key: set `SECRET_KEY`, or store the key in the vault before starting them, since replicas that start together against an empty vault can each generate their own.
-- **Upgrading from a version before 2026-12:** older versions wrote the generated key to the log. Delete the `SECRET_KEY` entry from the global vault before starting the new version, even if you now set `SECRET_KEY`: setting the variable only bypasses the stored key, and a later start without it would reuse the logged one.
+- **Upgrading a deployment that ran without `SECRET_KEY` on a build that logged the generated key** (any build before this change): delete the `SECRET_KEY` entry from the global vault before starting the new version, even if you now set `SECRET_KEY`: setting the variable only bypasses the stored key, and a later start without it would reuse the logged one.
 
 ---
 

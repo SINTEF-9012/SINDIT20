@@ -10,6 +10,7 @@ put a key into an assertion message, so a failure cannot print one.
 
 import json
 import logging
+import traceback
 from unittest.mock import MagicMock
 
 import pytest
@@ -144,9 +145,9 @@ def test_vault_read_error_stops_startup_without_writing(auth_env, caplog):
     vault.storeSecret.assert_not_called()
     message = str(raised.value)
     assert "TimeoutError" in message
-    detail_shown = "detail that must not be logged" in message + caplog.text
+    shown = message + caplog.text + "".join(traceback.format_exception(raised.value))
+    detail_shown = "detail that must not be logged" in shown
     assert not detail_shown, "the vault error message was shown"
-    assert raised.value.__cause__ is None
 
 
 def test_key_that_cannot_be_stored_stops_startup(auth_env, caplog):
