@@ -43,11 +43,15 @@ class S3UploadPoller:
             if self._thread is None or not self._thread.is_alive():
                 self._start_polling()
 
-    def unregister(self, property_uri):
-        """Unregister a property from upload polling."""
+    def unregister(self, property_obj):
+        """Unregister a property from upload polling.
+
+        Only removes ``property_obj`` itself: a replacement registered
+        under the same URI stays registered (BE-46).
+        """
         with self._lock:
-            if property_uri in self._properties:
-                del self._properties[property_uri]
+            if self._properties.get(property_obj.uri) is property_obj:
+                del self._properties[property_obj.uri]
             # Stop thread if no properties to monitor
             if not self._properties and self._thread is not None:
                 self._stop_event.set()
@@ -93,7 +97,7 @@ class S3UploadPoller:
                     )
                     prop.create_download_url = False
                     prop._generate_download_url(prop.connector)
-                    self.unregister(prop.uri)
+                    self.unregister(prop)
             except Exception as e:
                 logger.error(f"Error checking upload for {prop.uri}: {e}")
 
@@ -134,36 +138,17 @@ class S3Property(Property):
         else:
             self.expiration = 3600
 
-    def cleanup(self, delete_s3_object: bool = True):
+    def cleanup(self):
         """
-        Cleanup resources when property is detached.
-        Unregisters from the upload poller.
+        Cleanup resources when the property is detached (re-saved, refreshed,
+        moved to another connection or deleted): stop polling for an upload.
 
-        Args:
-            delete_s3_object: If True, also delete the S3 object from storage
-                            (default: True)
+        The stored S3 object is never deleted: the property only refers to
+        it, and the knowledge graph may still do so (BE-17).
         """
         logger.debug(f"Cleaning up S3 property {self.uri}")
-        _upload_poller.unregister(self.uri)
+        _upload_poller.unregister(self)
         self.create_download_url = False
-
-        # Optionally delete the S3 object
-        if delete_s3_object and self.connector is not None:
-            try:
-                logger.info(f"Deleting S3 object {self.bucket}/{self.key}")
-                self.connector.delete_object(bucket=self.bucket, key=self.key)
-            except Exception as e:
-                logger.error(
-                    f"Failed to delete S3 object {self.bucket}/{self.key}: {e}"
-                )
-
-    def __del__(self):
-        """
-        Destructor to cleanup resources during garbage collection.
-        Only unregisters from poller - does NOT delete S3 object.
-        S3 object deletion should be explicit via cleanup() or detach().
-        """
-        _upload_poller.unregister(self.uri)
 
     def _bucket_exists(self, connector: S3Connector) -> bool:
         """
@@ -312,7 +297,7 @@ class S3Property(Property):
 
             # Unregister from poller if registered
             if self.create_download_url:
-                _upload_poller.unregister(self.uri)
+                _upload_poller.unregister(self)
                 self.create_download_url = False
                 logger.debug(f"Unregistered {self.uri} from upload poller")
 

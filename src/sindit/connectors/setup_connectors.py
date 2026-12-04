@@ -470,8 +470,9 @@ def initialize_connections_and_properties(
             not_built.add(str(node.uri))
 
     # Then initialize all properties, except those of connections that were
-    # not built now: replacing such a property would detach it from the
-    # connector still running, and detaching an S3 property deletes its object.
+    # not built now: they stay attached to the connector still running
+    # (decision 21). Replacing or detaching a property never deletes stored
+    # data such as an S3 object (BE-17).
     for node in _iter_nodes_by_class(AbstractAssetProperty.CLASS_URI, batch_size):
         connection = getattr(node, "propertyConnection", None)
         if connection is not None and str(connection.uri) in not_built:
