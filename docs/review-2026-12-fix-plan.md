@@ -804,3 +804,5 @@ Decisions 7–14 (BE-69, BE-70, BE-71, BE-72, BE-73, X-06, X-03, FE-44) gate the
 ## Results
 
 One line per merged step: step, what was built, deviations, merge request.
+
+- **B1.1** (BE-02): `eval()` removed; streaming paths are key or slash lookups with list indices, validated with 422 on save. Deviation: kept the existing slash syntax instead of the dotted syntax the step text mentions, so stored paths keep working. !5
