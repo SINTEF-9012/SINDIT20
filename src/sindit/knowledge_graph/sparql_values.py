@@ -8,6 +8,8 @@ helpers, never through plain string formatting:
 - :func:`sparql_literal` returns a double-quoted string literal escaped as
   SPARQL 1.1 requires (``STRING_LITERAL2`` with ``ECHAR`` escapes), optionally
   with a datatype IRI or a language tag;
+- :func:`sparql_triples` writes an rdflib graph as SPARQL triples for INSERT
+  and DELETE data, checking every IRI and escaping every literal;
 - :func:`sparql_int` returns a non-negative integer for OFFSET/LIMIT;
 - :func:`fill_template` puts the resulting terms into a query template in one
   pass, so text inserted for one placeholder is never scanned for another.
@@ -17,13 +19,16 @@ accepts in place of a free-form FILTER expression.
 """
 
 import re
+import unicodedata
 from enum import Enum
 
-from rdflib import XSD
+from rdflib import XSD, BNode, Literal, URIRef
 
 # SPARQL 1.1 IRIREF: '<' ([^<>"{}|^`\]-[#x00-#x20])* '>'
 _IRI_FORBIDDEN = frozenset('<>"{}|^`\\')
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+_BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_BNODE_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_\-])?", re.ASCII)
 _INTEGER = re.compile(r"[0-9]+", re.ASCII)
 _DECIMAL = re.compile(r"[0-9]*\.[0-9]+", re.ASCII)
 _LANG_TAG = re.compile(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", re.ASCII)
@@ -62,16 +67,24 @@ def fill_template(template: str, **terms) -> str:
 def sparql_iri(value) -> str:
     """Return ``<value>`` after checking that ``value`` is a safe absolute IRI.
 
-    Rejects values that are not strings, have no scheme, or contain whitespace,
-    control characters or any of ``<>"{}|^`\\``.
+    Rejects values that are not strings, have no scheme, contain whitespace,
+    control characters (including DEL and C1), surrogates or any of
+    ``<>"{}|^`\\``, or have a ``%`` not followed by two hex digits. Other
+    Unicode characters are allowed, as in IRIs (RFC 3987).
     """
     if not isinstance(value, str):
         raise InvalidSparqlValue(f"Not an IRI: {value!r}")
     if not _SCHEME.match(value):
         raise InvalidSparqlValue(f"Not an absolute IRI: {value!r}")
     for ch in value:
-        if ch in _IRI_FORBIDDEN or ord(ch) <= 0x20 or ch.isspace():
+        if (
+            ch in _IRI_FORBIDDEN
+            or ch.isspace()
+            or unicodedata.category(ch) in ("Cc", "Cs")
+        ):
             raise InvalidSparqlValue(f"Character {ch!r} is not allowed in an IRI")
+    if _BAD_PERCENT.search(value):
+        raise InvalidSparqlValue(f"Malformed percent escape in IRI: {value!r}")
     return f"<{value}>"
 
 
@@ -95,6 +108,33 @@ def sparql_literal(value, datatype=None, lang: str = None) -> str:
     return term
 
 
+def sparql_term(node) -> str:
+    """Return an rdflib IRI, blank node or literal as one SPARQL term."""
+    if isinstance(node, URIRef):
+        return sparql_iri(str(node))
+    if isinstance(node, BNode):
+        if not _BNODE_LABEL.fullmatch(str(node)):
+            raise InvalidSparqlValue(f"Not a blank node label: {str(node)!r}")
+        return f"_:{node}"
+    if isinstance(node, Literal):
+        if node.language:
+            return sparql_literal(str(node), lang=node.language)
+        return sparql_literal(str(node), datatype=node.datatype)
+    raise InvalidSparqlValue(f"Not an RDF term: {node!r}")
+
+
+def sparql_triples(graph) -> str:
+    """Return the triples of ``graph`` as SPARQL, one ``s p o .`` per line.
+
+    Used for INSERT DATA and DELETE data in place of a Turtle serialization,
+    so no prefixes are needed and no data text can end up outside its term.
+    """
+    return "\n".join(
+        f"{sparql_term(s)} {sparql_term(p)} {sparql_term(o)} ."
+        for s, p, o in sorted(graph)
+    )
+
+
 def sparql_int(value) -> str:
     """Return a non-negative integer (for OFFSET and LIMIT) as text."""
     if isinstance(value, str) and _INTEGER.fullmatch(value):
@@ -105,13 +145,21 @@ def sparql_int(value) -> str:
 
 
 # A value written in SPARQL literal syntax, as the advanced-search docs allow:
-# "7.847"^^xsd:float, "text"@en, "text"^^<http://...>, 'text'
+# "7.847"^^xsd:float, "text"@en, "text"^^<http://...>, 'text'. The text between
+# the quotes may contain the SPARQL escapes \t \b \n \r \f \" \' \\ and no
+# unescaped quote of the same kind or backslash.
 _TYPED_VALUE = re.compile(
-    r"""(?P<q>["'])(?P<text>.*)(?P=q)
+    r"""(?:"(?P<dq>(?:[^"\\]|\\[tbnrf"'\\])*)"|'(?P<sq>(?:[^'\\]|\\[tbnrf"'\\])*)')
         (?:\^\^(?:xsd:(?P<xsd>[A-Za-z]+)|<(?P<iri>[^>]*)>)
            |@(?P<lang>[A-Za-z]+(?:-[A-Za-z0-9]+)*))?""",
     re.DOTALL | re.VERBOSE,
 )
+_ECHAR = re.compile(r"\\([tbnrf\"'\\])")
+_ECHAR_VALUES = {"t": "\t", "b": "\b", "n": "\n", "r": "\r", "f": "\f"}
+
+
+def _decode_echar(text: str) -> str:
+    return _ECHAR.sub(lambda m: _ECHAR_VALUES.get(m.group(1), m.group(1)), text)
 
 
 def sparql_value(value: str, is_uri: bool = False) -> str:
@@ -119,8 +167,8 @@ def sparql_value(value: str, is_uri: bool = False) -> str:
 
     - ``is_uri``: the value is an IRI;
     - ``"text"^^xsd:type``, ``"text"^^<iri>``, ``"text"@lang`` or a quoted
-      ``"text"``/``'text'``: a literal with that datatype or language (the text
-      between the quotes is taken as is);
+      ``"text"``/``'text'``: a literal with that datatype or language; SPARQL
+      escapes in the text (``\\"``, ``\\n``, ...) are decoded first;
     - digits, optionally with one decimal point: ``xsd:integer`` or
       ``xsd:decimal``;
     - anything else: a plain string literal.
@@ -129,13 +177,15 @@ def sparql_value(value: str, is_uri: bool = False) -> str:
         return sparql_iri(value)
     typed = _TYPED_VALUE.fullmatch(value)
     if typed:
+        quoted = typed["dq"] if typed["dq"] is not None else typed["sq"]
+        text = _decode_echar(quoted)
         if typed["xsd"]:
-            return sparql_literal(typed["text"], datatype=str(XSD) + typed["xsd"])
+            return sparql_literal(text, datatype=str(XSD) + typed["xsd"])
         if typed["iri"] is not None:
-            return sparql_literal(typed["text"], datatype=typed["iri"])
+            return sparql_literal(text, datatype=typed["iri"])
         if typed["lang"]:
-            return sparql_literal(typed["text"], lang=typed["lang"])
-        return sparql_literal(typed["text"])
+            return sparql_literal(text, lang=typed["lang"])
+        return sparql_literal(text)
     if _INTEGER.fullmatch(value):
         return sparql_literal(value, datatype=XSD.integer)
     if _DECIMAL.fullmatch(value):
@@ -166,11 +216,25 @@ _COMPARISONS = {
     SearchOperator.gt: ">",
     SearchOperator.ge: ">=",
 }
+TEXT_OPERATORS = frozenset(
+    {SearchOperator.contains, SearchOperator.starts_with, SearchOperator.ends_with}
+)
 _STRING_FUNCTIONS = {
     SearchOperator.contains: "CONTAINS",
     SearchOperator.starts_with: "STRSTARTS",
     SearchOperator.ends_with: "STRENDS",
 }
+
+
+def search_operator(value) -> SearchOperator:
+    """Return ``value`` as a :class:`SearchOperator` or raise."""
+    try:
+        return SearchOperator(value)
+    except ValueError:
+        allowed = ", ".join(op.value for op in SearchOperator)
+        raise InvalidSparqlValue(
+            f"Unknown operator {value!r}; allowed: {allowed}"
+        ) from None
 
 
 def sparql_filter(
@@ -179,19 +243,16 @@ def sparql_filter(
     """Return ``FILTER(...)`` comparing ``?variable`` with ``value``.
 
     Comparisons use the typed term from :func:`sparql_value`; the string
-    operators compare the variable's string form with ``value`` as plain text.
+    operators compare the variable's string form with ``value`` as plain text
+    (with ``is_value_uri``, ``value`` must still be a valid IRI).
     """
-    try:
-        operator = SearchOperator(operator)
-    except ValueError:
-        allowed = ", ".join(op.value for op in SearchOperator)
-        raise InvalidSparqlValue(
-            f"Unknown operator {operator!r}; allowed: {allowed}"
-        ) from None
+    operator = search_operator(operator)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
         raise InvalidSparqlValue(f"Not a variable name: {variable!r}")
     if operator in _COMPARISONS:
         term = sparql_value(value, is_uri=is_value_uri)
         return f"FILTER(?{variable} {_COMPARISONS[operator]} {term})"
     function = _STRING_FUNCTIONS[operator]
+    if is_value_uri:
+        sparql_iri(value)
     return f"FILTER({function}(STR(?{variable}), {sparql_literal(value)}))"

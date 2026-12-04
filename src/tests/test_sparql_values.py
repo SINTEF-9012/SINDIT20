@@ -15,10 +15,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rdflib import RDF, RDFS, Dataset, Literal, Namespace, URIRef
+from rdflib import RDF, RDFS, BNode, Dataset, Literal, Namespace, URIRef
 
 import sindit.knowledge_graph.kg_connector as kg_connector_module
-from sindit.knowledge_graph.graph_model import GRAPH_MODEL, AbstractAsset
+from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
+from sindit.knowledge_graph.graph_model import (
+    GRAPH_MODEL,
+    AbstractAsset,
+    AbstractAssetProperty,
+)
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.knowledge_graph.sparql_values import (
     InvalidSparqlValue,
@@ -28,6 +33,7 @@ from sindit.knowledge_graph.sparql_values import (
     sparql_int,
     sparql_iri,
     sparql_literal,
+    sparql_term,
     sparql_value,
 )
 
@@ -35,6 +41,10 @@ SAMM = Namespace("urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#")
 UNIT = Namespace("urn:samm:org.eclipse.esmf.samm:unit:2.1.0#")
 NS = "http://sindit.sintef.no/2.0#"
 TRICKY = 'He said "hi" \\ back\nand left'
+# TRICKY as a client writes it in SPARQL syntax
+TRICKY_SPARQL = '"He said \\"hi\\" \\\\ back\\nand left"'
+# a multi-line text whose second line looks like a SPARQL prologue
+PROLOGUE_TEXT = "first line\nPREFIX x: <http://x/> DROP ALL ;\nlast line"
 
 
 class InMemoryKG:
@@ -115,6 +125,10 @@ def test_valid_iris_are_bracketed(iri):
         "http://x/a^b",
         "http://x/a`b",
         "http://x/a\\u003E",
+        "http://x/a\x7fb",
+        "http://x/a\x85b",
+        "http://x/%zz",
+        "http://x/a%2",
         "http://x/<a",
         "relative/path",
         "",
@@ -124,6 +138,27 @@ def test_valid_iris_are_bracketed(iri):
 def test_unsafe_or_relative_iris_are_rejected(value):
     with pytest.raises(InvalidSparqlValue):
         sparql_iri(value)
+
+
+def test_percent_escapes_and_unicode_are_allowed():
+    assert sparql_iri("http://x/a%20b%C3%A6") == "<http://x/a%20b%C3%A6>"
+    assert sparql_iri("urn:x:målestasjon") == "<urn:x:målestasjon>"
+
+
+def test_rdf_terms_are_checked():
+    assert sparql_term(Literal("a", lang="en")) == '"a"@en'
+    assert sparql_term(Literal(5)) == (
+        '"5"^^<http://www.w3.org/2001/XMLSchema#integer>'
+    )
+    assert sparql_term(URIRef("http://x/a")) == "<http://x/a>"
+    for bad in [
+        URIRef("relative"),
+        URIRef("http://x/a\nb"),
+        Literal("x", datatype=URIRef("http://x/t\nb")),
+        "plain string",
+    ]:
+        with pytest.raises(InvalidSparqlValue):
+            sparql_term(bad)
 
 
 def test_literals_are_escaped():
@@ -148,6 +183,10 @@ def test_literals_are_escaped():
         ("²", '"²"'),
         ('"} } ?s ?p ?o', '"\\"} } ?s ?p ?o"'),
         ('"a"^^<http://x/t>', '"a"^^<http://x/t>'),
+        ('"a\\"b"', '"a\\"b"'),
+        ("'it\\'s'@en", '"it\'s"@en'),
+        ('"a"b"', '"\\"a\\"b\\""'),
+        ('"a\\qb"', '"\\"a\\\\qb\\""'),
     ],
 )
 def test_search_values_become_one_term(value, term):
@@ -203,6 +242,8 @@ BAD_IRIS = [
     "http://x/a> ?p ?o } GRAPH ?g { ?s ?p ?o",
     "http://x/a b",
     "http://x/a\nb",
+    "http://x/a\x7fb",
+    "http://x/%zz",
 ]
 
 
@@ -253,6 +294,54 @@ def test_save_node_rejects_unsafe_subject(kg):
     assert kg.service.queries == []
 
 
+def test_save_rejects_unsafe_object_iri_before_any_query(kg):
+    for bad in ["relative-property", "http://x/p%zz", "http://x/p\nq"]:
+        asset = AbstractAsset(
+            uri=NS + "a", label="a", assetProperties=[URIRefNode(uri=bad)]
+        )
+        with pytest.raises(InvalidSparqlValue):
+            kg.connector.save_node(asset)
+    assert kg.service.queries == []
+
+
+def stored(service, node, predicate):
+    # objects in any named graph
+    node = node if isinstance(node, BNode) else URIRef(node)
+    return [str(q[2]) for q in service.ds.quads((node, predicate, None, None))]
+
+
+def test_text_that_looks_like_a_prologue_stays_data(kg):
+    other = add_asset(kg.service, "other", graph=NS + "workspace-b")
+
+    kg.connector.save_node(
+        AbstractAsset(uri=NS + "doc", label="doc", assetDescription=PROLOGUE_TEXT)
+    )
+    assert stored(kg.service, NS + "doc", GRAPH_MODEL.assetDescription) == [
+        PROLOGUE_TEXT
+    ]
+
+    changed = PROLOGUE_TEXT.replace("last", "final")
+    kg.connector.update_node({"uri": NS + "doc", "assetDescription": changed})
+    assert stored(kg.service, NS + "doc", GRAPH_MODEL.assetDescription) == [changed]
+    assert stored(kg.service, other, RDFS.label) == ["other"]
+
+
+def test_models_without_uri_are_saved_as_blank_nodes(kg):
+    asset = AbstractAsset(
+        uri=NS + "named",
+        label="named",
+        assetProperties=[AbstractAssetProperty(label="anonymous child")],
+    )
+
+    assert kg.connector.save_node(asset)
+    assert kg.connector.save_node(AbstractAsset(label="anonymous asset"))
+
+    quads = list(kg.service.ds.quads((None, None, None, None)))
+    (child,) = [q[2] for q in quads if q[1] == GRAPH_MODEL.assetProperties]
+    assert stored(kg.service, child, RDFS.label) == ["anonymous child"]
+    assert "anonymous asset" in {str(q[2]) for q in quads if q[1] == RDFS.label}
+
+
 # --- connector: literals are escaped and still match ---------------------------
 
 
@@ -296,7 +385,7 @@ def test_saved_label_is_found_with_a_typed_value(kg):
     kg.connector.save_node(AbstractAsset(uri=NS + "tricky", label=TRICKY))
 
     found = kg.connector.find_node_by_attribute(
-        None, "label", f'"{TRICKY}"^^xsd:string'
+        None, "label", TRICKY_SPARQL + "^^xsd:string"
     )
 
     assert [str(node.uri) for node in found] == [NS + "tricky"]
@@ -336,6 +425,28 @@ def test_advanced_search_compares_with_operators(kg):
     assert search("sensor", "ends_with", "assetType") == ["text"]
     assert search("sensor", "ne", "assetType") == ["text"]
     assert search("12", None) == ["large"]
+
+
+def test_text_operators_search_for_the_text_as_given(kg):
+    add_asset(kg.service, "twowords", label="two words")
+    add_asset(kg.service, "oneword")
+
+    found = kg.connector.find_node_by_attribute(None, "label", " ", operator="contains")
+
+    assert [str(node.label) for node in found] == ["two words"]
+
+
+def test_uri_values_are_checked_as_given(kg):
+    for operator in [None, "eq", "contains"]:
+        with pytest.raises(InvalidSparqlValue):
+            kg.connector.find_node_by_attribute(
+                None, None, " http://x/a", is_value_uri=True, operator=operator
+            )
+        with pytest.raises(InvalidSparqlValue):
+            kg.connector.find_node_by_attribute(
+                None, None, "relative", is_value_uri=True, operator=operator
+            )
+    assert kg.service.queries == []
 
 
 def test_advanced_search_by_type_still_works(kg):

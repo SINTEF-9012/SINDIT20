@@ -13,15 +13,18 @@ from sindit.knowledge_graph.graph_model import (
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 from sindit.knowledge_graph.dataspace_model import DataspaceURIClassMapping
 from sindit.knowledge_graph.sparql_values import (
+    TEXT_OPERATORS,
     InvalidSparqlValue,
     fill_template,
+    search_operator,
     sparql_filter,
     sparql_int,
     sparql_iri,
     sparql_literal,
+    sparql_triples,
     sparql_value,
 )
-from rdflib import RDF, XSD, Graph, URIRef
+from rdflib import RDF, XSD, BNode, Graph, URIRef
 
 # from initialize_connectors import update_connection_node, update_propery_node
 
@@ -442,7 +445,14 @@ class SINDITKGConnector:
         """
         if attribute_value is None:
             raise InvalidSparqlValue("attribute_value is required")
-        attribute_value = attribute_value.strip()
+        # Surrounding spaces are dropped for literal values compared as terms
+        # (as before); IRIs are checked as given and text operators search
+        # for exactly the given text.
+        text_operator = (
+            operator is not None and search_operator(operator) in TEXT_OPERATORS
+        )
+        if not is_value_uri and not text_operator:
+            attribute_value = attribute_value.strip()
 
         if type_uri is not None:
             filter_by_type = "?node rdf:type ?nodeType ."
@@ -688,39 +698,14 @@ class SINDITKGConnector:
                     for triple in g_old.triples((new_s, new_p, new_o)):
                         g_remove.add(triple)
 
+        # Checked and escaped term by term before anything is written.
+        insert_data = sparql_triples(g)
+        delete_data = sparql_triples(g_remove)
+
         try:
-            graph_data = str(g.serialize(format="longturtle"))
-            graph_remove_data = str(g_remove.serialize(format="longturtle"))
-            # extract the line starting with PREFIX or prefix,
-            # and the data without the prefixes
-            prefixes = ""
-            old_prefixes = ""
-            insert_data = ""
-            for line in graph_data.split("\n"):
-                if line.startswith("PREFIX") or line.startswith("prefix"):
-                    prefixes += line + "\n"
-                else:
-                    insert_data += line + "\n"
-
-            delete_data = ""
-            for line in graph_remove_data.split("\n"):
-                if line.startswith("PREFIX") or line.startswith("prefix"):
-                    old_prefixes += line + "\n"
-                else:
-                    delete_data += line + "\n"
-
-            # Merge prefixes from both insert and delete graphs so that
-            # predicates only present in the delete side (e.g. when clearing
-            # a field with null) are also properly declared.
-            all_prefixes = prefixes
-            for line in old_prefixes.strip().split("\n"):
-                if line and line not in all_prefixes:
-                    all_prefixes += line + "\n"
-
             query = self._query(
                 insert_delete_data_query_file,
                 nodes_uri=subjects_str,
-                prefixes=all_prefixes,
                 insert_data=insert_data,
                 delete_data=delete_data,
             )
@@ -749,8 +734,11 @@ class SINDITKGConnector:
         """
 
         g = node.g()
-        # get the list of subject in g
-        subjects = set([s for s, _, _ in g])
+        # Checked and escaped term by term before any query is sent.
+        data = sparql_triples(g)
+        # get the list of subject in g; blank nodes (models saved without a
+        # uri) are new, so they have no stored class or data to replace
+        subjects = set([s for s, _, _ in g if not isinstance(s, BNode)])
         # Check the type of the subjects in the exising graph,
         # if different return error
         for s in subjects:
@@ -776,24 +764,14 @@ class SINDITKGConnector:
         # To make sure the the data will be restored in case of failure,
         # we use try/except block
         try:
-            graph_data = str(g.serialize(format="longturtle"))
-            # extract the line starting with PREFIX or prefix,
-            # and the data without the prefixes
-            prefixes = ""
-            data = ""
-            for line in graph_data.split("\n"):
-                if line.startswith("PREFIX") or line.startswith("prefix"):
-                    prefixes += line + "\n"
-                else:
-                    data += line + "\n"
-
-            # nodes_uri: the subjects whose old data is deleted first
-            query = self._query(
-                insert_delete_query_file,
-                nodes_uri=subjects_str,
-                prefixes=prefixes,
-                data=data,
-            )
+            if subjects:
+                # nodes_uri: the subjects whose old data is deleted first
+                query = self._query(
+                    insert_delete_query_file, nodes_uri=subjects_str, data=data
+                )
+            else:
+                # only new blank nodes: nothing to replace
+                query = self._query(insert_data_query_file, data=data)
 
             query_result = self.__kg_service.graph_update(query)
 

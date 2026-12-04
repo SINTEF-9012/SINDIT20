@@ -1,5 +1,3 @@
-[prefixes]
-
 DELETE {
   GRAPH [graph_uri] {
     ?s ?p ?o .

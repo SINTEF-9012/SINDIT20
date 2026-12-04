@@ -1,5 +1,3 @@
-[prefixes]
-
 INSERT DATA {
   GRAPH [graph_uri] {
     [data]
