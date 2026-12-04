@@ -20,6 +20,7 @@ import logging
 import os
 import secrets
 import sys
+import threading
 import types
 from unittest import mock
 
@@ -365,6 +366,38 @@ def test_file_vault_listing_returns_only_own_paths(fs):
     assert fs.get_vault("bob").listSecretPaths() == ["bob/only"]
 
 
+def test_file_vault_listing_is_not_broken_by_a_concurrent_store(fs):
+    """The listing route runs in a worker thread while a store can run on the
+    event loop: a store waits until the listing has its snapshot."""
+    alice = fs.get_vault("alice")
+    alice.storeSecret("a", "1")
+    alice.storeSecret("b", "2")
+    listing, stored = threading.Event(), threading.Event()
+
+    class PausingKeys(dict):
+        def __iter__(self):
+            for index, key in enumerate(super().__iter__()):
+                yield key
+                if index == 0:
+                    listing.set()
+                    stored.wait(1)
+
+    alice.configs._properties = PausingKeys(alice.configs._properties)
+
+    def store():
+        listing.wait(5)
+        alice.storeSecret("c", "3")
+        stored.set()
+
+    writer = threading.Thread(target=store)
+    writer.start()
+    try:
+        assert alice.listSecretPaths() == ["a", "b"]
+    finally:
+        writer.join(5)
+    assert alice.listSecretPaths() == ["a", "b", "c"]
+
+
 @pytest.mark.parametrize("username", BAD_USERNAMES)
 def test_file_vault_needs_a_single_segment_username(fs, tmp_path, username):
     with pytest.raises(ValueError):
@@ -498,7 +531,7 @@ def test_resolve_user_secret_rejects_path_and_sends_nothing(routes, path):
 
 
 @pytest.mark.parametrize("form", ["body", "query"])
-def test_store_route_logs_a_rejected_path_on_one_line(routes, caplog, form):
+def test_store_route_never_logs_the_path(routes, caplog, form):
     path = "../bob\nforged log line"
     with caplog.at_level(logging.DEBUG, logger="sindit"):
         if form == "body":
@@ -512,8 +545,8 @@ def test_store_route_logs_a_rejected_path_on_one_line(routes, caplog, form):
     assert response.status_code == 400
     assert routes.kv.calls == []
     messages = [r.getMessage() for r in caplog.records if r.name == "sindit"]
-    assert any("forged log line" in m for m in messages)
-    assert all("\n" not in m for m in messages)
+    assert any("Error storing a secret" in m for m in messages)
+    assert all("forged log line" not in m and "\n" not in m for m in messages)
 
 
 # ------------------------------------------------- opt-in: a dev Vault server

@@ -131,27 +131,34 @@ class FsVault(Vault):
             with open(vaultPath, "wb") as f:
                 pass  # Create an empty file
         self.configs = configs
+        # Routes read and change the vault from different threads (the
+        # listing route runs in FastAPI's thread pool): one lock for all.
+        self._lock = threading.Lock()
         logger.info(f"Loaded vault from {vaultPath}")
 
     def resolveSecret(self, secretPath) -> str:
-        secret = self.configs.get(secretPath)
+        with self._lock:
+            secret = self.configs.get(secretPath)
         return secret.data if secret else None
 
     def storeSecret(self, secretPath, secretValue) -> bool:
         check_secret_path(secretPath)
-        self.configs[secretPath] = secretValue
-        with open(self.vaultPath, "wb") as f:
-            self.configs.store(f, encoding="utf-8")
+        with self._lock:
+            self.configs[secretPath] = secretValue
+            with open(self.vaultPath, "wb") as f:
+                self.configs.store(f, encoding="utf-8")
         return True
 
     def deleteSecret(self, secretPath) -> bool:
-        del self.configs[secretPath]
-        with open(self.vaultPath, "wb") as f:
-            self.configs.store(f, encoding="utf-8")
+        with self._lock:
+            del self.configs[secretPath]
+            with open(self.vaultPath, "wb") as f:
+                self.configs.store(f, encoding="utf-8")
         return True
 
     def listSecretPaths(self):
-        return [key for key in self.configs.keys()]
+        with self._lock:
+            return list(self.configs.keys())
 
 
 # Warning: This implementation is not tested against a running Vault.
