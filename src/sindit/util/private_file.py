@@ -6,6 +6,9 @@ flushed to disk and renamed over the old file, so a crash or a full disk
 leaves either the old or the new content, never a torn file. The files are
 created with mode 0600 (owner read and write only), and a file that is
 readable by others is tightened to 0600 when it is read or written.
+
+POSIX permissions do not apply on Windows; there the files are written
+atomically but their access is left to the folder's settings.
 """
 
 import errno
@@ -17,6 +20,25 @@ from sindit.util.log import logger
 
 PRIVATE_FILE_MODE = 0o600
 
+# Temporary files: ".sindit-<random>.tmp" in the target's folder. The prefix
+# is short so that any file name that fits the file system leaves room.
+TEMP_PREFIX = ".sindit-"
+TEMP_SUFFIX = ".tmp"
+
+# Errors of a folder fsync that mean "not supported here", not a failure.
+_FSYNC_UNSUPPORTED = {errno.EINVAL, errno.EBADF, errno.EROFS, errno.ENOTSUP}
+_FSYNC_UNSUPPORTED.add(getattr(errno, "EOPNOTSUPP", errno.ENOTSUP))
+
+_POSIX_MODES = os.name == "posix"
+
+
+class NotDurableError(OSError):
+    """The new content replaced the file, but the rename could not be
+    flushed to disk: after a crash the old content may come back.
+
+    Raised after the rename, so the new content is what the file holds now;
+    callers keep it in memory as well."""
+
 
 def _tighten(fd: int, path: str) -> None:
     """Remove group and other permissions from the open file *fd*.
@@ -24,6 +46,8 @@ def _tighten(fd: int, path: str) -> None:
     The open descriptor is changed, not the path, so a file swapped in after
     opening is never touched. A file SINDIT does not own (or a read-only
     mount) is left as it is, with a warning."""
+    if not _POSIX_MODES:
+        return
     mode = stat.S_IMODE(os.fstat(fd).st_mode)
     if not mode & 0o077:
         return
@@ -47,29 +71,55 @@ def read_private_file(path: str) -> bytes:
         return f.read()
 
 
-def _fsync_folder(folder: str) -> None:
-    """Make a rename in *folder* durable; not every file system allows it."""
+def _fsync_folder(folder: str, target: str) -> None:
+    """Make the rename in *folder* durable. A file system or platform that
+    cannot sync a folder is skipped; a storage error raises
+    :class:`NotDurableError`."""
     try:
         fd = os.open(folder, os.O_RDONLY)
-    except OSError:
-        return
+    except OSError as exc:
+        if exc.errno == errno.EIO:
+            raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
+        return  # The folder cannot be opened for syncing (platform, rights).
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno not in _FSYNC_UNSUPPORTED:
+            raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
     finally:
         os.close(fd)
 
 
-def _write_in_place(target: str, data: bytes) -> None:
-    """Overwrite *target* itself. Only for a file that cannot be replaced
-    because it is a mount point (a single file mounted into a container)."""
-    fd = os.open(target, os.O_WRONLY | os.O_TRUNC)
-    with os.fdopen(fd, "wb") as f:
-        _tighten(f.fileno(), target)
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+def _check_existing(target: str, fd: int) -> None:
+    """Keep what writing the file in place used to keep: a file the backend
+    may not write is not replaced, and the file keeps its owner and group.
+
+    *fd* is the temporary file; it gets the existing file's owner and group.
+    Raises ``PermissionError`` (nothing replaced) if the existing file is not
+    writable, or belongs to another user and SINDIT cannot keep that owner.
+    """
+    try:
+        existing = os.stat(target)
+    except FileNotFoundError:
+        return
+    if not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, "The file is not writable", target)
+    if not hasattr(os, "fchown"):
+        return
+    temp = os.fstat(fd)
+    if (temp.st_uid, temp.st_gid) == (existing.st_uid, existing.st_gid):
+        return
+    try:
+        os.fchown(fd, existing.st_uid, existing.st_gid)
+    except PermissionError:
+        if existing.st_uid != temp.st_uid:
+            raise PermissionError(
+                errno.EPERM,
+                "The file belongs to another user; make the backend's user "
+                "its owner",
+                target,
+            ) from None
+        # Same owner, a group SINDIT is not in: harmless with mode 0600.
 
 
 def write_private_file(path: str, data: bytes) -> None:
@@ -78,42 +128,32 @@ def write_private_file(path: str, data: bytes) -> None:
 
     The data goes to a temporary file in the same folder, which is flushed to
     disk and then renamed over *path* (``os.replace``). If anything fails
-    before the rename, *path* is unchanged and the temporary file is removed.
-    If *path* is a symbolic link, the file it points to is replaced and the
-    link is kept. The folder must be writable.
-
-    If *path* is a mount point (a single file mounted into a container), it
-    cannot be replaced; it is then overwritten in place, with a warning, and
-    an interrupted write can leave it torn. Mount the folder instead.
+    before the rename, *path* is unchanged and the temporary file is removed;
+    if the rename cannot be flushed to disk, :class:`NotDurableError` is
+    raised after it. If *path* is a symbolic link, the file it points to is
+    replaced and the link is kept. The folder must be writable. An existing
+    file keeps its owner and group; one the backend may not write, or that
+    belongs to another user it cannot hand the new file to, is not replaced
+    (``PermissionError``). A file that is a mount point (a single file
+    mounted into a container) cannot be replaced: ``OSError`` (``EBUSY``),
+    file unchanged.
     """
     target = os.path.realpath(path)
     folder = os.path.dirname(target)
-    fd, temp_path = tempfile.mkstemp(
-        dir=folder, prefix=f".{os.path.basename(target)}.", suffix=".tmp"
-    )
+    fd, temp_path = tempfile.mkstemp(dir=folder, prefix=TEMP_PREFIX, suffix=TEMP_SUFFIX)
     try:
         with os.fdopen(fd, "wb") as f:
-            os.fchmod(f.fileno(), PRIVATE_FILE_MODE)
+            if _POSIX_MODES:
+                os.fchmod(f.fileno(), PRIVATE_FILE_MODE)
+                _check_existing(target, f.fileno())
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        try:
-            os.replace(temp_path, target)
-        except OSError as exc:
-            if exc.errno != errno.EBUSY:
-                raise
-            logger.warning(
-                "%s is a mount point and cannot be replaced atomically; "
-                "writing it in place. Mount its folder instead of the file.",
-                target,
-            )
-            os.unlink(temp_path)
-            _write_in_place(target, data)
-            return
+        os.replace(temp_path, target)
     except BaseException:
         try:
             os.unlink(temp_path)
         except FileNotFoundError:
             pass
         raise
-    _fsync_folder(folder)
+    _fsync_folder(folder, target)

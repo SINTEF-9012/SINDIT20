@@ -7,7 +7,11 @@ from urllib.parse import unquote
 import hvac
 from jproperties import Properties, PropertyError
 from sindit.util.log import logger
-from sindit.util.private_file import read_private_file, write_private_file
+from sindit.util.private_file import (
+    NotDurableError,
+    read_private_file,
+    write_private_file,
+)
 
 
 class InvalidSecretPath(ValueError):
@@ -192,6 +196,8 @@ class FsVault(Vault):
             self.configs[secretPath] = secretValue
             try:
                 self._save()
+            except NotDurableError:
+                raise  # Saved, but maybe not flushed: memory matches the file.
             except BaseException:
                 self._restore(secretPath, previous)
                 raise
@@ -203,6 +209,8 @@ class FsVault(Vault):
             del self.configs[secretPath]
             try:
                 self._save()
+            except NotDurableError:
+                raise  # Saved, but maybe not flushed: memory matches the file.
             except BaseException:
                 self._restore(secretPath, previous)
                 raise

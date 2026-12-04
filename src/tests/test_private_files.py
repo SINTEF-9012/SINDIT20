@@ -167,18 +167,145 @@ def test_registry_file_format_is_unchanged(registry_path):
     assert registry_path.read_text() == json.dumps(service.workspaces, indent=4)
 
 
-def test_a_mounted_file_is_written_in_place(tmp_path):
+def test_a_mounted_file_is_not_written_in_place(tmp_path):
     """A single file mounted into a container cannot be renamed over
-    (EBUSY); it is then overwritten in place rather than not at all."""
+    (EBUSY): the write fails and the file is unchanged."""
     path = tmp_path / "vault.properties"
-    path.write_text("")
-    os.chmod(path, 0o644)
+    path.write_text("old=kept\n")
+    vault = FsVault(str(path))
     busy = fail(OSError(errno.EBUSY, "Device or resource busy"))
     with mock.patch.object(os, "replace", busy):
-        FsVault(str(path)).storeSecret("conn/pass", "secret")
-    assert FsVault(str(path)).resolveSecret("conn/pass") == "secret"
-    assert mode_of(path) == 0o600
+        with pytest.raises(OSError):
+            vault.storeSecret("conn/pass", "secret")
+    assert path.read_text() == "old=kept\n"
+    assert vault.listSecretPaths() == ["old"]
     assert leftovers(tmp_path) == []
+
+
+def fail_on_folders(error_number):
+    """``os.fsync`` that fails for folders only (after the rename)."""
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(error_number, os.strerror(error_number))
+        return real_fsync(fd)
+
+    return fsync
+
+
+def test_a_failed_folder_sync_is_reported_and_kept_in_memory(tmp_path, registry_path):
+    """After the rename the file holds the new content; a folder sync that
+    fails with a storage error is reported, and memory keeps the change."""
+    vault_path = tmp_path / "vault.properties"
+    vault = FsVault(str(vault_path))
+    service = WorkspaceService()
+    with mock.patch.object(os, "fsync", fail_on_folders(errno.EIO)):
+        with pytest.raises(private_file.NotDurableError):
+            vault.storeSecret("conn/pass", "new")
+        with pytest.raises(private_file.NotDurableError):
+            service.create_workspace(alice(), "Plant")
+    assert vault.resolveSecret("conn/pass") == "new"
+    assert FsVault(str(vault_path)).resolveSecret("conn/pass") == "new"
+    assert service.get_current_workspace(alice()).name == "Plant"
+    assert WorkspaceService().workspaces == service.workspaces
+
+
+@pytest.mark.parametrize("error_number", [errno.EINVAL, errno.ENOTSUP])
+def test_an_unsupported_folder_sync_is_skipped(tmp_path, error_number):
+    path = tmp_path / "vault.properties"
+    with mock.patch.object(os, "fsync", fail_on_folders(error_number)):
+        FsVault(str(path)).storeSecret("conn/pass", "new")
+    assert FsVault(str(path)).resolveSecret("conn/pass") == "new"
+
+
+def test_a_long_file_name_still_fits_its_temporary_file(tmp_path):
+    """The temporary name does not grow with the file name, so a vault whose
+    name is at the file system's limit (255 bytes) can still be written."""
+    name = "v" * (255 - len(".properties")) + ".properties"
+    path = tmp_path / name
+    FsVault(str(path)).storeSecret("conn/pass", "secret")
+    assert FsVault(str(path)).resolveSecret("conn/pass") == "secret"
+    assert leftovers(tmp_path) == []
+
+
+def test_without_posix_modes_files_are_still_written(tmp_path, monkeypatch):
+    """Windows (Python 3.11, 3.12) has no ``os.fchmod`` or ``os.fchown``."""
+    monkeypatch.setattr(private_file, "_POSIX_MODES", False)
+    monkeypatch.delattr(os, "fchmod")
+    monkeypatch.delattr(os, "fchown")
+    path = tmp_path / "vault.properties"
+    FsVault(str(path)).storeSecret("conn/pass", "secret")
+    monkeypatch.undo()
+    assert FsVault(str(path)).resolveSecret("conn/pass") == "secret"
+
+
+not_root = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root may write anything"
+)
+
+
+@not_root
+def test_a_read_only_file_is_not_replaced(tmp_path):
+    """As with the old in-place write, a file the backend may not write is
+    left alone, even though the folder is writable."""
+    path = tmp_path / "vault.properties"
+    vault = FsVault(str(path))
+    vault.storeSecret("old", "kept")
+    before = path.read_bytes()
+    os.chmod(path, 0o400)
+    with pytest.raises(PermissionError):
+        vault.storeSecret("new", "lost")
+    assert path.read_bytes() == before
+    assert mode_of(path) == 0o400
+    assert vault.listSecretPaths() == ["old"]
+    assert leftovers(tmp_path) == []
+
+
+def owned_by(path, uid_offset):
+    """``os.stat`` that reports *path* as owned by another user."""
+    real_stat = os.stat
+    target = os.path.realpath(path)
+
+    def fake_stat(p, *args, **kwargs):
+        result = real_stat(p, *args, **kwargs)
+        if os.fspath(p) == target:
+            fields = list(result[:10])
+            fields[4] += uid_offset  # st_uid
+            fields[5] += uid_offset  # st_gid
+            return os.stat_result(fields)
+        return result
+
+    return fake_stat
+
+
+@not_root
+def test_a_file_of_another_user_is_not_taken_over(tmp_path):
+    """Replacing the file would make it the backend's: refused instead."""
+    path = tmp_path / "vault.properties"
+    vault = FsVault(str(path))
+    vault.storeSecret("old", "kept")
+    before = path.read_bytes()
+    with mock.patch.object(os, "stat", owned_by(path, 1)):
+        with pytest.raises(PermissionError):
+            vault.storeSecret("new", "lost")
+    assert path.read_bytes() == before
+    assert vault.listSecretPaths() == ["old"]
+    assert leftovers(tmp_path) == []
+
+
+def test_a_replaced_file_keeps_its_owner_and_group(tmp_path):
+    """A backend running as root writing a file owned by a host user hands
+    the new file to that user, as the in-place write did."""
+    path = tmp_path / "vault.properties"
+    vault = FsVault(str(path))
+    expected = (os.stat(path).st_uid + 7, os.stat(path).st_gid + 7)
+    chowned = []
+    with mock.patch.object(os, "stat", owned_by(path, 7)), mock.patch.object(
+        os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid))
+    ):
+        vault.storeSecret("conn/pass", "secret")
+    assert chowned == [expected]
 
 
 # ---------------------------------------------------- corrupt files
@@ -192,6 +319,8 @@ def test_a_mounted_file_is_written_in_place(tmp_path):
         b"[]",
         b'{"alice": []}',
         b'{"alice": {"Plant": 1}}',
+        b'{"alice": {"Plant": {}}}',  # no name or uri
+        b'{"alice": {"Plant": {"name": "Plant", "uri": ["x"]}}}',
         b"\xff\xfe{}",
     ],
 )

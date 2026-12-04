@@ -530,6 +530,32 @@ def test_store_route_stores_under_the_users_prefix(routes):
     assert routes.kv.data["alice/new/secret"] == "v"
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        vault_module.VaultFileError("/srv/data/vault_alice.properties", OSError()),
+        OSError(28, "No space left on device", "/srv/data/vault_alice.properties"),
+    ],
+)
+def test_vault_storage_errors_are_server_errors_without_detail(
+    routes, monkeypatch, error
+):
+    """A user vault file that cannot be read or written is the server's
+    fault (B1.6c): 500, and the body names no server file."""
+
+    def broken(username):
+        raise error
+
+    monkeypatch.setattr(routes.vault.vault_service, "get_vault", broken)
+    stored = routes.client.post(
+        "/vault/secret", json={"secret_path": "new/secret", "secret_value": "v"}
+    )
+    listed = routes.client.get("/vault/path")
+    for response in (stored, listed):
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Vault storage error"}
+
+
 def test_list_route_returns_only_the_users_paths(routes):
     response = routes.client.get("/vault/path")
     assert response.status_code == 200

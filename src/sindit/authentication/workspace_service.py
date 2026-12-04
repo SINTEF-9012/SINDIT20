@@ -3,8 +3,14 @@ import json
 import os
 import threading
 
+from pydantic import ValidationError
+
 from sindit.util.log import logger
-from sindit.util.private_file import read_private_file, write_private_file
+from sindit.util.private_file import (
+    NotDurableError,
+    read_private_file,
+    write_private_file,
+)
 
 from sindit.authentication.models import User, Workspace
 from sindit.util.environment_and_configuration import get_environment_variable
@@ -44,14 +50,22 @@ def _load_registry(path: str) -> dict:
         raise WorkspaceRegistryError(path, "not UTF-8 text") from exc
     except json.JSONDecodeError as exc:
         raise WorkspaceRegistryError(path, f"invalid JSON: {exc}") from exc
-    if not isinstance(workspaces, dict) or not all(
-        isinstance(user_workspaces, dict)
-        and all(isinstance(ws, dict) for ws in user_workspaces.values())
-        for user_workspaces in workspaces.values()
-    ):
-        raise WorkspaceRegistryError(
-            path, "not an object of users, each an object of workspaces"
-        )
+    shape = "not an object of users, each an object of workspaces"
+    if not isinstance(workspaces, dict):
+        raise WorkspaceRegistryError(path, shape)
+    for user_workspaces in workspaces.values():
+        if not isinstance(user_workspaces, dict):
+            raise WorkspaceRegistryError(path, shape)
+        for ws in user_workspaces.values():
+            if not isinstance(ws, dict):
+                raise WorkspaceRegistryError(path, shape)
+            try:
+                Workspace(**ws)
+            except ValidationError:
+                # Neither the user nor the record is named: only the path.
+                raise WorkspaceRegistryError(
+                    path, "a workspace record lacks a valid name, uri or is_default"
+                ) from None
     return workspaces
 
 
@@ -138,7 +152,12 @@ class WorkspaceService:
         the registry in memory. If the write fails, neither changes (BE-28).
         Call with the lock held."""
         content = json.dumps(workspaces, indent=4).encode("utf-8")
-        write_private_file(self.WORKSPACE_PATH, content)
+        try:
+            write_private_file(self.WORKSPACE_PATH, content)
+        except NotDurableError:
+            # The file has the new content, maybe not yet flushed to disk.
+            self.workspaces = workspaces
+            raise
         self.workspaces = workspaces
 
     def get_current_workspace(self, user: User) -> Workspace:
