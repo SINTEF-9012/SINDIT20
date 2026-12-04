@@ -36,6 +36,7 @@ delete_nodes_query_file = "knowledge_graph/queries/delete_nodes.sparql"
 insert_data_query_file = "knowledge_graph/queries/insert_data.sparql"
 insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
+delete_blank_objects_query_file = "knowledge_graph/queries/delete_blank_objects.sparql"
 get_uris_by_class_uri_query_file = (
     "knowledge_graph/queries/get_uris_by_class_uri.sparql"
 )
@@ -698,16 +699,36 @@ class SINDITKGConnector:
                     for triple in g_old.triples((new_s, new_p, new_o)):
                         g_remove.add(triple)
 
+        # Blank-node objects (children saved without a uri) cannot be named
+        # in a delete; they are matched in the store by subject and predicate.
+        g_delete = Graph()
+        blank_objects = set()
+        for triple in g_remove:
+            if isinstance(triple[2], BNode):
+                blank_objects.add(triple[:2])
+            else:
+                g_delete.add(triple)
+        blank_template = _read_query(delete_blank_objects_query_file)
+        delete_blank_objects = "\n".join(
+            fill_template(
+                blank_template,
+                graph_uri=self._graph_iri(),
+                node_uri=sparql_iri(str(subject)),
+                predicate_uri=sparql_iri(str(predicate)),
+            )
+            for subject, predicate in sorted(blank_objects)
+        )
+
         # Checked and escaped term by term before anything is written.
         insert_data = sparql_triples(g)
-        delete_data = sparql_triples(g_remove)
+        delete_data = sparql_triples(g_delete)
 
         try:
             query = self._query(
                 insert_delete_data_query_file,
-                nodes_uri=subjects_str,
                 insert_data=insert_data,
                 delete_data=delete_data,
+                delete_blank_objects=delete_blank_objects,
             )
 
             query_result = self.__kg_service.graph_update(query)

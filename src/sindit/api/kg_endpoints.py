@@ -28,6 +28,7 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
+from sindit.api.advanced_search_params import reject_filtering_condition
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, SearchOperator
 from sindit.util.log import logger
 from sindit.connectors.streaming_path import (
@@ -653,18 +654,16 @@ async def stream_property(
 async def advanced_search_node(
     type_uri: str = None,
     attribute: str = None,
-    attribute_value: str = None,
+    attribute_value: str = Query(
+        ..., description="Value to search for; see the endpoint description."
+    ),
     is_value_uri: bool = False,
     operator: SearchOperator = None,
-    filtering_condition: str = Query(
-        None,
-        deprecated=True,
-        description="No longer supported (422); use attribute_value and operator.",
-    ),
     depth: int = 1,
     skip: int = 0,
     limit: int = 10,
     current_user: User = Depends(get_current_active_user),
+    _no_filtering_condition: None = Depends(reject_filtering_condition),
 ):
     """
     Advanced search for nodes in the knowledge graph.
@@ -696,16 +695,6 @@ async def advanced_search_node(
     Response:
     - A list of nodes that match the specified criteria.
     """
-    if filtering_condition is not None:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "filtering_condition is no longer supported; use attribute_value "
-                "with operator (one of: "
-                + ", ".join(op.value for op in SearchOperator)
-                + ")"
-            ),
-        )
     try:
         return sindit_kg_connector.find_node_by_attribute(
             type_uri=type_uri,

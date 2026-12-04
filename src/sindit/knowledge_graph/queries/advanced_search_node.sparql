@@ -8,6 +8,8 @@ WHERE {
     [FILTER_BY_TYPE]
 
     [FILTER_BY_ATTRIBUTE]
+    # blank nodes (saved without a uri) cannot be loaded by uri
+    FILTER(isIRI(?node))
 
   }
   [TYPE_HIERARCHY_FILTER]

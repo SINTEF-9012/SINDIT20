@@ -129,6 +129,9 @@ def test_valid_iris_are_bracketed(iri):
         "http://x/a\x85b",
         "http://x/%zz",
         "http://x/a%2",
+        "https://[not-ip]/unit",
+        "http://x/a[1]",
+        "http://host:80a/x",
         "http://x/<a",
         "relative/path",
         "",
@@ -142,6 +145,7 @@ def test_unsafe_or_relative_iris_are_rejected(value):
 
 def test_percent_escapes_and_unicode_are_allowed():
     assert sparql_iri("http://x/a%20b%C3%A6") == "<http://x/a%20b%C3%A6>"
+    assert sparql_iri("https://[::1]:8080/x") == "<https://[::1]:8080/x>"
     assert sparql_iri("urn:x:målestasjon") == "<urn:x:målestasjon>"
 
 
@@ -187,15 +191,19 @@ def test_literals_are_escaped():
         ("'it\\'s'@en", '"it\'s"@en'),
         ('"a"b"', '"\\"a\\"b\\""'),
         ('"a\\qb"', '"\\"a\\\\qb\\""'),
+        ('"\\u0041"@en', '"A"@en'),
+        ('"\\U0001F600"', '"\U0001F600"'),
     ],
 )
 def test_search_values_become_one_term(value, term):
     assert sparql_value(value) == term
 
 
-def test_typed_value_with_unsafe_datatype_is_rejected():
+def test_typed_value_with_unsafe_datatype_or_code_point_is_rejected():
     with pytest.raises(InvalidSparqlValue):
         sparql_value('"a"^^<http://x/t {>')
+    with pytest.raises(InvalidSparqlValue):
+        sparql_value('"\\uD800"')
 
 
 def test_offsets_must_be_non_negative_integers():
@@ -244,6 +252,7 @@ BAD_IRIS = [
     "http://x/a\nb",
     "http://x/a\x7fb",
     "http://x/%zz",
+    "https://[not-ip]/unit",
 ]
 
 
@@ -342,6 +351,37 @@ def test_models_without_uri_are_saved_as_blank_nodes(kg):
     assert "anonymous asset" in {str(q[2]) for q in quads if q[1] == RDFS.label}
 
 
+def test_clearing_an_anonymous_child_keeps_other_data(kg):
+    asset = AbstractAsset(
+        uri=NS + "parent",
+        label="parent",
+        assetDescription="kept",
+        assetProperties=[AbstractAssetProperty(label="anonymous child")],
+    )
+    kg.connector.save_node(asset)
+
+    kg.connector.update_node({"uri": NS + "parent", "assetProperties": None})
+
+    assert stored(kg.service, NS + "parent", GRAPH_MODEL.assetProperties) == []
+    assert stored(kg.service, NS + "parent", GRAPH_MODEL.assetDescription) == ["kept"]
+    assert stored(kg.service, NS + "parent", RDFS.label) == ["parent"]
+
+
+def test_pages_with_anonymous_nodes_still_load(kg):
+    kg.connector.save_node(AbstractAsset(uri=NS + "named", label="named"))
+    kg.connector.save_node(AbstractAsset(label="anonymous asset"))
+
+    # (load_all_nodes uses the same filter; rdflib cannot run its
+    # zero-length property path over a VALUES variable, GraphDB can)
+    by_class = kg.connector.load_nodes_by_class(str(GRAPH_MODEL.AbstractAsset))
+    by_label = kg.connector.find_node_by_attribute(
+        None, "label", "a", operator="contains"
+    )
+
+    for found in [by_class, by_label]:
+        assert [str(node.uri) for node in found] == [NS + "named"]
+
+
 # --- connector: literals are escaped and still match ---------------------------
 
 
@@ -389,6 +429,17 @@ def test_saved_label_is_found_with_a_typed_value(kg):
     )
 
     assert [str(node.uri) for node in found] == [NS + "tricky"]
+
+
+def test_unicode_escaped_tagged_value_matches(kg):
+    node = URIRef(add_asset(kg.service, "tagged"))
+    kg.service.ds.graph(URIRef(NS + "workspace-a")).add(
+        (node, GRAPH_MODEL.assetType, Literal("A", lang="en"))
+    )
+
+    found = kg.connector.find_node_by_attribute(None, "assetType", '"\\u0041"@en')
+
+    assert [str(n.uri) for n in found] == [str(node)]
 
 
 def test_attribute_value_cannot_add_graph_patterns(kg):
@@ -468,3 +519,58 @@ def test_advanced_search_rejects_unknown_operator_and_raw_condition(kg):
             None, None, "10", filtering_condition="?value > 10"
         )
     assert kg.service.queries == []
+
+
+# --- route parameters ----------------------------------------------------------
+# kg_endpoints cannot be imported without GraphDB (BE-76), so the dependency is
+# mounted on a route with the same parameters.
+
+
+@pytest.fixture
+def search_app():
+    from fastapi import Depends, FastAPI, Query
+    from fastapi.testclient import TestClient
+
+    from sindit.api.advanced_search_params import (
+        FILTERING_CONDITION_GONE,
+        reject_filtering_condition,
+    )
+
+    app = FastAPI()
+
+    @app.get("/kg/advanced_search_node")
+    def advanced_search_node(
+        attribute_value: str = Query(...),
+        operator: SearchOperator = None,
+        _no_filtering_condition: None = Depends(reject_filtering_condition),
+    ):
+        return [attribute_value, operator]
+
+    return SimpleNamespace(client=TestClient(app), message=FILTERING_CONDITION_GONE)
+
+
+def test_route_schema_requires_value_and_deprecates_condition(search_app):
+    schema = search_app.client.get("/openapi.json").json()
+    params = {
+        p["name"]: p
+        for p in schema["paths"]["/kg/advanced_search_node"]["get"]["parameters"]
+    }
+    assert params["attribute_value"]["required"] is True
+    assert params["filtering_condition"]["deprecated"] is True
+
+
+def test_route_answers_legacy_condition_with_migration_message(search_app):
+    for query in [
+        "filtering_condition=?value > 10",
+        "filtering_condition=x&attribute_value=1",
+    ]:
+        response = search_app.client.get(f"/kg/advanced_search_node?{query}")
+        assert response.status_code == 422
+        assert response.json()["detail"] == search_app.message
+
+    assert search_app.client.get("/kg/advanced_search_node").status_code == 422
+    assert search_app.client.get(
+        "/kg/advanced_search_node?attribute_value=10&operator=gt"
+    ).json() == ["10", "gt"]
+    bad = search_app.client.get("/kg/advanced_search_node?attribute_value=1&operator=>")
+    assert bad.status_code == 422

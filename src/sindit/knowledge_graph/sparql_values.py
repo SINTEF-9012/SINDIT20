@@ -18,6 +18,7 @@ helpers, never through plain string formatting:
 accepts in place of a free-form FILTER expression.
 """
 
+import ipaddress
 import re
 import unicodedata
 from enum import Enum
@@ -27,6 +28,9 @@ from rdflib import XSD, BNode, Literal, URIRef
 # SPARQL 1.1 IRIREF: '<' ([^<>"{}|^`\]-[#x00-#x20])* '>'
 _IRI_FORBIDDEN = frozenset('<>"{}|^`\\')
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+# RFC 3986 appendix B: scheme, authority, path, query, fragment
+_IRI_PARTS = re.compile(r"([^:/?#]+):(?://([^/?#]*))?([^?#]*)(?:\?[^#]*)?(?:#.*)?")
+_PORT = re.compile(r"[0-9]*", re.ASCII)
 _BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _BNODE_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_\-])?", re.ASCII)
 _INTEGER = re.compile(r"[0-9]+", re.ASCII)
@@ -85,7 +89,32 @@ def sparql_iri(value) -> str:
             raise InvalidSparqlValue(f"Character {ch!r} is not allowed in an IRI")
     if _BAD_PERCENT.search(value):
         raise InvalidSparqlValue(f"Malformed percent escape in IRI: {value!r}")
+    _check_authority(value)
     return f"<{value}>"
+
+
+def _check_authority(value: str):
+    """Brackets only around an IPv6 host, and a port is digits (RFC 3986)."""
+    authority = _IRI_PARTS.fullmatch(value).group(2)
+    rest = value
+    if authority:
+        host_port = authority.rpartition("@")[2]
+        if host_port.startswith("["):
+            host, closed, port = host_port[1:].partition("]")
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError:
+                raise InvalidSparqlValue(f"Not an IPv6 host: {value!r}") from None
+            if not closed or (port and not port.startswith(":")):
+                raise InvalidSparqlValue(f"Malformed host in IRI: {value!r}")
+            port = port[1:]
+            rest = value.replace(host_port, "", 1)
+        else:
+            port = host_port.partition(":")[2]
+        if not _PORT.fullmatch(port):
+            raise InvalidSparqlValue(f"Malformed port in IRI: {value!r}")
+    if "[" in rest or "]" in rest:
+        raise InvalidSparqlValue(f"Brackets outside an IPv6 host in IRI: {value!r}")
 
 
 def sparql_literal(value, datatype=None, lang: str = None) -> str:
@@ -146,20 +175,35 @@ def sparql_int(value) -> str:
 
 # A value written in SPARQL literal syntax, as the advanced-search docs allow:
 # "7.847"^^xsd:float, "text"@en, "text"^^<http://...>, 'text'. The text between
-# the quotes may contain the SPARQL escapes \t \b \n \r \f \" \' \\ and no
-# unescaped quote of the same kind or backslash.
+# the quotes may contain the SPARQL escapes \t \b \n \r \f \" \' \\ \uXXXX
+# \UXXXXXXXX and no unescaped quote of the same kind or backslash.
+_ESCAPE = r"""\\(?:[tbnrf"'\\]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})"""
 _TYPED_VALUE = re.compile(
-    r"""(?:"(?P<dq>(?:[^"\\]|\\[tbnrf"'\\])*)"|'(?P<sq>(?:[^'\\]|\\[tbnrf"'\\])*)')
+    r"""(?:"(?P<dq>(?:[^"\\]|ESC)*)"|'(?P<sq>(?:[^'\\]|ESC)*)')""".replace(
+        "ESC", _ESCAPE
+    )
+    + r"""
         (?:\^\^(?:xsd:(?P<xsd>[A-Za-z]+)|<(?P<iri>[^>]*)>)
            |@(?P<lang>[A-Za-z]+(?:-[A-Za-z0-9]+)*))?""",
     re.DOTALL | re.VERBOSE,
 )
-_ECHAR = re.compile(r"\\([tbnrf\"'\\])")
+_ESCAPE_RE = re.compile(_ESCAPE)
 _ECHAR_VALUES = {"t": "\t", "b": "\b", "n": "\n", "r": "\r", "f": "\f"}
 
 
+def _decode_escape(match) -> str:
+    escape = match.group(0)[1:]
+    if escape[0] in "uU":
+        code = int(escape[1:], 16)
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            raise InvalidSparqlValue(f"Not a Unicode character: \\{escape}")
+        return chr(code)
+    return _ECHAR_VALUES.get(escape, escape)
+
+
 def _decode_echar(text: str) -> str:
-    return _ECHAR.sub(lambda m: _ECHAR_VALUES.get(m.group(1), m.group(1)), text)
+    """Decode SPARQL string escapes, including \\uXXXX and \\UXXXXXXXX."""
+    return _ESCAPE_RE.sub(_decode_escape, text)
 
 
 def sparql_value(value: str, is_uri: bool = False) -> str:
