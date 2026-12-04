@@ -113,7 +113,7 @@ class FakeS3Client:
         if gate is not None:
             entered, release = gate
             entered.set()
-            release.wait(5)
+            release.wait()
         keys = [{"Key": k} for b, k in sorted(self.objects) if b == Bucket]
         return {"Contents": keys} if keys else {}
 
@@ -247,19 +247,19 @@ def _save_connection(api, uri, **fields):
     return connector
 
 
+def _property_body(connection_uri, description="first", key=KEY):
+    return {
+        "uri": PROPERTY,
+        "label": "report",
+        "propertyDescription": description,
+        "bucket": BUCKET,
+        "key": key,
+        "propertyConnection": {"uri": connection_uri},
+    }
+
+
 def _save_property(api, connection_uri, description="first", key=KEY):
-    _post(
-        api,
-        "/kg/s3_object",
-        {
-            "uri": PROPERTY,
-            "label": "report",
-            "propertyDescription": description,
-            "bucket": BUCKET,
-            "key": key,
-            "propertyConnection": {"uri": connection_uri},
-        },
-    )
+    _post(api, "/kg/s3_object", _property_body(connection_uri, description, key))
     return api.connectors.properties[PROPERTY]
 
 
@@ -476,15 +476,26 @@ def test_a_check_finishing_after_a_resave_does_not_overwrite_the_new_url(fresh):
     assert api.poller._properties == {PROPERTY: new}
 
 
-def test_a_url_written_during_a_resave_keeps_the_new_key(fresh, monkeypatch):
+@pytest.mark.parametrize("replacement_starts", [True, False])
+def test_a_url_written_during_a_resave_lands_only_on_its_own_object(
+    fresh, monkeypatch, replacement_starts
+):
     """The poller is storing the old key's download URL when a re-save
     stores another key (the route saves the node before it replaces the
-    property). The URL write must not put the old key back: the node ends
-    with the new key and the new key's upload URL."""
+    property). The old URL must neither put the old key back nor land on
+    the new key: the node ends with the new key and, if the replacement
+    starts, its upload URL, otherwise no URL at all (its connection's
+    secret is missing, so no replacement is built)."""
     api = fresh
     _save_connection(api, CONNECTION_A)
     _save_property(api, CONNECTION_A)  # waits for KEY
     FakeS3Client.objects.add((BUCKET, KEY))  # KEY's upload arrives
+    connection = CONNECTION_A
+    if not replacement_starts:
+        connection = EX + "connection-without-secret"
+        body = {"uri": connection, "type": "s3", "host": "c.s3.invalid", "port": 9000}
+        _post(api, "/kg/connection", {**body, "passwordPath": A_SECRET_PATH})
+        assert connection not in api.connectors.connections
 
     poller_in_kg, resaved, release = (threading.Event() for _ in range(3))
     check = threading.Thread(target=api.poller._check_uploads)
@@ -502,19 +513,20 @@ def test_a_url_written_during_a_resave_keeps_the_new_key(fresh, monkeypatch):
             if reads:  # hold the poller after it read the node
                 result = real(*args, **kwargs)
                 poller_in_kg.set()
-                release.wait(5)
+                release.wait()
                 return result
             poller_in_kg.set()  # hold the poller before it writes
-            release.wait(5)
+            release.wait()
             return real(*args, **kwargs)
 
         monkeypatch.setattr(api.kg, name, call)
 
     hold_poller("load_node_by_uri", reads=True)
-    hold_poller("save_node", reads=False)
-    hold_poller("update_node", reads=False)
+    for write in ("save_node", "update_node", "update_node_if_matches"):
+        hold_poller(write, reads=False)
     resave = threading.Thread(
-        target=_save_property, args=(api, CONNECTION_A), kwargs={"key": OTHER_KEY}
+        target=_post,
+        args=(api, "/kg/s3_object", _property_body(connection, key=OTHER_KEY)),
     )
     check.start()
     try:
@@ -531,13 +543,19 @@ def test_a_url_written_during_a_resave_keeps_the_new_key(fresh, monkeypatch):
 
     node = _stored_node(api)
     assert node["key"] == OTHER_KEY
-    assert (
-        node["propertyValue"] == f"https://s3.invalid/put_object/{BUCKET}/{OTHER_KEY}"
-    )
-    assert node["urlMode"] == "upload"
-    new = api.connectors.properties[PROPERTY]
-    assert new.key == OTHER_KEY
-    assert api.poller._properties == {PROPERTY: new}
+    assert node["propertyConnection"]["uri"] == connection
+    if replacement_starts:
+        new = api.connectors.properties[PROPERTY]
+        assert new.key == OTHER_KEY
+        url = f"https://s3.invalid/put_object/{BUCKET}/{OTHER_KEY}"
+        assert node["propertyValue"] == url
+        assert node["urlMode"] == "upload"
+        assert api.poller._properties == {PROPERTY: new}
+    else:
+        assert PROPERTY not in api.connectors.properties
+        assert node.get("propertyValue") is None
+        assert node.get("urlMode") is None
+        assert api.poller._properties == {}
 
 
 class PendingUpload:

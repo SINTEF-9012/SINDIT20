@@ -1,6 +1,7 @@
 from sindit.connectors.connector import Property
 from sindit.connectors.connector_factory import ObjectBuilder
 from sindit.connectors.connector_factory import property_factory
+from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.knowledge_graph.graph_model import S3ObjectProperty
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.connectors.connector_s3 import S3Connector
@@ -227,23 +228,29 @@ class S3Property(Property):
         Store a presigned URL, its timestamp and the URL mode ("upload" or
         "download") on the property node.
 
-        Only these three fields are written (a partial update): the node's
-        other fields, such as a bucket and key saved meanwhile by a re-save,
-        are never overwritten with an older copy of the node.
+        Only these three fields are written, and only if the stored node
+        still has this property's bucket, key and connection: a URL never
+        lands on a node that was re-saved meanwhile with another object or
+        connection, and never restores older values of other fields.
         """
         self.value = value
         self.timestamp = get_current_local_time()
-        if self.kg_connector is None:
+        if self.kg_connector is None or self.connector is None:
             return
+        node = S3ObjectProperty(
+            uri=self.uri,
+            bucket=self.bucket,
+            key=self.key,
+            propertyConnection=URIRefNode(uri=str(self.connector.uri)),
+            propertyValue=value,
+            propertyValueTimestamp=self.timestamp,
+            urlMode=mode,
+        )
         try:
-            self.kg_connector.update_node(
-                {
-                    "uri": self.uri,
-                    "propertyValue": value,
-                    "propertyValueTimestamp": self.timestamp,
-                    "urlMode": mode,
-                },
-                overwrite=True,
+            self.kg_connector.update_node_if_matches(
+                node,
+                update_keys=["propertyValue", "propertyValueTimestamp", "urlMode"],
+                match_keys=["bucket", "key", "propertyConnection"],
             )
             logger.debug(f"Stored {mode} URL for {self.uri}")
         except Exception as e:
