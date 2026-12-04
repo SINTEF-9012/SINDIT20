@@ -5,7 +5,8 @@ slash path nor a top-level key was passed to eval(), so any user who could save
 a streaming property could run Python in the backend.
 
 Decision 19 in the fix plan: any text without control characters is a literal
-lookup path; expression-style paths are accepted on save but never match.
+lookup path; a path is never evaluated, so an expression-style path only
+matches a key with exactly that text.
 """
 
 import builtins
@@ -13,6 +14,7 @@ import json
 import logging
 
 import pytest
+from pydantic import ValidationError
 
 from sindit.connectors.property_mqtt import MQTTProperty
 from sindit.connectors.streaming_path import (
@@ -29,6 +31,7 @@ MESSAGE = {
     "Temp C": 7,
     "temperature[°C]": 22,
     "data['temperature']": "a literal key, not an expression",
+    "vendor\ue000key": 3,
 }
 
 
@@ -52,6 +55,8 @@ def no_eval(monkeypatch):
         ("Temp C", 7),
         ("temperature[°C]", 22),
         ("data['temperature']", "a literal key, not an expression"),
+        ("vendor\ue000key", 3),
+        ("sensor/readings/0000000000/value", 1),  # leading zeroes don't count
     ],
 )
 def test_lookup_paths_extract_values(path, expected, no_eval):
@@ -83,7 +88,15 @@ def test_non_json_payload_returns_none():
 
 @pytest.mark.parametrize(
     "path",
-    ["temperature[°C]", "data['x'][0]", "a.b", "sensor/readings/0/value", "Temp C"],
+    [
+        "temperature[°C]",
+        "data['x'][0]",
+        "a.b",
+        "sensor/readings/0/value",
+        "Temp C",
+        "zero\u200bwidth",  # format character (Cf): allowed
+        "vendor\ue000key",  # private use (Co): allowed
+    ],
 )
 def test_any_printable_text_is_a_valid_literal_path(path):
     validate_streaming_path(path)
@@ -100,7 +113,6 @@ def test_any_printable_text_is_a_valid_literal_path(path):
         "line\nbreak",
         "del\x7fchar",  # C0 range ends at U+001F; DEL is U+007F
         "next\u0085line",  # C1 control
-        "zero​width",  # format character
         None,
         5,
         True,
@@ -142,14 +154,44 @@ def test_body_check_rejects_non_string_paths(value):
     "body",
     [
         {"uri": "http://x/p"},  # omitted
-        {"uri": "http://x/p", "streamingPath": None},  # explicit null
+        {"uri": "http://x/p", "streamingPath": None},  # null on POST /kg/node
         {"uri": "http://x/p", "streamingPath": "sensor/unit"},
         StreamingProperty(uri="http://x/p", streamingPath="temperature[°C]"),
-        StreamingProperty(uri="http://x/p"),
+        StreamingProperty(uri="http://x/p"),  # omitted on the typed model
     ],
 )
 def test_body_check_accepts_valid_missing_and_null_paths(body):
     check_streaming_paths(body)
+
+
+def test_body_check_ignores_opaque_json_values():
+    body = {
+        "uri": "http://x/asset",
+        "assetProperties": [
+            {"uri": "http://x/p", "propertyValue": {"streamingPath": 5}},
+        ],
+        "propertyValue": {"streamingPath": ["not", "a", "node"]},
+    }
+    check_streaming_paths(body)
+
+
+def test_body_check_still_rejects_invalid_nested_node_next_to_opaque_value():
+    body = {
+        "uri": "http://x/asset",
+        "assetProperties": [
+            {"uri": "http://x/a", "propertyValue": {"streamingPath": 5}},
+            {"uri": "http://x/b", "streamingPath": "a//b"},
+        ],
+    }
+    with pytest.raises(InvalidStreamingPath):
+        check_streaming_paths(body)
+
+
+def test_typed_model_rejects_explicit_null_before_any_handler():
+    # Existing model behaviour: omission is allowed, explicit null is not, so
+    # the typed create endpoints answer 422 for null before the handler runs.
+    with pytest.raises(ValidationError):
+        StreamingProperty(uri="http://x/p", streamingPath=None)
 
 
 # --- the MQTT property -------------------------------------------------------

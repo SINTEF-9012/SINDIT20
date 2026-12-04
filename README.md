@@ -120,7 +120,7 @@ A streaming (MQTT) property's `streamingPath` says which value of a JSON message
 - a single key: `temperature`, `temperature[°C]` (any text is taken literally);
 - slash-separated segments for nested values: `sensor/readings/0/value`, where a segment of digits indexes a list.
 
-The API rejects empty paths, empty segments (`a//b`, `/a`) and control characters with 422. Older paths written as Python expressions (for example `data['sensor']['value']`) are no longer evaluated: they are treated as a literal key, match nothing, and the backend logs a warning once. Rewrite them in the slash form (`sensor/value`).
+The API rejects empty paths, empty segments (`a//b`, `/a`) and control characters with 422. Paths are never evaluated. An older path written as a Python expression (for example `data['sensor']['value']`) is treated as a literal key, so it only matches a key with exactly that text; usually it matches nothing, and then the backend logs a warning once per property. Rewrite such paths in the slash form (`sensor/value`).
 
 ---
 
