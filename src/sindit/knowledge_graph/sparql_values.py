@@ -31,7 +31,7 @@ _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 # RFC 3986 appendix B: scheme, authority, path, query, fragment
 _IRI_PARTS = re.compile(r"([^:/?#]+):(?://([^/?#]*))?([^?#]*)(?:\?[^#]*)?(?:#.*)?")
 _PORT = re.compile(r"[0-9]*", re.ASCII)
-_IP_FUTURE = re.compile(r"v[0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+", re.ASCII)
+_IP_FUTURE = re.compile(r"[vV][0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+", re.ASCII)
 _BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _BNODE_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_\-])?", re.ASCII)
 _INTEGER = re.compile(r"[0-9]+", re.ASCII)
@@ -72,15 +72,18 @@ def fill_template(template: str, **terms) -> str:
 def sparql_iri(value) -> str:
     """Return ``<value>`` after checking that ``value`` is a safe absolute IRI.
 
+    Error messages never repeat the IRI: it may carry user information
+    (``user:password@host``) and messages end up in logs and responses.
+
     Rejects values that are not strings, have no scheme, contain whitespace,
     control characters (including DEL and C1), surrogates or any of
     ``<>"{}|^`\\``, or have a ``%`` not followed by two hex digits. Other
     Unicode characters are allowed, as in IRIs (RFC 3987).
     """
     if not isinstance(value, str):
-        raise InvalidSparqlValue(f"Not an IRI: {value!r}")
+        raise InvalidSparqlValue(f"Not an IRI: a {type(value).__name__}")
     if not _SCHEME.match(value):
-        raise InvalidSparqlValue(f"Not an absolute IRI: {value!r}")
+        raise InvalidSparqlValue("Not an absolute IRI (no scheme)")
     for ch in value:
         if (
             ch in _IRI_FORBIDDEN
@@ -89,7 +92,7 @@ def sparql_iri(value) -> str:
         ):
             raise InvalidSparqlValue(f"Character {ch!r} is not allowed in an IRI")
     if _BAD_PERCENT.search(value):
-        raise InvalidSparqlValue(f"Malformed percent escape in IRI: {value!r}")
+        raise InvalidSparqlValue("Malformed percent escape in IRI")
     _check_authority(value)
     return f"<{value}>"
 
@@ -101,7 +104,7 @@ def _check_authority(value: str):
     rest = value
     if authority:
         if authority.count("@") > 1:
-            raise InvalidSparqlValue(f"More than one '@' in IRI authority: {value!r}")
+            raise InvalidSparqlValue("More than one '@' in IRI authority")
         host_port = authority.rpartition("@")[2]
         if host_port.startswith("["):
             host, closed, port = host_port[1:].partition("]")
@@ -109,19 +112,17 @@ def _check_authority(value: str):
                 try:
                     ipaddress.IPv6Address(host)
                 except ValueError:
-                    raise InvalidSparqlValue(
-                        f"Not an IP literal host: {value!r}"
-                    ) from None
+                    raise InvalidSparqlValue("Not an IP literal host in IRI") from None
             if not closed or (port and not port.startswith(":")):
-                raise InvalidSparqlValue(f"Malformed host in IRI: {value!r}")
+                raise InvalidSparqlValue("Malformed host in IRI")
             port = port[1:]
             rest = value.replace(host_port, "", 1)
         else:
             port = host_port.partition(":")[2]
         if not _PORT.fullmatch(port):
-            raise InvalidSparqlValue(f"Malformed port in IRI: {value!r}")
+            raise InvalidSparqlValue("Malformed port in IRI")
     if "[" in rest or "]" in rest:
-        raise InvalidSparqlValue(f"Brackets outside an IPv6 host in IRI: {value!r}")
+        raise InvalidSparqlValue("Brackets outside an IP literal host in IRI")
 
 
 def sparql_literal(value, datatype=None, lang: str = None) -> str:

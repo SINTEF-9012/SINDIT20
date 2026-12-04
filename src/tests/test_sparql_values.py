@@ -148,6 +148,7 @@ def test_percent_escapes_and_unicode_are_allowed():
     assert sparql_iri("http://x/a%20b%C3%A6") == "<http://x/a%20b%C3%A6>"
     assert sparql_iri("https://[::1]:8080/x") == "<https://[::1]:8080/x>"
     assert sparql_iri("https://[v1.a]/unit") == "<https://[v1.a]/unit>"
+    assert sparql_iri("https://[V1.a]/unit") == "<https://[V1.a]/unit>"
     assert sparql_iri("https://user:pw@host/x") == "<https://user:pw@host/x>"
     assert sparql_iri("urn:x:målestasjon") == "<urn:x:målestasjon>"
 
@@ -297,6 +298,34 @@ def test_unsafe_graph_uri_is_rejected(kg):
         with pytest.raises(Exception):
             kg.connector.set_graph_uri(bad)
     assert kg.connector.get_graph_uri() == NS + "workspace-a"
+
+
+SECRET = "s3cr3t-pw"
+
+
+@pytest.mark.parametrize(
+    "iri",
+    [
+        f"https://user:{SECRET}@x@host/unit",
+        f"https://user:{SECRET}@[not-ip]/unit",
+        f"https://user:{SECRET}@host:8o/unit",
+        f"https://user:{SECRET}@host/%zz",
+        f"https://user:{SECRET}@host/a[1]",
+    ],
+)
+def test_rejected_iri_is_not_repeated_in_errors_or_logs(kg, caplog, iri):
+    caplog.set_level("DEBUG")
+    calls = [
+        lambda: sparql_iri(iri),
+        lambda: kg.connector.get_unit_by_uri(iri),
+        lambda: kg.connector.load_node_by_uri(iri),
+        lambda: kg.connector.set_graph_uri(iri),
+    ]
+    for call in calls:
+        with pytest.raises(Exception) as error:
+            call()
+        assert SECRET not in str(error.value)
+    assert SECRET not in caplog.text
 
 
 def test_save_node_rejects_unsafe_subject(kg):
