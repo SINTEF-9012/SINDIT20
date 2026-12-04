@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from sindit.authentication.models import Token, TokenData, User, UserInDB
 from sindit.util.log import logger
-from sindit.initialize_vault import secret_vault
+from sindit.common.vault.vault import Vault
 from sindit.util.environment_and_configuration import (
     get_environment_variable,
 )
@@ -11,24 +11,81 @@ import jwt
 import os
 from passlib.context import CryptContext
 from jwt.exceptions import InvalidTokenError
+from hvac.exceptions import InvalidPath
 from fastapi import HTTPException, status
 import json
 
 
+# Vault path of the token signing key used when SECRET_KEY is not set.
+SECRET_KEY_VAULT_PATH = "SECRET_KEY"
+
+
+class SigningKeyError(RuntimeError):
+    """The token signing key could not be read from or stored in the vault."""
+
+
+def _read_stored_signing_key(vault: Vault) -> str | None:
+    """Return the stored key, or None if the vault confirms there is none.
+
+    Any other read error stops startup: generating a key then could overwrite
+    a valid stored key and invalidate every issued token.
+    """
+    try:
+        return vault.resolveSecret(SECRET_KEY_VAULT_PATH)
+    except InvalidPath:
+        # HashiCorp Vault raises this for a path that does not exist.
+        return None
+    except Exception as e:  # noqa: BLE001 - vault implementations raise various
+        # Only the error type: the message is not ours to log.
+        raise SigningKeyError(
+            "Could not read the token signing key from the vault "
+            f"({type(e).__name__}). Set SECRET_KEY or make the vault readable."
+        ) from None
+
+
+def load_or_create_signing_key(vault: Vault) -> str:
+    """Return the signing key stored in *vault*, or generate and store one.
+
+    Used when ``SECRET_KEY`` is not set, so that tokens stay valid across
+    restarts. The key itself is never logged.
+    """
+    stored_key = _read_stored_signing_key(vault)
+    if stored_key:
+        logger.info(
+            "SECRET_KEY not set; using the token signing key stored in the vault, "
+            "path: %s",
+            SECRET_KEY_VAULT_PATH,
+        )
+        return stored_key
+
+    key = base64.urlsafe_b64encode(os.urandom(32)).decode("utf-8")
+    if vault.storeSecret(SECRET_KEY_VAULT_PATH, key) is False:
+        # Tokens signed with an unsaved key would stop working after a restart.
+        raise SigningKeyError(
+            "Could not store the generated token signing key in the vault. "
+            "Set SECRET_KEY or make the vault writable."
+        )
+    logger.warning(
+        "SECRET_KEY not set; generated a token signing key and stored it in "
+        "the vault, path: %s. Set SECRET_KEY to manage the key yourself",
+        SECRET_KEY_VAULT_PATH,
+    )
+    return key
+
+
 class InMemoryAuthService(AuthService):
-    def __init__(self):
+    def __init__(self, vault: Vault | None = None):
         self.SECRET_KEY = get_environment_variable(
             "SECRET_KEY", optional=True, default=None
         )
         if not self.SECRET_KEY:
-            # Generate a random secret key
-            self.SECRET_KEY = base64.urlsafe_b64encode(os.urandom(32)).decode("utf-8")
-            logger.info(
-                "Secret key not set for token generation, using random key: %s",
-                self.SECRET_KEY,
-            )
-            logger.info("Secret key was stored to the vault, path: SECRET_KEY")
-            secret_vault.storeSecret("SECRET_KEY", self.SECRET_KEY)
+            if vault is None:
+                # Imported here so that this module can be imported (and
+                # tested) without a configured vault.
+                from sindit.initialize_vault import secret_vault
+
+                vault = secret_vault
+            self.SECRET_KEY = load_or_create_signing_key(vault)
 
         self.ALGORITHM = "HS256"
         self.ACCESS_TOKEN_EXPIRE_MINUTES = 30

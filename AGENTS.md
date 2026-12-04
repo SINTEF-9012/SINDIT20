@@ -234,6 +234,7 @@ poetry run coverage report
 ### Authentication
 - `USE_KEYCLOAK` - Enable Keycloak auth (`True`/`False`)
 - `KEYCLOAK_SERVER_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET`
+- `SECRET_KEY` - Token signing key (in-memory auth); if unset, the key stored in the vault at `SECRET_KEY` is used, or generated and stored on first start (never logged)
 - `USER_PATH` - Path to user JSON (in-memory auth)
 - `WORKSPACE_PATH` - Path to workspace JSON
 
