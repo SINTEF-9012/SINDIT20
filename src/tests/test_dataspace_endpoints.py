@@ -748,8 +748,9 @@ def test_connection_route_does_not_report_starting_without_its_secret(
             },
             headers=_auth(api, "alice"),
         )
+        registered = uri in api.setup_connectors.connections
     finally:
         api.setup_connectors.connections.pop(uri, None)
     assert response.status_code == 200, response.text
     assert response.json() == {"result": True}
-    assert uri not in api.setup_connectors.connections
+    assert not registered

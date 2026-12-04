@@ -13,6 +13,7 @@ no external service is contacted.
 """
 
 import importlib
+import logging
 import secrets
 import sys
 import threading
@@ -28,6 +29,8 @@ from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 GLOBAL_ONLY_PATH = "SECRET_KEY"
 OWN_PATH = "connection/password"
 EX = "http://example.org/test#"
+WS_ALICE = "http://sindit.invalid/workspace#alice/default"
+WS_BOB = "http://sindit.invalid/workspace#bob/default"
 
 _FRESH = (
     "sindit.initialize_kg_connectors",
@@ -122,6 +125,11 @@ def env(modules):
         modules.connectors.connections.clear()
         modules.connectors.properties.clear()
         modules.ai.ai_model_invokers.clear()
+        modules.connectors._connection_workspaces.clear()
+        modules.connectors._detached_properties.clear()
+        modules.ai._invoker_workspaces.clear()
+        modules.ai._detached_inference_properties.clear()
+        modules.kg.get_graph_uri.return_value = WS_ALICE
         modules.ai.ai_inference_properties.clear()
 
     reset()
@@ -211,9 +219,33 @@ def test_connection_without_secret_paths_still_starts(env):
     assert Recorder.started == [EX + "connection"]
 
 
-def _saved_with(env, field):
-    """Values of ``field`` on the nodes saved to the knowledge graph."""
-    return [getattr(c.args[0], field) for c in env.kg.save_node.call_args_list]
+def _saved_with(env, field, workspace=WS_ALICE):
+    """Values of ``field`` on the nodes saved to the knowledge graph, all
+    through a connector bound to ``workspace``."""
+    bound = env.kg.for_graph
+    assert {c.args[0] for c in bound.call_args_list} <= {workspace}
+    assert not env.kg.save_node.called
+    return [getattr(c.args[0], field) for c in bound.return_value.save_node.mock_calls]
+
+
+def _property(registry, uri):
+    prop = types.SimpleNamespace(uri=uri, connector=None)
+    registry[uri] = prop
+    return prop
+
+
+class DeferredPool:
+    """Holds submitted background tasks until ``run`` is called."""
+
+    def __init__(self):
+        self.tasks = []
+
+    def submit(self, fn):
+        self.tasks.append(fn)
+
+    def run(self):
+        while self.tasks:
+            self.tasks.pop(0)()
 
 
 def test_failed_connection_replacement_stops_the_old_connector(env):
@@ -221,7 +253,7 @@ def test_failed_connection_replacement_stops_the_old_connector(env):
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _connection(passwordPath=OWN_PATH)
     old = env.connectors.update_connection_node(node, username="alice")
-    prop = types.SimpleNamespace(uri=EX + "property", connector=None)
+    prop = _property(env.connectors.properties, EX + "property")
     old.attach(prop)
     alice.deleteSecret(OWN_PATH)
 
@@ -233,6 +265,70 @@ def test_failed_connection_replacement_stops_the_old_connector(env):
     assert prop.connector is None
     assert _saved_with(env, "isConnected")[-1] is False
     assert len(Recorder.built) == 1
+
+
+def test_connection_gets_its_properties_back_when_the_secret_returns(env):
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    node = _connection(passwordPath=OWN_PATH)
+    old = env.connectors.update_connection_node(node, username="alice")
+    prop = _property(env.connectors.properties, EX + "property")
+    old.attach(prop)
+    alice.deleteSecret(OWN_PATH)
+    env.connectors.update_connection_node(node, username="alice")
+
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    try:
+        new = env.connectors.update_connection_node(node, username="alice")
+    finally:
+        alice.deleteSecret(OWN_PATH)
+
+    assert new is not None and new is not old
+    assert env.connectors.connections[str(node.uri)] is new
+    assert prop.connector is new
+    assert new._observers == {prop.uri: prop}
+
+
+def test_failed_replacement_leaves_another_workspaces_connection_running(env):
+    bob = env.vault.vault_service.get_vault("bob")
+    bob.storeSecret(OWN_PATH, secrets.token_hex(16))
+    env.kg.get_graph_uri.return_value = WS_BOB
+    try:
+        bobs = env.connectors.update_connection_node(
+            _connection(passwordPath=OWN_PATH), username="bob"
+        )
+    finally:
+        bob.deleteSecret(OWN_PATH)
+    prop = _property(env.connectors.properties, EX + "property")
+    bobs.attach(prop)
+
+    # Alice saves a connection with the same URI; her vault lacks the path.
+    env.kg.get_graph_uri.return_value = WS_ALICE
+    result = env.connectors.update_connection_node(
+        _connection(passwordPath=OWN_PATH), username="alice"
+    )
+
+    assert result is None
+    assert env.connectors.connections[EX + "connection"] is bobs
+    assert Recorder.stopped == [EX + "connection"]  # only the stop before start
+    assert prop.connector is bobs
+
+
+def test_queued_start_of_a_retired_connection_does_not_run(env, monkeypatch):
+    pool = DeferredPool()
+    monkeypatch.setattr(env.connectors, "_connection_pool", pool)
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    node = _connection(passwordPath=OWN_PATH)
+    env.connectors.update_connection_node(node, async_start=True, username="alice")
+    assert len(pool.tasks) == 1 and Recorder.started == []
+    alice.deleteSecret(OWN_PATH)
+    env.connectors.update_connection_node(node, username="alice")
+
+    pool.run()
+
+    assert Recorder.started == []
+    assert str(node.uri) not in env.connectors.connections
 
 
 # --------------------------------------------------------- AI deployments
@@ -281,19 +377,82 @@ def test_failed_deployment_replacement_stops_the_old_invoker(env):
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _deployment(OWN_PATH)
     old = env.ai.update_deployment_invoker(node, username="alice")
-    prop = types.SimpleNamespace(uri=EX + "inference", connector=None)
+    prop = _property(env.ai.ai_inference_properties, EX + "inference")
     old.attach(prop)
-    env.ai.ai_inference_properties[prop.uri] = prop
     alice.deleteSecret(OWN_PATH)
 
     result = env.ai.update_deployment_invoker(node, username="alice")
 
     assert result is None
     assert env.ai.ai_model_invokers == {}
-    assert env.ai.ai_inference_properties == {}
+    assert prop.connector is None
     assert Recorder.stopped[-1] == str(node.uri)
     assert _saved_with(env, "isActive")[-1] is False
     assert len(Recorder.built) == 1
+
+
+def test_deployment_gets_its_properties_back_when_the_key_returns(env):
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    node = _deployment(OWN_PATH)
+    old = env.ai.update_deployment_invoker(node, username="alice")
+    prop = _property(env.ai.ai_inference_properties, EX + "inference")
+    old.attach(prop)
+    alice.deleteSecret(OWN_PATH)
+    env.ai.update_deployment_invoker(node, username="alice")
+
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    try:
+        new = env.ai.update_deployment_invoker(node, username="alice")
+    finally:
+        alice.deleteSecret(OWN_PATH)
+
+    assert env.ai.ai_model_invokers[str(node.uri)] is new
+    assert prop.connector is new
+    assert new._observers == {prop.uri: prop}
+
+
+def test_failed_replacement_leaves_another_workspaces_invoker_running(env):
+    bob = env.vault.vault_service.get_vault("bob")
+    bob.storeSecret(OWN_PATH, secrets.token_hex(16))
+    env.kg.get_graph_uri.return_value = WS_BOB
+    try:
+        bobs = env.ai.update_deployment_invoker(_deployment(OWN_PATH), username="bob")
+    finally:
+        bob.deleteSecret(OWN_PATH)
+
+    env.kg.get_graph_uri.return_value = WS_ALICE
+    result = env.ai.update_deployment_invoker(_deployment(OWN_PATH), username="alice")
+
+    assert result is None
+    assert env.ai.ai_model_invokers[EX + "deployment"] is bobs
+    assert Recorder.stopped == []
+
+
+def test_background_failure_saves_the_status_in_the_callers_workspace(env, monkeypatch):
+    pool = DeferredPool()
+    monkeypatch.setattr(env.ai, "_pool", pool)
+    env.ai.update_deployment_invoker(
+        _deployment(GLOBAL_ONLY_PATH), async_start=True, username="alice"
+    )
+    # Another request switches the shared graph before the task runs.
+    env.kg.get_graph_uri.return_value = WS_BOB
+
+    pool.run()
+
+    assert _saved_with(env, "isActive", workspace=WS_ALICE) == [False]
+
+
+def test_failed_status_save_is_logged(env, caplog):
+    env.kg.for_graph.return_value.save_node.side_effect = RuntimeError("kg down")
+    try:
+        with caplog.at_level(logging.ERROR):
+            env.ai.update_deployment_invoker(
+                _deployment(GLOBAL_ONLY_PATH), username="alice"
+            )
+    finally:
+        env.kg.for_graph.return_value.save_node.side_effect = None
+    assert "could not save the status" in caplog.text
 
 
 # ------------------------------------------------------------------ vault
