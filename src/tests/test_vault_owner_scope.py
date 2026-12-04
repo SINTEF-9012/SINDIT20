@@ -218,8 +218,8 @@ def test_connection_without_secret_paths_still_starts(env):
 
 
 class PropertyDouble:
-    """Stands in for an attached property; records ``cleanup``, which for an
-    S3 property deletes the stored object."""
+    """Stands in for an attached property; records ``cleanup`` (called when
+    a property is detached)."""
 
     def __init__(self, uri):
         self.uri = uri
@@ -235,8 +235,7 @@ class PropertyDouble:
 
 def test_failed_connection_replacement_leaves_the_old_one_running(env):
     """Decision 21: the running connector keeps its earlier secret; teardown
-    moves to B2.2. Nothing is detached or cleaned up (an S3 property's
-    cleanup deletes its object)."""
+    moves to B2.2. Nothing is detached or cleaned up."""
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _connection(passwordPath=OWN_PATH)
@@ -270,9 +269,8 @@ def _refresh_nodes(env, monkeypatch, connection, prop_node):
 
 def test_bulk_refresh_keeps_properties_of_a_connection_not_rebuilt(env, monkeypatch):
     """The property pass of a refresh must not replace (detach and clean up)
-    the property of a connection whose rebuild failed: it is still attached
-    to the running connector, and cleaning up an S3 property deletes its
-    object."""
+    the property of a connection whose rebuild failed: it stays attached to
+    the running connector (decision 21)."""
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _connection(passwordPath=OWN_PATH)

@@ -37,6 +37,7 @@ insert_data_query_file = "knowledge_graph/queries/insert_data.sparql"
 insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
 delete_blank_objects_query_file = "knowledge_graph/queries/delete_blank_objects.sparql"
+update_if_matches_query_file = "knowledge_graph/queries/update_if_matches.sparql"
 get_uris_by_class_uri_query_file = (
     "knowledge_graph/queries/get_uris_by_class_uri.sparql"
 )
@@ -752,6 +753,53 @@ class SINDITKGConnector:
             raise Exception(f"Failed to update the node. Reason: {e}")
 
         return query_result.ok
+
+    def update_node_if_matches(
+        self, node: RDFModel, update_keys: list, match_keys: list
+    ) -> bool:
+        """Replace the values of ``update_keys`` of ``node`` in the graph
+        with ``node``'s, only if the stored node has ``node``'s values for
+        every key in ``match_keys``; otherwise change nothing.
+
+        The check and the write are one SPARQL update, so a save that
+        changes a matched value cannot fall between them. A key of
+        ``update_keys`` that ``node`` has no value for is cleared. Values
+        must not be blank nodes (nested objects).
+        """
+        subject = URIRef(str(node.uri))
+        g_full = node.g()
+
+        def triples(keys, required):
+            g, predicates = Graph(), []
+            for key in keys:
+                predicate = node.mapping.get(key)
+                if predicate is None:
+                    raise ValueError(f"Unknown field {key!r}")
+                if isinstance(predicate, MapTo):
+                    predicate = predicate.value
+                predicates.append(predicate)
+                found = list(g_full.triples((subject, predicate, None)))
+                if required and not found:
+                    raise ValueError(f"No value to match for {key!r}")
+                for triple in found:
+                    if isinstance(triple[2], BNode):
+                        raise ValueError(f"Field {key!r} holds a nested object")
+                    g.add(triple)
+            return g, predicates
+
+        insert, predicates = triples(update_keys, required=False)
+        match, _ = triples(match_keys, required=True)
+        query = self._query(
+            update_if_matches_query_file,
+            node_uri=sparql_iri(str(subject)),
+            predicates=" ".join(sparql_iri(str(p)) for p in predicates),
+            insert_data=sparql_triples(insert),
+            match_data=sparql_triples(match),
+        )
+        result = self.__kg_service.graph_update(query)
+        if not result.ok:
+            raise Exception(f"Failed to update the node. Reason: {result.content}")
+        return True
 
     def save_node(
         self,
