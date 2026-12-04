@@ -29,6 +29,10 @@ from sindit.knowledge_graph.graph_model import (
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.util.log import logger
+from sindit.connectors.streaming_path import (
+    InvalidStreamingPath,
+    validate_streaming_path,
+)
 
 from sindit.api.api import app
 
@@ -319,6 +323,19 @@ async def create_database_property(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _check_streaming_path(path) -> None:
+    """Reject a streamingPath that is not a plain lookup path (422).
+
+    None is allowed: the field is optional.
+    """
+    if path is None:
+        return
+    try:
+        validate_streaming_path(str(path))
+    except InvalidStreamingPath as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 # StreamingProperty
 @app.post("/kg/streaming_property", tags=["Knowledge Graph"])
 async def create_streaming_property(
@@ -334,6 +351,7 @@ async def create_streaming_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_path(node.streamingPath)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -508,6 +526,8 @@ async def update_node(
     }
     ```
     """
+    if isinstance(node, dict) and "streamingPath" in node:
+        _check_streaming_path(node["streamingPath"])
     try:
         result = sindit_kg_connector.update_node(node, overwrite=overwrite)
         if result:
