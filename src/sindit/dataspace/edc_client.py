@@ -19,6 +19,13 @@ from sindit.util.client_api import ClientAPI
 from sindit.util.log import logger
 
 
+def _status(response: requests.Response) -> str:
+    """The numeric status of an EDC response, nothing the server wrote: error
+    bodies (and, through proxies, reason phrases) can echo asset data
+    addresses, which hold the callback key."""
+    return f"HTTP {response.status_code}"
+
+
 class EDCManagementClientError(Exception):
     """Raised on any unrecoverable interaction with the EDC Management API."""
 
@@ -123,13 +130,10 @@ class EDCManagementClient:
             )
 
         if response.status_code not in ok_statuses:
+            # Status only: EDC bodies can echo data addresses with the
+            # callback key (BE-27).
             logger.debug(
-                "EDC %s %s%s -> %s: %s",
-                method,
-                self.endpoint,
-                path,
-                response.status_code,
-                response.text,
+                "EDC %s %s%s -> %s", method, self.endpoint, path, _status(response)
             )
         return response
 
@@ -167,7 +171,7 @@ class EDCManagementClient:
         )
         if response.status_code != 200:
             raise EDCManagementClientError(
-                f"Failed to list assets: {response.status_code} {response.text}"
+                f"Failed to list assets: {_status(response)}"
             )
         data = response.json()
         if isinstance(data, list):
@@ -182,8 +186,7 @@ class EDCManagementClient:
             return None
         if response.status_code != 200:
             raise EDCManagementClientError(
-                f"Failed to get asset {asset_id}: "
-                f"{response.status_code} {response.text}"
+                f"Failed to get asset {asset_id}: " f"{_status(response)}"
             )
         return response.json()
 
@@ -206,9 +209,7 @@ class EDCManagementClient:
                 )
             self.update_asset(asset_id, asset_payload)
             return asset_id
-        raise EDCManagementClientError(
-            f"Failed to create asset: {response.status_code} {response.text}"
-        )
+        raise EDCManagementClientError(f"Failed to create asset: {_status(response)}")
 
     def update_asset(self, asset_id: str, asset_payload: dict) -> None:
         response = self._request(
@@ -216,8 +217,7 @@ class EDCManagementClient:
         )
         if response.status_code not in (200, 204):
             raise EDCManagementClientError(
-                f"Failed to update asset {asset_id}: "
-                f"{response.status_code} {response.text}"
+                f"Failed to update asset {asset_id}: " f"{_status(response)}"
             )
 
     def delete_asset(self, asset_id: str) -> bool:
@@ -249,7 +249,7 @@ class EDCManagementClient:
                     "agreement(s): %s",
                     asset_id,
                     len(agreements),
-                    retry.text,
+                    _status(retry),
                 )
                 return False
             return True
@@ -314,8 +314,7 @@ class EDCManagementClient:
         if response.status_code == 409:
             return payload.get("@id")
         raise EDCManagementClientError(
-            f"Failed to create policy definition: "
-            f"{response.status_code} {response.text}"
+            f"Failed to create policy definition: " f"{_status(response)}"
         )
 
     def get_policy_definition(self, policy_id: str) -> dict | None:
@@ -343,8 +342,7 @@ class EDCManagementClient:
         if response.status_code == 409:
             return payload.get("@id")
         raise EDCManagementClientError(
-            f"Failed to create contract definition: "
-            f"{response.status_code} {response.text}"
+            f"Failed to create contract definition: " f"{_status(response)}"
         )
 
     def delete_contract_definition(self, contract_def_id: str) -> bool:
@@ -380,7 +378,7 @@ class EDCManagementClient:
             if response.status_code in (200, 204):
                 return
         raise EDCManagementClientError(
-            f"Failed to put secret {name}: " f"{response.status_code} {response.text}"
+            f"Failed to put secret {name}: " f"{_status(response)}"
         )
 
     def delete_secret(self, name: str) -> bool:

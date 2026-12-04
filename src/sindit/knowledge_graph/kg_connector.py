@@ -95,6 +95,15 @@ class SINDITKGConnector:
         except Exception as e:
             raise Exception(f"Failed to set the graph uri. Reason: {e}")
 
+    def for_graph(self, graph_uri: str) -> "SINDITKGConnector":
+        """Return a connector on the same KG service that reads and writes
+        ``graph_uri`` only. Neither connector's graph changes the other's, so
+        code without a user request (e.g. the dataspace callback) can read a
+        workspace without switching the shared connector's graph."""
+        scoped = SINDITKGConnector(self.__kg_service)
+        scoped.set_graph_uri(graph_uri)
+        return scoped
+
     def get_graph_uris(self):
         with open(list_named_graphs_query_file, "r") as f:
             try:

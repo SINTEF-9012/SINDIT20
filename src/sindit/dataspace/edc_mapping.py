@@ -90,6 +90,58 @@ def asset_belongs_to(
     return True
 
 
+# Data-address fields an API response may show, by local name. Everything
+# else is dropped, in particular ``authCode`` (the callback key) and
+# ``authKey``: the EDC needs them, the browser does not (BE-27).
+PUBLIC_DATA_ADDRESS_FIELDS = frozenset(
+    {
+        "@type",
+        "type",
+        "name",
+        "baseUrl",
+        "queryParams",
+        "proxyQueryParams",
+        "proxyPath",
+        "proxyMethod",
+        "proxyBody",
+        "method",
+        "path",
+        "contentType",
+    }
+)
+
+
+def _local_name(key: str) -> str:
+    """``edc:authCode``, ``https://w3id.org/edc/v0.0.1/ns/authCode`` and
+    ``authCode`` all have the local name ``authCode``."""
+    if key.startswith("@"):
+        return key
+    return key.replace("#", "/").replace(":", "/").rsplit("/", 1)[-1]
+
+
+def redact_asset_secrets(asset: Any) -> Any:
+    """Return a copy of an EDC asset record whose data address (under any
+    spelling of ``dataAddress``) keeps only :data:`PUBLIC_DATA_ADDRESS_FIELDS`
+    (matched by local name, so compact and expanded JSON-LD keys are covered).
+    """
+    if not isinstance(asset, dict):
+        return asset
+    redacted = dict(asset)
+    for slot, data_address in asset.items():
+        if _local_name(slot) != "dataAddress":
+            continue
+        if isinstance(data_address, dict):
+            redacted[slot] = {
+                key: value
+                for key, value in data_address.items()
+                if _local_name(key) in PUBLIC_DATA_ADDRESS_FIELDS
+            }
+        else:
+            # Unexpected shape (e.g. an expanded JSON-LD list): show nothing.
+            redacted[slot] = {}
+    return redacted
+
+
 def build_http_asset(
     node: Any,
     sindit_api_base_url: str,
