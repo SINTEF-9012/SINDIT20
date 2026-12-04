@@ -28,18 +28,19 @@ This will build the GraphDB docker image and the FastAPI docker image.
 The FastAPI documentation will be exposed at: `http://0.0.0.0:9017`
 
 ### GraphDB port
-GraphDB runs with security off, so anyone who can reach its port can read and delete every user's data. The backend reaches it over the internal Compose network (`graphdb:7200`). For local development (the workbench, or a backend run outside Docker), Compose also publishes it on the Docker host's loopback interface only: `http://localhost:7200` on that machine. Do not change the binding to all interfaces. To open the workbench of a GraphDB on a server, use an SSH tunnel (`ssh -L 7200:localhost:7200 <server>`, then `http://localhost:7200`).
+GraphDB runs with security off, so anyone who can reach its port can read and delete every user's data. The backend reaches it over the internal Compose network (`graphdb:7200`). For local development (the workbench, or a backend run outside Docker), Compose also publishes it on the Docker host's loopback interface only: `http://localhost:7200` on that machine. Do not change the binding to all interfaces. To open the workbench of a GraphDB on a server, use an SSH tunnel (`ssh -L 7200:localhost:7200 <server>`, then `http://localhost:7200`). Docker Engine before 28.0.0 does not stop other machines on the same local network from reaching containers directly (also ports published on `127.0.0.1`): on a server, use Docker 28.0.0 or later, or a host firewall that drops traffic to the container networks from outside.
 
 ### Accounts (in-memory authentication)
-The image contains no accounts and no development files: the Docker entrypoint copies nothing into `./data_sindit`, and the image does not include `user.json`, the `*.env` files or local vault and workspace files from `src/sindit/environment_and_configuration` (`.dockerignore`). On a new installation the backend creates an empty `./data_sindit/user.json` on first start, and nobody can log in until you add the first account there (see [Add a user](#add-a-user)) and restart the backend.
+The image contains no accounts and no development files: the Docker entrypoint copies nothing into `./data_sindit`, and the image does not include `user.json`, the `*.env` files or local vault and workspace files from `src/sindit/environment_and_configuration` (`.dockerignore`). On a new installation the backend creates an empty `./data_sindit/user.json` (mode 0600) on first start, and nobody can log in until you add the first account there (see [Add a user](#add-a-user)) and restart the backend.
 
+- The backend restricts an existing account file that others can read or write to its owner (mode 0600) when it starts; this also applies to the tracked file below in a local checkout.
 - `src/sindit/environment_and_configuration/user.json` holds development accounts for running the backend locally outside Docker. Their passwords are known from the repository: never use that file on a machine others can reach.
 - **Upgrading a deployment:** a `./data_sindit/user.json` created by an earlier image holds those development accounts. Delete them from the file, or give them new passwords, and restart the backend.
 
 ### Keycloak with Docker Compose
 With `USE_KEYCLOAK=True` in `docker_environment_backend.env`:
 
-- **Client secret:** Compose passes `KEYCLOAK_CLIENT_SECRET` from the shell, or from a `.env` file next to `docker-compose.yaml` (git-ignored), for example `KEYCLOAK_CLIENT_SECRET=<the sindit client's secret from Keycloak>`. It is never stored in the committed environment files.
+- **Client secret:** Compose passes `KEYCLOAK_CLIENT_SECRET` from the shell, or from a `.env` file next to `docker-compose.yaml` (git-ignored, and kept out of the image's build context), for example `KEYCLOAK_CLIENT_SECRET=<the sindit client's secret from Keycloak>`. `docker_environment_backend.env` holds no client secret. Do not reuse the value in `dev_environment_backend.env`, which is for local development only.
 - **Server URL:** `KEYCLOAK_SERVER_URL` is the URL the backend container uses to reach Keycloak (`localhost` would be the backend container itself). The default, `http://host.docker.internal:8081`, reaches a Keycloak started with `keycloak/docker-compose.keycloak.yaml` on the same host with its default port and `KC_HTTP_BIND=0.0.0.0`. If Keycloak is bound to `127.0.0.1` or runs elsewhere, set its public URL instead.
 
 ### Vault and workspace files
