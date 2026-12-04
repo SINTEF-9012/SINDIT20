@@ -413,6 +413,8 @@ Answer decision 4 (stored format; needs a migration of existing offers).
 
 **Tests:** re-saving and refreshing keep the object (S3 client mocked); replacing a property keeps the new one registered.
 
+Also: !10 finding 17 (refresh with replace=True after a connection change detaches and cleans up an S3 property through the old connection); B3.1a runs next after B1.6a (owner, 2026-12-04)
+
 - **BE-17 – Re-saving, refreshing or deleting an S3 property deletes the S3 object it points to** (must-fix, confirmed)
   - Problem: _update_property_sync detaches the old property whenever replace=True; Connector.detach calls property.cleanup() with the default delete_s3_object=True, so S3Property deletes bucket/key. POST /kg/property/s3 on an existing property, a refresh with replacement and DELETE /kg/node all reach it.
   - Fails when: A user edits the description of an S3 property (or presses Refresh); the referenced object is deleted from the bucket while the KG still references it.
