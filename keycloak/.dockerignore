@@ -1,0 +1,7 @@
+# Build context of the Keycloak image: only what the Dockerfile copies, so the
+# operator's .env (admin password, client secret) never reaches the builder.
+*
+!Dockerfile
+!entrypoint.sh
+!keycloak-ready.sh
+!import/sindit-realm.json

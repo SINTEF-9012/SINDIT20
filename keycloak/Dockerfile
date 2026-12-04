@@ -28,9 +28,11 @@ ENV KC_METRICS_ENABLED=true
 ENV KC_HTTP_ENABLED=true
 ENV KC_PROXY_HEADERS=xforwarded
 
-COPY import/ /opt/keycloak/data/import/
+# Only the reviewed realm file (no users, keys or secrets; see README.md).
+COPY import/sindit-realm.json /opt/keycloak/data/import/
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY keycloak-ready.sh /usr/local/bin/keycloak-ready
+RUN chmod +x /entrypoint.sh /usr/local/bin/keycloak-ready
 
 EXPOSE 8080 9000
 

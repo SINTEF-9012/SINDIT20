@@ -21,6 +21,11 @@ services:
       # on the first start; the backend uses the same value.
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?KEYCLOAK_CLIENT_SECRET is required, see README.md}
       STARTUP_TIMEOUT: ${STARTUP_TIMEOUT:-300}
+      # X-Forwarded-* headers are trusted only from these addresses (as seen in
+      # the container). Default: Docker's networks, i.e. a reverse proxy on this
+      # host reaching the published port; direct clients from elsewhere cannot
+      # claim another address or HTTPS. See README.md, Reverse proxy.
+      KC_PROXY_TRUSTED_ADDRESSES: ${KC_PROXY_TRUSTED_ADDRESSES:-172.16.0.0/12}
     volumes:
       - data_postgres:/var/lib/postgresql/data
     ports:
@@ -28,7 +33,7 @@ services:
       # Management interface (health, metrics): this host only.
       - "127.0.0.1:9000:9000"
     healthcheck:
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000"]
+      test: ["CMD", "/usr/local/bin/keycloak-ready"]
       interval: 5s
       timeout: 5s
       retries: 30

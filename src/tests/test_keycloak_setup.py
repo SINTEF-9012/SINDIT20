@@ -119,42 +119,81 @@ def _looks_like_key_material(text):
 
 # --- BE-08: no keys, secrets, users or credentials in the realm import -------
 
+# Every file in import/, not only the one the image copies: a second realm or a
+# user export placed there must not hold secrets or personal data either.
+IMPORT_FILES = sorted((KEYCLOAK / "import").glob("*.json"))
+import_files = pytest.mark.parametrize(
+    "path", IMPORT_FILES, ids=[path.name for path in IMPORT_FILES]
+)
 
-def test_realm_has_no_users():
-    realm = _realm()
-    for field in ("users", "federatedUsers"):
-        present = bool(realm.get(field))  # never shown: personal data
-        assert not present, f"the realm import contains {field}"
+
+def _load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_realm_has_no_secret_or_credential_values():
+def _realms(data):
+    """A realm export holds one realm or a list of realms."""
+    return data if isinstance(data, list) else [data]
+
+
+def test_import_folder_holds_the_realm_file():
+    assert REALM in IMPORT_FILES
+
+
+@import_files
+def test_import_has_no_users(path):
+    for realm in _realms(_load(path)):
+        for field in ("users", "federatedUsers"):
+            present = bool(realm.get(field))  # never shown: personal data
+            assert not present, f"{path.name} contains {field}"
+
+
+@import_files
+def test_import_has_no_secret_or_credential_values(path):
     found = [
-        path
-        for path, key, value in _walk(_realm())
+        json_path
+        for json_path, key, value in _walk(_load(path))
         if key in SECRET_FIELDS and not _is_empty_or_placeholder(value)
     ]
     assert not found, "secret or credential values at: " + ", ".join(found)
 
 
-def test_realm_has_no_realm_keys():
+@import_files
+def test_import_has_no_realm_keys(path):
     """Keycloak generates the realm keys itself; none are imported."""
-    components = _realm().get("components") or {}
-    present = bool(components.get("org.keycloak.keys.KeyProvider"))
-    assert not present, "the realm import contains key providers"
+    for realm in _realms(_load(path)):
+        components = realm.get("components") or {}
+        present = bool(components.get("org.keycloak.keys.KeyProvider"))
+        assert not present, f"{path.name} contains key providers"
 
 
-def test_realm_has_no_key_material_anywhere():
+@import_files
+def test_import_has_no_key_material_anywhere(path):
     found = [
-        path for path, text in _strings(_realm()) if _looks_like_key_material(text)
+        json_path
+        for json_path, text in _strings(_load(path))
+        if _looks_like_key_material(text)
     ]
     assert not found, "values that look like key material at: " + ", ".join(found)
 
 
-def test_realm_has_no_personal_data():
-    realm = _realm()
-    found = [path for path, key, _ in _walk(realm) if key in PERSONAL_FIELDS]
-    found += [path for path, text in _strings(realm) if EMAIL.search(text)]
+@import_files
+def test_import_has_no_personal_data(path):
+    data = _load(path)
+    found = [json_path for json_path, key, _ in _walk(data) if key in PERSONAL_FIELDS]
+    found += [json_path for json_path, text in _strings(data) if EMAIL.search(text)]
     assert not found, "personal data at: " + ", ".join(found)
+
+
+def test_image_copies_only_the_reviewed_realm_file():
+    copies = [
+        line.split()
+        for line in DOCKERFILE.read_text().splitlines()
+        if line.strip().startswith(("COPY", "ADD"))
+    ]
+    sources = [word for words in copies for word in words[1:-1]]
+    from_import = [source for source in sources if source.startswith("import")]
+    assert from_import == ["import/sindit-realm.json"]
 
 
 def test_key_material_check_catches_what_it_must():
@@ -337,7 +376,8 @@ def _failure(result):
 def test_compose_stops_when_env_example_is_copied_unchanged(tmp_path):
     code, stderr = _failure(_docker_compose_config(_env_file(tmp_path), tmp_path))
     assert code != 0, "docker compose config accepts .env.example unchanged"
-    assert "KC_BOOTSTRAP_ADMIN_PASSWORD" in stderr
+    # Two values are missing; Compose may name either one first.
+    assert "KC_BOOTSTRAP_ADMIN_PASSWORD" in stderr or "KEYCLOAK_CLIENT_SECRET" in stderr
 
 
 def test_compose_stops_when_the_admin_password_is_unset(tmp_path):
@@ -385,6 +425,38 @@ posix_bash = pytest.mark.skipif(
     sys.platform == "win32" or shutil.which("bash") is None,
     reason="runs the entrypoint with bash on a POSIX system",
 )
+READY_SCRIPT = KEYCLOAK / "keycloak-ready.sh"
+
+# A stand-in for Keycloak's management interface: answers every request with
+# the given status, for the given number of seconds (0: until killed). With
+# status "silent" it accepts connections but never answers.
+HTTP_STAND_IN = r"""
+import socket, sys, time
+port, status, lifetime = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", port))
+server.listen()
+server.settimeout(0.2)
+end = time.monotonic() + lifetime if lifetime else None
+held = []
+while end is None or time.monotonic() < end:
+    try:
+        conn, _ = server.accept()
+    except socket.timeout:
+        continue
+    if status == "silent":
+        held.append(conn)
+        continue
+    with conn:
+        conn.settimeout(2)
+        try:
+            conn.recv(4096)
+        except OSError:
+            pass
+        reply = "HTTP/1.1 %s X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        conn.sendall((reply % status).encode())
+"""
 
 
 def _free_port():
@@ -397,6 +469,21 @@ def _stub(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/bin/bash\n" + body)
     path.chmod(0o755)
+
+
+@pytest.fixture
+def http_stand_in(tmp_path):
+    script = tmp_path / "http_stand_in.py"
+    script.write_text(HTTP_STAND_IN)
+
+    def command(status, lifetime=0):
+        """Shell words that run the stand-in on $KC_HTTP_MANAGEMENT_PORT."""
+        return (
+            f'"{sys.executable}" "{script}" "$KC_HTTP_MANAGEMENT_PORT" '
+            f"{status} {lifetime}"
+        )
+
+    return command
 
 
 @pytest.fixture
@@ -414,25 +501,35 @@ def stand_in(tmp_path):
     _stub(bin_dir / "chown", "exit 0\n")
     _stub(bin_dir / "install", 'mkdir -p "${@: -1}"\n')
     _stub(pg_bin / "initdb", "exit 0\n")
-    _stub(pg_bin / "postgres", f'echo $$ > "{state}/postgres.pid"\nexec sleep 300\n')
     _stub(
         pg_bin / "pg_isready",
         f'[ -f "{state}/pg-never-ready" ] && exit 2\n[ -f "{state}/postgres.pid" ]\n',
     )
-    _stub(pg_bin / "psql", "exit 0\n")
     _stub(pg_bin / "createdb", "exit 0\n")
     script = tmp_path / "entrypoint.sh"
     script.write_text(
         ENTRYPOINT.read_text()
         .replace("/usr/lib/postgresql", str(root / "usr/lib/postgresql"))
         .replace("/opt/keycloak", str(root / "opt/keycloak"))
+        .replace("/usr/local/bin/keycloak-ready", str(READY_SCRIPT))
     )
 
-    def run(keycloak_body, timeout_seconds=3, pg_ready=True, wait=60):
+    def run(
+        keycloak_body,
+        timeout_seconds=3,
+        pg_ready=True,
+        postgres_body="exec sleep 300\n",
+        psql_body="exit 0\n",
+        stop_grace=20,
+        wait=60,
+    ):
         if not pg_ready:
             (state / "pg-never-ready").touch()
+        _stub(
+            pg_bin / "postgres", f'echo $$ > "{state}/postgres.pid"\n' + postgres_body
+        )
+        _stub(pg_bin / "psql", psql_body)
         _stub(kc_bin / "kc.sh", f'echo $$ > "{state}/keycloak.pid"\n' + keycloak_body)
-        port = _free_port()
         env = {
             key: value
             for key, value in os.environ.items()
@@ -447,8 +544,9 @@ def stand_in(tmp_path):
             KC_BOOTSTRAP_ADMIN_PASSWORD="set-in-test",
             KEYCLOAK_CLIENT_SECRET="set-in-test",
             KC_HOSTNAME="http://localhost:8081",
-            KC_HTTP_MANAGEMENT_PORT=str(port),
+            KC_HTTP_MANAGEMENT_PORT=str(_free_port()),
             STARTUP_TIMEOUT=str(timeout_seconds),
+            STOP_GRACE=str(stop_grace),
         )
         started = time.monotonic()
         result = subprocess.run(
@@ -458,7 +556,7 @@ def stand_in(tmp_path):
             text=True,
             timeout=wait,
         )
-        return result, time.monotonic() - started, port
+        return result, time.monotonic() - started
 
     def pid_alive(name):
         pid_file = state / f"{name}.pid"
@@ -481,48 +579,139 @@ def stand_in(tmp_path):
                 pass
 
 
-@posix_bash
-def test_entrypoint_gives_up_when_keycloak_never_gets_ready(stand_in):
-    result, elapsed, _ = stand_in("exec sleep 300\n", timeout_seconds=3)
-    assert result.returncode != 0
-    assert "not ready after 3 s" in result.stderr
-    assert elapsed < 30
+def _assert_both_stopped(stand_in):
     assert not stand_in.pid_alive("keycloak"), "Keycloak left running"
     assert not stand_in.pid_alive("postgres"), "PostgreSQL left running"
 
 
 @posix_bash
+def test_entrypoint_gives_up_when_keycloak_never_listens(stand_in):
+    result, elapsed = stand_in("exec sleep 300\n", timeout_seconds=3)
+    assert result.returncode != 0
+    assert "Keycloak not ready after 3 s" in result.stderr
+    assert elapsed < 30
+    _assert_both_stopped(stand_in)
+
+
+@posix_bash
+def test_entrypoint_gives_up_when_keycloak_listens_but_is_not_ready(
+    stand_in, http_stand_in
+):
+    """An open management port is not readiness: /health/ready must say 200."""
+    result, elapsed = stand_in(f"exec {http_stand_in(503)}\n", timeout_seconds=4)
+    assert "Keycloak ready" not in result.stdout
+    assert result.returncode != 0
+    assert "Keycloak not ready after 4 s" in result.stderr
+    assert elapsed < 30
+    _assert_both_stopped(stand_in)
+
+
+@posix_bash
 def test_entrypoint_gives_up_when_postgres_never_gets_ready(stand_in):
-    result, elapsed, _ = stand_in("exec sleep 300\n", pg_ready=False)
+    result, elapsed = stand_in("exec sleep 300\n", pg_ready=False)
     assert result.returncode != 0
     assert "PostgreSQL not ready after 3 s" in result.stderr
     assert elapsed < 30
+    _assert_both_stopped(stand_in)
+
+
+@posix_bash
+def test_entrypoint_gives_up_when_a_setup_command_hangs(stand_in):
+    result, elapsed = stand_in("exec sleep 300\n", psql_body="exec sleep 300\n")
+    assert result.returncode != 0
+    assert "Creating the database user failed or took longer" in result.stderr
+    assert elapsed < 30
+    assert not stand_in.pid_alive("keycloak"), "Keycloak was started"
     assert not stand_in.pid_alive("postgres"), "PostgreSQL left running"
 
 
 @posix_bash
 def test_entrypoint_stops_when_keycloak_exits_during_startup(stand_in):
-    result, elapsed, _ = stand_in("exit 3\n", timeout_seconds=60)
+    result, elapsed = stand_in("exit 3\n", timeout_seconds=60)
     assert result.returncode != 0
-    assert "Keycloak exited" in result.stderr
+    assert "Keycloak exited during startup" in result.stderr
     assert elapsed < 30, "waited for the timeout although Keycloak had exited"
-    assert not stand_in.pid_alive("postgres"), "PostgreSQL left running"
+    _assert_both_stopped(stand_in)
 
 
 @posix_bash
-def test_entrypoint_runs_until_keycloak_exits_after_startup(stand_in):
+def test_entrypoint_stops_when_postgres_exits_while_keycloak_starts(stand_in):
+    result, elapsed = stand_in(
+        "exec sleep 300\n", timeout_seconds=60, postgres_body="sleep 3\nexit 1\n"
+    )
+    assert result.returncode != 0
+    assert "PostgreSQL exited during startup" in result.stderr
+    assert elapsed < 30, "waited for the timeout although PostgreSQL had exited"
+    _assert_both_stopped(stand_in)
+
+
+@posix_bash
+def test_entrypoint_kills_a_keycloak_that_ignores_term(stand_in):
+    result, elapsed = stand_in(
+        "trap '' TERM\nexec sleep 300\n", timeout_seconds=3, stop_grace=2
+    )
+    assert result.returncode != 0
+    assert "Still running after 2 s; killing" in result.stderr
+    assert elapsed < 30
+    _assert_both_stopped(stand_in)
+
+
+@posix_bash
+def test_entrypoint_runs_until_keycloak_exits_after_startup(stand_in, http_stand_in):
     """Once ready, the entrypoint supervises both processes; when one exits,
     it stops the other and exits non-zero, so the restart policy applies."""
-    listen = (
-        "import socket, sys, time; s = socket.socket(); "
-        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
-        "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(); time.sleep(3)"
-    )
-    body = f'"{sys.executable}" -c "{listen}" "$KC_HTTP_MANAGEMENT_PORT"\n'
-    result, _, _ = stand_in(body, timeout_seconds=20)
+    result, _ = stand_in(f"exec {http_stand_in(200, lifetime=3)}\n", timeout_seconds=20)
     assert "Keycloak ready" in result.stdout
     assert result.returncode != 0
-    assert not stand_in.pid_alive("postgres"), "PostgreSQL left running"
+    assert "PostgreSQL or Keycloak exited" in result.stderr
+    _assert_both_stopped(stand_in)
+
+
+def _ready_check(port):
+    env = dict(os.environ, KC_HTTP_MANAGEMENT_PORT=str(port))
+    started = time.monotonic()
+    result = subprocess.run(
+        ["bash", str(READY_SCRIPT)], env=env, capture_output=True, timeout=30
+    )
+    return result.returncode, time.monotonic() - started
+
+
+@posix_bash
+@pytest.mark.parametrize(
+    "status, ready", [("200", True), ("503", False), ("silent", False)]
+)
+def test_ready_check_needs_a_200_from_health_ready(tmp_path, status, ready):
+    port = _free_port()
+    script = tmp_path / "http_stand_in.py"
+    script.write_text(HTTP_STAND_IN)
+    server = subprocess.Popen([sys.executable, str(script), str(port), status, "0"])
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(0.1)
+        code, elapsed = _ready_check(port)
+    finally:
+        server.kill()
+        server.wait()
+    assert (code == 0) is ready
+    assert elapsed < 10, "the ready check is not time-limited"
+
+
+@posix_bash
+def test_ready_check_fails_without_a_listener():
+    code, _ = _ready_check(_free_port())
+    assert code != 0
+
+
+def test_image_and_compose_use_the_ready_check():
+    dockerfile = DOCKERFILE.read_text()
+    assert "COPY keycloak-ready.sh /usr/local/bin/keycloak-ready" in dockerfile
+    assert "/usr/local/bin/keycloak-ready" in ENTRYPOINT.read_text()
+    healthcheck = _compose()["services"]["keycloak"]["healthcheck"]["test"]
+    assert healthcheck == ["CMD", "/usr/local/bin/keycloak-ready"]
 
 
 def test_entrypoint_requires_the_admin_and_hostname_variables():
@@ -535,3 +724,39 @@ def test_entrypoint_requires_the_admin_and_hostname_variables():
     ):
         assert _entrypoint_requires(name), f"entrypoint does not require {name}"
     assert "KC_HOSTNAME" in text
+
+
+# --- Build context: the operator's .env stays out (review of !15) ------------
+
+
+@pytest.mark.parametrize("path", [".env", ".env.local", "import/extra-realm.json"])
+def test_keycloak_build_context_leaves_out_local_files(path):
+    from .test_docker_defaults import _excluded_from_context
+
+    excluded = _excluded_from_context(path, KEYCLOAK / ".dockerignore")
+    assert excluded, f"keycloak/{path} would be sent to the build daemon"
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["Dockerfile", "entrypoint.sh", "keycloak-ready.sh", "import/sindit-realm.json"],
+)
+def test_keycloak_build_context_keeps_what_the_image_needs(path):
+    from .test_docker_defaults import _excluded_from_context
+
+    assert (KEYCLOAK / path).exists()
+    assert not _excluded_from_context(path, KEYCLOAK / ".dockerignore")
+
+
+# --- Forwarded headers only from the proxy (review of !15) --------------------
+
+
+def test_forwarded_headers_are_trusted_only_from_known_addresses():
+    trusted = _compose_environment().get("KC_PROXY_TRUSTED_ADDRESSES", "")
+    assert re.fullmatch(r"\$\{KC_PROXY_TRUSTED_ADDRESSES:-[^}]+\}", trusted)
+
+
+def test_readme_proxy_overwrites_x_forwarded_for():
+    text = README.read_text()
+    assert "$proxy_add_x_forwarded_for" not in text
+    assert re.search(r"X-Forwarded-For\s+\$remote_addr;", text)
