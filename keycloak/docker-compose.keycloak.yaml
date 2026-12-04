@@ -21,11 +21,12 @@ services:
       # on the first start; the backend uses the same value.
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?KEYCLOAK_CLIENT_SECRET is required, see README.md}
       STARTUP_TIMEOUT: ${STARTUP_TIMEOUT:-300}
-      # X-Forwarded-* headers are trusted only from these addresses (as seen in
-      # the container). Default: Docker's networks, i.e. a reverse proxy on this
-      # host reaching the published port; direct clients from elsewhere cannot
-      # claim another address or HTTPS. See README.md, Reverse proxy.
-      KC_PROXY_TRUSTED_ADDRESSES: ${KC_PROXY_TRUSTED_ADDRESSES:-172.16.0.0/12}
+      # Seconds PostgreSQL and Keycloak get to stop; keep below stop_grace_period.
+      STOP_GRACE: ${STOP_GRACE:-20}
+      # Address of the reverse proxy as seen in the container. Empty (default):
+      # Keycloak ignores X-Forwarded-* headers (direct access). Set: Keycloak
+      # reads them from this address only. See README.md, Reverse proxy.
+      KC_PROXY_TRUSTED_ADDRESSES: ${KC_PROXY_TRUSTED_ADDRESSES:-}
     volumes:
       - data_postgres:/var/lib/postgresql/data
     ports:
@@ -38,6 +39,9 @@ services:
       timeout: 5s
       retries: 30
       start_period: 60s
+    # Longer than the entrypoint's STOP_GRACE, so Docker does not kill
+    # PostgreSQL while it shuts down.
+    stop_grace_period: 30s
     restart: unless-stopped
 
 volumes:

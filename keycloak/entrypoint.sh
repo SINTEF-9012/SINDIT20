@@ -29,6 +29,18 @@ for value in "$STARTUP_TIMEOUT" "$STOP_GRACE"; do
     esac
 done
 
+# Forwarded headers (X-Forwarded-*) are read only from an explicitly named
+# proxy: with KC_PROXY_TRUSTED_ADDRESSES set, KC_PROXY_HEADERS defaults to
+# xforwarded; without it, Keycloak ignores the headers (direct access).
+if [ -n "${KC_PROXY_TRUSTED_ADDRESSES:-}" ]; then
+    export KC_PROXY_HEADERS="${KC_PROXY_HEADERS:-xforwarded}"
+elif [ -n "${KC_PROXY_HEADERS:-}" ]; then
+    echo "KC_PROXY_HEADERS needs KC_PROXY_TRUSTED_ADDRESSES (the proxy's address)" >&2
+    exit 1
+else
+    unset KC_PROXY_HEADERS KC_PROXY_TRUSTED_ADDRESSES
+fi
+
 DEADLINE=$((SECONDS + STARTUP_TIMEOUT))
 PGPID=""
 KCPID=""
@@ -70,22 +82,40 @@ check_children() {
     fi
 }
 
-# bounded <name> <command>: runs a setup command as the postgres user, within
-# the startup time.
+# Seconds left of the startup time (0 when it is up).
+time_left() {
+    local left=$((DEADLINE - SECONDS))
+    echo $((left > 0 ? left : 0))
+}
+
+# bounded <name> <command...>: runs a setup command within the startup time.
 bounded() {
-    local name="$1" left=$((DEADLINE - SECONDS))
+    local name="$1" left
+    shift
+    left=$(time_left)
     [ "$left" -gt 0 ] || fail "$name: startup took longer than $STARTUP_TIMEOUT s"
-    timeout -k 5 "$left" su -s /bin/bash postgres -c "$2" \
+    timeout -k 5 "$left" "$@" \
         || fail "$name failed or took longer than $STARTUP_TIMEOUT s in total"
 }
 
+# as_postgres <name> <shell command>: bounded, as the postgres user.
+as_postgres() {
+    bounded "$1" su -s /bin/bash postgres -c "$2"
+}
+
 # wait_for <name> <command...>: runs the command every second until it
-# succeeds; fails when PostgreSQL or Keycloak has exited or the startup time
-# is up.
+# succeeds within the startup time; fails when PostgreSQL or Keycloak has
+# exited or the startup time is up. Each try is cut off at the deadline, and a
+# success after the deadline does not count.
 wait_for() {
-    local name="$1"
+    local name="$1" left
     shift
-    until "$@" 2>/dev/null; do
+    while true; do
+        left=$(time_left)
+        if [ "$left" -gt 0 ] && timeout -k 1 "$left" "$@" 2>/dev/null \
+            && [ "$SECONDS" -le "$DEADLINE" ]; then
+            return 0
+        fi
         check_children
         [ "$SECONDS" -lt "$DEADLINE" ] \
             || fail "$name not ready after $STARTUP_TIMEOUT s; giving up"
@@ -93,33 +123,33 @@ wait_for() {
     done
 }
 
-postgres_ready() {
-    timeout 5 su -s /bin/bash postgres -c "$PG_BIN/pg_isready -h 127.0.0.1 -q"
-}
-
 PG_BIN="/usr/lib/postgresql/$(ls /usr/lib/postgresql | sort -V | tail -1)/bin"
 
 # Ensure correct ownership (handles stale volumes from a different postgres image)
-install -d -m 0700 -o postgres -g postgres "$PGDATA"
-chown -R postgres:postgres "$PGDATA"
+# (part of the startup time: raise STARTUP_TIMEOUT for a very large volume)
+bounded "Creating the data folder" install -d -m 0700 -o postgres -g postgres "$PGDATA"
+bounded "Setting the data folder's owner" chown -R postgres:postgres "$PGDATA"
 
 # Initialize data directory on first run
 if [ ! -f "$PGDATA/PG_VERSION" ]; then
-    bounded initdb "$PG_BIN/initdb -D '$PGDATA' --no-locale --encoding=UTF8"
+    as_postgres initdb "$PG_BIN/initdb -D '$PGDATA' --no-locale --encoding=UTF8"
 fi
 
-# Start PostgreSQL, bound to localhost only
-su -s /bin/bash postgres -c "$PG_BIN/postgres -D '$PGDATA' -h 127.0.0.1" &
+# Start PostgreSQL, bound to localhost only. setpriv execs the postmaster, so
+# PGPID is PostgreSQL itself and gets the whole STOP_GRACE to shut down (su
+# would stay in between and kill it two seconds after forwarding TERM).
+setpriv --reuid=postgres --regid=postgres --init-groups \
+    "$PG_BIN/postgres" -D "$PGDATA" -h 127.0.0.1 &
 PGPID=$!
 
 echo "Waiting for PostgreSQL..."
-wait_for PostgreSQL postgres_ready
+wait_for PostgreSQL su -s /bin/bash postgres -c "$PG_BIN/pg_isready -h 127.0.0.1 -q"
 echo "PostgreSQL ready"
 
 # Create Keycloak user and database (idempotent)
-bounded "Creating the database user" "$PG_BIN/psql -h 127.0.0.1 -tAc \"SELECT 1 FROM pg_roles WHERE rolname='$KC_DB_USERNAME'\" | grep -q 1 \
+as_postgres "Creating the database user" "$PG_BIN/psql -h 127.0.0.1 -tAc \"SELECT 1 FROM pg_roles WHERE rolname='$KC_DB_USERNAME'\" | grep -q 1 \
     || $PG_BIN/psql -h 127.0.0.1 -c \"CREATE USER \\\"$KC_DB_USERNAME\\\" WITH PASSWORD '$KC_DB_PASSWORD'\""
-bounded "Creating the database" "$PG_BIN/psql -h 127.0.0.1 -tAc \"SELECT 1 FROM pg_database WHERE datname='$KC_DB_NAME'\" | grep -q 1 \
+as_postgres "Creating the database" "$PG_BIN/psql -h 127.0.0.1 -tAc \"SELECT 1 FROM pg_database WHERE datname='$KC_DB_NAME'\" | grep -q 1 \
     || $PG_BIN/createdb -h 127.0.0.1 -O '$KC_DB_USERNAME' '$KC_DB_NAME'"
 check_children
 

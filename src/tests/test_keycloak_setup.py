@@ -433,6 +433,7 @@ READY_SCRIPT = KEYCLOAK / "keycloak-ready.sh"
 HTTP_STAND_IN = r"""
 import socket, sys, time
 port, status, lifetime = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+delay = float(sys.argv[4]) if len(sys.argv) > 4 else 0
 server = socket.socket()
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(("127.0.0.1", port))
@@ -451,11 +452,14 @@ while end is None or time.monotonic() < end:
     with conn:
         conn.settimeout(2)
         try:
-            conn.recv(4096)
+            request = conn.recv(4096).decode("latin-1")
         except OSError:
-            pass
+            request = ""
+        time.sleep(delay)
+        # Only Keycloak's readiness endpoint answers with the given status.
+        ready_path = request.startswith("GET /health/ready ")
         reply = "HTTP/1.1 %s X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        conn.sendall((reply % status).encode())
+        conn.sendall((reply % (status if ready_path else "404")).encode())
 """
 
 
@@ -476,11 +480,11 @@ def http_stand_in(tmp_path):
     script = tmp_path / "http_stand_in.py"
     script.write_text(HTTP_STAND_IN)
 
-    def command(status, lifetime=0):
+    def command(status, lifetime=0, delay=0):
         """Shell words that run the stand-in on $KC_HTTP_MANAGEMENT_PORT."""
         return (
             f'"{sys.executable}" "{script}" "$KC_HTTP_MANAGEMENT_PORT" '
-            f"{status} {lifetime}"
+            f"{status} {lifetime} {delay}"
         )
 
     return command
@@ -497,8 +501,22 @@ def stand_in(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
     # `su -s /bin/bash postgres -c "<command>"` runs <command> as the caller.
-    _stub(bin_dir / "su", 'while [ "$1" != "-c" ]; do shift; done\nexec bash -c "$2"\n')
-    _stub(bin_dir / "chown", "exit 0\n")
+    # Like util-linux su, it stays in between: it forwards TERM to the command
+    # and kills it two seconds later.
+    _stub(
+        bin_dir / "su",
+        'while [ "$1" != "-c" ]; do shift; done\n'
+        'bash -c "$2" &\n'
+        "child=$!\n"
+        "trap 'kill -TERM $child 2>/dev/null; sleep 2; "
+        "kill -KILL $child 2>/dev/null; exit 143' TERM\n"
+        "wait $child\n",
+    )
+    # `setpriv --reuid=... <command...>` execs the command.
+    _stub(
+        bin_dir / "setpriv",
+        'while [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"\n',
+    )
     _stub(bin_dir / "install", 'mkdir -p "${@: -1}"\n')
     _stub(pg_bin / "initdb", "exit 0\n")
     _stub(
@@ -520,7 +538,9 @@ def stand_in(tmp_path):
         pg_ready=True,
         postgres_body="exec sleep 300\n",
         psql_body="exit 0\n",
+        chown_body="exit 0\n",
         stop_grace=20,
+        extra_env=None,
         wait=60,
     ):
         if not pg_ready:
@@ -529,7 +549,12 @@ def stand_in(tmp_path):
             pg_bin / "postgres", f'echo $$ > "{state}/postgres.pid"\n' + postgres_body
         )
         _stub(pg_bin / "psql", psql_body)
-        _stub(kc_bin / "kc.sh", f'echo $$ > "{state}/keycloak.pid"\n' + keycloak_body)
+        _stub(bin_dir / "chown", chown_body)
+        _stub(
+            kc_bin / "kc.sh",
+            f'echo $$ > "{state}/keycloak.pid"\nenv > "{state}/keycloak.env"\n'
+            + keycloak_body,
+        )
         env = {
             key: value
             for key, value in os.environ.items()
@@ -548,6 +573,7 @@ def stand_in(tmp_path):
             STARTUP_TIMEOUT=str(timeout_seconds),
             STOP_GRACE=str(stop_grace),
         )
+        env.update(extra_env or {})
         started = time.monotonic()
         result = subprocess.run(
             ["bash", str(script)],
@@ -568,7 +594,20 @@ def stand_in(tmp_path):
             return False
         return True
 
+    def keycloak_env():
+        """The environment Keycloak was started with (None: not started)."""
+        env_file = state / "keycloak.env"
+        if not env_file.exists():
+            return None
+        return dict(
+            line.split("=", 1)
+            for line in env_file.read_text().splitlines()
+            if "=" in line
+        )
+
     run.pid_alive = pid_alive
+    run.keycloak_env = keycloak_env
+    run.state = state
     yield run
     for name in ("postgres", "keycloak"):
         pid_file = state / f"{name}.pid"
@@ -667,6 +706,62 @@ def test_entrypoint_runs_until_keycloak_exits_after_startup(stand_in, http_stand
     _assert_both_stopped(stand_in)
 
 
+@posix_bash
+def test_entrypoint_gives_up_when_setting_the_owner_hangs(stand_in):
+    result, elapsed = stand_in("exec sleep 300\n", chown_body="exec sleep 300\n")
+    assert result.returncode != 0
+    assert "Setting the data folder's owner failed or took longer" in result.stderr
+    assert elapsed < 30
+    assert stand_in.keycloak_env() is None, "Keycloak was started"
+    assert not stand_in.pid_alive("postgres"), "PostgreSQL was started"
+
+
+@posix_bash
+def test_entrypoint_does_not_accept_a_ready_answer_after_the_deadline(
+    stand_in, http_stand_in
+):
+    """A probe that is still running at the deadline is cut off: a 200 that
+    arrives later does not count."""
+    result, elapsed = stand_in(
+        f"exec {http_stand_in(200, delay=4)}\n", timeout_seconds=2, wait=40
+    )
+    assert "Keycloak ready" not in result.stdout
+    assert result.returncode != 0
+    assert "Keycloak not ready after 2 s" in result.stderr
+    _assert_both_stopped(stand_in)
+
+
+@posix_bash
+def test_entrypoint_gives_postgres_the_whole_grace_period(stand_in):
+    """TERM reaches the postmaster itself (not su, which would kill it two
+    seconds later), so a slow but clean shutdown completes."""
+    clean = stand_in.state / "postgres-clean"
+    postgres = (
+        f"trap 'sleep 4; touch \"{clean}\"; kill $!; exit 0' TERM\n"
+        "sleep 300 &\nwait $!\n"
+    )
+    result, _ = stand_in("exec sleep 300\n", postgres_body=postgres, stop_grace=20)
+    assert result.returncode != 0
+    assert clean.exists(), "PostgreSQL was killed before it finished shutting down"
+    _assert_both_stopped(stand_in)
+
+
+def test_compose_stop_period_is_longer_than_the_grace(tmp_path):
+    env_file = _env_file(
+        tmp_path,
+        KC_BOOTSTRAP_ADMIN_PASSWORD="set-in-test",
+        KEYCLOAK_CLIENT_SECRET="set-in-test",
+    )
+    result = _docker_compose_config(env_file, tmp_path)
+    succeeded = result.returncode == 0
+    assert succeeded, "docker compose config failed"
+    service = json.loads(result.stdout)["services"]["keycloak"]
+    grace = int(service["environment"]["STOP_GRACE"])
+    period = service["stop_grace_period"]
+    seconds = int(period[:-1]) if period.endswith("s") else None
+    assert seconds is not None and seconds > grace
+
+
 def _ready_check(port):
     env = dict(os.environ, KC_HTTP_MANAGEMENT_PORT=str(port))
     started = time.monotonic()
@@ -751,9 +846,37 @@ def test_keycloak_build_context_keeps_what_the_image_needs(path):
 # --- Forwarded headers only from the proxy (review of !15) --------------------
 
 
-def test_forwarded_headers_are_trusted_only_from_known_addresses():
+def test_compose_reads_no_forwarded_headers_by_default():
     trusted = _compose_environment().get("KC_PROXY_TRUSTED_ADDRESSES", "")
-    assert re.fullmatch(r"\$\{KC_PROXY_TRUSTED_ADDRESSES:-[^}]+\}", trusted)
+    assert trusted == "${KC_PROXY_TRUSTED_ADDRESSES:-}"
+    assert "KC_PROXY_HEADERS" not in _compose_environment()
+    for line in DOCKERFILE.read_text().splitlines():
+        assert not line.startswith("ENV KC_PROXY_HEADERS"), "image trusts headers"
+
+
+@posix_bash
+def test_entrypoint_ignores_forwarded_headers_without_a_proxy_address(stand_in):
+    stand_in("exit 3\n", extra_env={"KC_PROXY_TRUSTED_ADDRESSES": ""})
+    env = stand_in.keycloak_env()
+    assert env is not None, "Keycloak was not started"
+    assert "KC_PROXY_HEADERS" not in env
+    assert "KC_PROXY_TRUSTED_ADDRESSES" not in env
+
+
+@posix_bash
+def test_entrypoint_reads_forwarded_headers_from_the_proxy_only(stand_in):
+    stand_in("exit 3\n", extra_env={"KC_PROXY_TRUSTED_ADDRESSES": "172.18.0.1"})
+    env = stand_in.keycloak_env()
+    assert env["KC_PROXY_HEADERS"] == "xforwarded"
+    assert env["KC_PROXY_TRUSTED_ADDRESSES"] == "172.18.0.1"
+
+
+@posix_bash
+def test_entrypoint_refuses_forwarded_headers_from_anyone(stand_in):
+    result, _ = stand_in("exit 3\n", extra_env={"KC_PROXY_HEADERS": "xforwarded"})
+    assert result.returncode != 0
+    assert "KC_PROXY_HEADERS needs KC_PROXY_TRUSTED_ADDRESSES" in result.stderr
+    assert stand_in.keycloak_env() is None, "Keycloak was started"
 
 
 def test_readme_proxy_overwrites_x_forwarded_for():
