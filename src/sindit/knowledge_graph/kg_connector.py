@@ -12,8 +12,19 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 from sindit.knowledge_graph.dataspace_model import DataspaceURIClassMapping
-from rdflib import RDF, XSD, Graph, URIRef
-from rdflib.term import _is_valid_uri
+from sindit.knowledge_graph.sparql_values import (
+    TEXT_OPERATORS,
+    InvalidSparqlValue,
+    fill_template,
+    search_operator,
+    sparql_filter,
+    sparql_int,
+    sparql_iri,
+    sparql_literal,
+    sparql_triples,
+    sparql_value,
+)
+from rdflib import RDF, XSD, BNode, Graph, URIRef
 
 # from initialize_connectors import update_connection_node, update_propery_node
 
@@ -25,6 +36,7 @@ delete_nodes_query_file = "knowledge_graph/queries/delete_nodes.sparql"
 insert_data_query_file = "knowledge_graph/queries/insert_data.sparql"
 insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
+delete_blank_objects_query_file = "knowledge_graph/queries/delete_blank_objects.sparql"
 get_uris_by_class_uri_query_file = (
     "knowledge_graph/queries/get_uris_by_class_uri.sparql"
 )
@@ -46,6 +58,13 @@ get_node_types_query_file = "knowledge_graph/queries/get_node_types.sparql"
 
 advanced_search_query_file = "knowledge_graph/queries/advanced_search_node.sparql"
 
+SAMM_EXTENDS = "urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#extends"
+
+
+def _read_query(query_file: str) -> str:
+    with open(query_file, "r") as f:
+        return f.read()
+
 
 class SINDITKGConnector:
     def __init__(self, kg_service: SemanticKGPersistenceService):
@@ -55,13 +74,22 @@ class SINDITKGConnector:
     def get_graph_uri(self):
         return str(self.__graph_uri)
 
+    def _graph_iri(self) -> str:
+        return sparql_iri(str(self.__graph_uri))
+
+    def _query(self, query_file: str, **terms) -> str:
+        """Read a query template and fill in the current graph and ``terms``
+        (already-safe SPARQL terms) in one pass."""
+        return fill_template(
+            _read_query(query_file), graph_uri=self._graph_iri(), **terms
+        )
+
     def set_graph_uri(self, uri: str):
         try:
             # check if uri is valid, otherwise concat it with the default graph uri
             if not uri.startswith("http"):
                 uri = str(KG_NS) + uri
-            if not _is_valid_uri(uri):
-                raise Exception(f"Invalid uri: {uri}")
+            sparql_iri(uri)
             self.__graph_uri = URIRef(uri)
             return str(self.__graph_uri)
         except Exception as e:
@@ -77,49 +105,35 @@ class SINDITKGConnector:
             except Exception as e:
                 raise Exception(f"Failed to get the graph uris. Reason: {e}")
 
+    def _unit_rows(self, query: str) -> list:
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        df = pd.read_csv(StringIO(query_result), sep=",")
+
+        if not df.empty:
+            # rename the columns unit to uri
+            df.rename(columns={"unit": "uri"}, inplace=True)
+            # convert the dataframe to a list of dictionaries, ignore nan values
+            # replace nan with None
+            return df.apply(lambda x: x.dropna().to_dict(), axis=1).tolist()
+
+        return []
+
     def search_unit(self, search_term: str):
-        with open(search_unit_query_file, "r") as f:
-            try:
-                query_template = f.read()
-                query = query_template.replace("[search_term]", search_term)
-                query_result = self.__kg_service.graph_query(query, "text/csv")
-                df = pd.read_csv(StringIO(query_result), sep=",")
-
-                if not df.empty:
-                    # rename the columns unit to uri
-                    df.rename(columns={"unit": "uri"}, inplace=True)
-                    # convert the dataframe to a list of dictionaries, ignore nan values
-                    # replace nan with None
-                    df_dict = df.apply(lambda x: x.dropna().to_dict(), axis=1).tolist()
-
-                    return df_dict
-
-                return []
-
-            except Exception as e:
-                raise Exception(f"Failed to search for the unit. Reason: {e}")
+        """Units whose labels contain ``search_term``, ignoring case."""
+        query = self._query(
+            search_unit_query_file, search_term=sparql_literal(search_term)
+        )
+        try:
+            return self._unit_rows(query)
+        except Exception as e:
+            raise Exception(f"Failed to search for the unit. Reason: {e}")
 
     def get_unit_by_uri(self, uri: str):
-        with open(search_unit_by_uri_query_file, "r") as f:
-            try:
-                query_template = f.read()
-                query = query_template.replace("[unit_uri]", uri)
-                query_result = self.__kg_service.graph_query(query, "text/csv")
-                df = pd.read_csv(StringIO(query_result), sep=",")
-
-                if not df.empty:
-                    # rename the columns unit to uri
-                    df.rename(columns={"unit": "uri"}, inplace=True)
-                    # convert the dataframe to a list of dictionaries, ignore nan values
-                    # replace nan with None
-                    df_dict = df.apply(lambda x: x.dropna().to_dict(), axis=1).tolist()
-
-                    return df_dict
-
-                return []
-
-            except Exception as e:
-                raise Exception(f"Failed to search for the unit. Reason: {e}")
+        query = self._query(search_unit_by_uri_query_file, unit_uri=sparql_iri(uri))
+        try:
+            return self._unit_rows(query)
+        except Exception as e:
+            raise Exception(f"Failed to search for the unit. Reason: {e}")
 
     def get_all_units(self):
         with open(get_all_units_query_file, "r") as f:
@@ -186,7 +200,7 @@ class SINDITKGConnector:
 
         # Build WHERE with properly nested OPTIONALs
         where_lines = [
-            f"BIND(<{node_uri}> AS ?s0) .",
+            f"BIND({sparql_iri(str(node_uri))} AS ?s0) .",
             "?s0 ?p0 ?o0 .",
         ]
         open_blocks = 0
@@ -202,7 +216,7 @@ class SINDITKGConnector:
             {' '.join(construct_triples)}
         }}
         WHERE {{
-            GRAPH <{self.__graph_uri}> {{
+            GRAPH {self._graph_iri()} {{
                 {' '.join(where_lines)}
             }}
         }}
@@ -231,13 +245,8 @@ class SINDITKGConnector:
         created_individuals: dict = {},
         uri_class_mapping: dict = NodeURIClassMapping,
     ) -> RDFModel:
-        # read the sparql query from the file
-        with open(load_node_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
+        query_template = _read_query(load_node_query_file)
+        graph_iri = self._graph_iri()
 
         loop = depth
         full_graph = Graph()
@@ -252,7 +261,11 @@ class SINDITKGConnector:
                 if current_node_uri in visited:
                     continue
                 visited.add(current_node_uri)
-                query = query_template.replace("[node_uri]", str(current_node_uri))
+                query = fill_template(
+                    query_template,
+                    graph_uri=graph_iri,
+                    node_uri=sparql_iri(str(current_node_uri)),
+                )
                 query_result = self.__kg_service.graph_query(
                     query, "application/x-trig"
                 )
@@ -317,7 +330,7 @@ class SINDITKGConnector:
                 seen.add(su)
                 roots.append(su)
 
-        values_str = " ".join(f"<{u}>" for u in roots)
+        values_str = " ".join(sparql_iri(u) for u in roots)
 
         # CONSTRUCT triples
         construct_triples = ["?r ?p0 ?o0 ."]
@@ -341,7 +354,7 @@ class SINDITKGConnector:
             {' '.join(construct_triples)}
         }}
         WHERE {{
-            GRAPH <{self.__graph_uri}> {{
+            GRAPH {self._graph_iri()} {{
                 {' '.join(where_lines)}
             }}
         }}
@@ -375,17 +388,11 @@ class SINDITKGConnector:
         skip: int = 0,
         limit: int = 10,
     ) -> list:
-        with open(get_uris_by_class_uri_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
-
-        query = (
-            query_template.replace("[class_uri]", class_uri)
-            .replace("[offset]", str(skip))
-            .replace("[limit]", str(limit))
+        query = self._query(
+            get_uris_by_class_uri_query_file,
+            class_uri=sparql_iri(str(class_uri)),
+            offset=sparql_int(skip),
+            limit=sparql_int(limit),
         )
         query_result = self.__kg_service.graph_query(query, "text/csv")
         df = pd.read_csv(StringIO(query_result), sep=",")
@@ -423,84 +430,66 @@ class SINDITKGConnector:
         attribute_uri: str,
         attribute_value: str,
         is_value_uri: bool = False,
-        filtering_condition: str = None,
+        operator=None,
         uri_class_mapping: dict = NodeURIClassMapping,
         depth: int = 1,
         skip: int = 0,
         limit: int = 10,
     ) -> list:
-        # check if either atribute_value or filtering_condition is provided
-        # but not both
-        if attribute_value is None and filtering_condition is None:
-            raise Exception("Either attribute_value or filtering_condition is required")
-        if attribute_value is not None and filtering_condition is not None:
-            raise Exception(
-                (
-                    "Either attribute_value or filtering_condition is required, "
-                    "but not both"
-                )
-            )
+        """Nodes (optionally of ``type_uri`` or a subtype) with an attribute
+        whose value matches ``attribute_value``.
 
-        with open(advanced_search_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
-        if type_uri is not None:
-            query_template = query_template.replace(
-                "[FILTER_BY_TYPE]", "?node rdf:type ?nodeType ."
-            ).replace(
-                "[TYPE_HIERARCHY_FILTER]",
-                f"?nodeType "
-                f"(<urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#extends>)* "
-                f"<{type_uri}> .",
-            )
-        else:
-            query_template = query_template.replace("[FILTER_BY_TYPE]", "").replace(
-                "[TYPE_HIERARCHY_FILTER]", ""
-            )
-
-        if attribute_uri is not None:
-            if "label" in attribute_uri:
-                new_attribute = f"rdfs:{attribute_uri}"
-            else:
-                new_attribute = f"<{GRAPH_MODEL}{attribute_uri}>"
-        else:
-            new_attribute = "?attribute"
-
-        if attribute_value is not None:
+        ``attribute_uri`` is ``label`` (rdfs:label), a property name of the
+        SINDIT model, or None for any attribute. Without ``operator`` the value
+        must be equal (same term); with an operator (a :class:`SearchOperator`)
+        the value is compared with it, see :func:`sparql_filter`.
+        """
+        if attribute_value is None:
+            raise InvalidSparqlValue("attribute_value is required")
+        # Surrounding spaces are dropped for literal values compared as terms
+        # (as before); IRIs are checked as given and text operators search
+        # for exactly the given text.
+        text_operator = (
+            operator is not None and search_operator(operator) in TEXT_OPERATORS
+        )
+        if not is_value_uri and not text_operator:
             attribute_value = attribute_value.strip()
-            if is_value_uri:
-                new_value = f"<{attribute_value}>"
-            else:
-                new_value = f'"{attribute_value}"'
-                # try not to put quotes around the value
-                # if attribute_value is a number, do not put quotes
-                # if attribute_value is a date, do not put quotes
-                # if attribute_value is a string, put quotes
-                # if attribute start with quote, do not put quotes
-                if attribute_value.startswith('"') or attribute_value.startswith("'"):
-                    new_value = attribute_value
-                elif attribute_value.isnumeric():
-                    new_value = attribute_value
-                elif attribute_value.replace(".", "", 1).isdigit():
-                    new_value = attribute_value
 
-            query_template = query_template.replace(
-                "[FILTER_BY_ATTRIBUTE]", f"?node {new_attribute} {new_value} ."
+        if type_uri is not None:
+            filter_by_type = "?node rdf:type ?nodeType ."
+            type_hierarchy_filter = (
+                f"?nodeType ({sparql_iri(SAMM_EXTENDS)})* {sparql_iri(type_uri)} ."
             )
         else:
-            query_template = query_template.replace(
-                "[FILTER_BY_ATTRIBUTE]",
-                f"?node {new_attribute} ?value . FILTER({filtering_condition})",
-            )
+            filter_by_type = ""
+            type_hierarchy_filter = ""
 
-        query_template = query_template.replace("[offset]", str(skip)).replace(
-            "[limit]", str(limit)
+        if attribute_uri is None:
+            predicate = "?attribute"
+        elif attribute_uri == "label":
+            predicate = "rdfs:label"
+        else:
+            predicate = sparql_iri(f"{GRAPH_MODEL}{attribute_uri}")
+
+        if operator is None:
+            term = sparql_value(attribute_value, is_uri=is_value_uri)
+            filter_by_attribute = f"?node {predicate} {term} ."
+        else:
+            condition = sparql_filter(
+                "value", operator, attribute_value, is_value_uri=is_value_uri
+            )
+            filter_by_attribute = f"?node {predicate} ?value . {condition}"
+
+        query = self._query(
+            advanced_search_query_file,
+            FILTER_BY_TYPE=filter_by_type,
+            TYPE_HIERARCHY_FILTER=type_hierarchy_filter,
+            FILTER_BY_ATTRIBUTE=filter_by_attribute,
+            offset=sparql_int(skip),
+            limit=sparql_int(limit),
         )
 
-        query_result = self.__kg_service.graph_query(query_template, "text/csv")
+        query_result = self.__kg_service.graph_query(query, "text/csv")
         df = pd.read_csv(StringIO(query_result), sep=",")
         created_individuals = {}
         nodes = []
@@ -542,17 +531,14 @@ class SINDITKGConnector:
         then hydrate them in one batch with _load_nodes_optimized.
         """
         # Build class VALUES list
-        class_uris = " ".join(f"<{uri}>" for uri in uri_class_mapping.keys())
+        class_uris = " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
 
         # Read and fill the multi-class query
-        with open(get_uris_by_classes_query_file, "r") as f:
-            query_template = f.read()
-
-        query = (
-            query_template.replace("[graph_uri]", str(self.__graph_uri))
-            .replace("[class_uris]", class_uris)
-            .replace("[offset]", str(skip))
-            .replace("[limit]", str(limit))
+        query = self._query(
+            get_uris_by_classes_query_file,
+            class_uris=class_uris,
+            offset=sparql_int(skip),
+            limit=sparql_int(limit),
         )
 
         # Execute and read URIs
@@ -578,14 +564,7 @@ class SINDITKGConnector:
 
     def delete_node(self, node_uri: str) -> bool:
         """Delete a node from the knowledge graph."""
-        with open(delete_node_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
-
-        query = query_template.replace("[node_uri]", node_uri)
+        query = self._query(delete_node_query_file, node_uri=sparql_iri(node_uri))
         query_result = self.__kg_service.graph_update(query)
 
         if not query_result.ok:
@@ -633,14 +612,9 @@ class SINDITKGConnector:
 
         # Resolve the node class via SPARQL. We need it to map property keys
         # to RDF predicates and to validate non-None values via Pydantic.
-        with open(get_class_uri_by_uri_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
-
-        query = query_template.replace("[node_uri]", node_uri)
+        query = self._query(
+            get_class_uri_by_uri_query_file, node_uri=sparql_iri(str(node_uri))
+        )
         query_result = self.__kg_service.graph_query(query, "text/csv")
         df = pd.read_csv(StringIO(query_result), sep=",")
         if len(df) == 0:
@@ -696,16 +670,10 @@ class SINDITKGConnector:
                 if nested_s != s:
                     g.add((nested_s, nested_p, nested_o))
 
-        subjects_str = " ".join([f"<{str(sub)}>" for sub in subjects])
+        subjects_str = " ".join(sparql_iri(str(sub)) for sub in subjects)
 
         # Load the old data for the subject so we can compute the diff.
-        with open(load_nodes_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
-        query = query_template.replace("[nodes_uri]", subjects_str)
+        query = self._query(load_nodes_query_file, nodes_uri=subjects_str)
         query_result_old = self.__kg_service.graph_query(query, "application/x-trig")
         g_old = Graph()
         g_old.parse(data=query_result_old, format="trig")
@@ -731,48 +699,39 @@ class SINDITKGConnector:
                     for triple in g_old.triples((new_s, new_p, new_o)):
                         g_remove.add(triple)
 
+        # Blank-node objects (children saved without a uri) cannot be named
+        # in a delete; they are matched in the store by subject and predicate.
+        g_delete = Graph()
+        blank_objects = set()
+        for triple in g_remove:
+            if isinstance(triple[2], BNode):
+                blank_objects.add(triple[:2])
+            else:
+                g_delete.add(triple)
+        blank_template = _read_query(delete_blank_objects_query_file)
+        delete_blank_objects = "\n".join(
+            fill_template(
+                blank_template,
+                graph_uri=self._graph_iri(),
+                node_uri=sparql_iri(str(subject)),
+                predicate_uri=sparql_iri(str(predicate)),
+            )
+            for subject, predicate in sorted(blank_objects)
+        )
+
+        # Checked and escaped term by term before anything is written.
+        insert_data = sparql_triples(g)
+        delete_data = sparql_triples(g_delete)
+
         try:
-            with open(insert_delete_data_query_file, "r") as f:
-                query_template = f.read()
-                if "[graph_uri]" in query_template:
-                    query_template = query_template.replace(
-                        "[graph_uri]", str(self.__graph_uri)
-                    )
-
-            # For delete the old data
-            query_template = query_template.replace("[nodes_uri]", subjects_str)
-
-            graph_data = str(g.serialize(format="longturtle"))
-            graph_remove_data = str(g_remove.serialize(format="longturtle"))
-            # extract the line starting with PREFIX or prefix,
-            # and the data without the prefixes
-            prefixes = ""
-            old_prefixes = ""
-            insert_data = ""
-            for line in graph_data.split("\n"):
-                if line.startswith("PREFIX") or line.startswith("prefix"):
-                    prefixes += line + "\n"
-                else:
-                    insert_data += line + "\n"
-
-            delete_data = ""
-            for line in graph_remove_data.split("\n"):
-                if line.startswith("PREFIX") or line.startswith("prefix"):
-                    old_prefixes += line + "\n"
-                else:
-                    delete_data += line + "\n"
-
-            # Merge prefixes from both insert and delete graphs so that
-            # predicates only present in the delete side (e.g. when clearing
-            # a field with null) are also properly declared.
-            all_prefixes = prefixes
-            for line in old_prefixes.strip().split("\n"):
-                if line and line not in all_prefixes:
-                    all_prefixes += line + "\n"
-
-            query = query_template.replace("[prefixes]", all_prefixes)
-            query = query.replace("[insert_data]", insert_data)
-            query = query.replace("[delete_data]", delete_data)
+            query = self._query(
+                insert_delete_data_query_file,
+                node_uri=sparql_iri(str(node_uri)),
+                class_uri=sparql_iri(str(class_uri)),
+                insert_data=insert_data,
+                delete_data=delete_data,
+                delete_blank_objects=delete_blank_objects,
+            )
 
             query_result = self.__kg_service.graph_update(query)
 
@@ -798,23 +757,21 @@ class SINDITKGConnector:
         """
 
         g = node.g()
-        # get the list of subject in g
-        subjects = set([s for s, _, _ in g])
+        # Checked and escaped term by term before any query is sent.
+        data = sparql_triples(g)
+        # get the list of subject in g; blank nodes (models saved without a
+        # uri) are new, so they have no stored class or data to replace
+        subjects = set([s for s, _, _ in g if not isinstance(s, BNode)])
         # Check the type of the subjects in the exising graph,
         # if different return error
-        with open(get_class_uri_by_uri_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
-
         for s in subjects:
             node_class_uri = g.value(s, RDF.type)
             if node_class_uri is None:
                 raise Exception(f"Node {s} has no class")
 
-            query = query_template.replace("[node_uri]", str(s))
+            query = self._query(
+                get_class_uri_by_uri_query_file, node_uri=sparql_iri(str(s))
+            )
             query_result = self.__kg_service.graph_query(query, "text/csv")
             df = pd.read_csv(StringIO(query_result), sep=",")
             if len(df) > 0:
@@ -825,34 +782,19 @@ class SINDITKGConnector:
                         f"than the one in the graph {class_uri}"
                     )
 
-        subjects_str = " ".join([f"<{str(s)}>" for s in subjects])
+        subjects_str = " ".join(sparql_iri(str(s)) for s in subjects)
 
         # To make sure the the data will be restored in case of failure,
         # we use try/except block
         try:
-            with open(insert_delete_query_file, "r") as f:
-                query_template = f.read()
-                if "[graph_uri]" in query_template:
-                    query_template = query_template.replace(
-                        "[graph_uri]", str(self.__graph_uri)
-                    )
-
-            graph_data = str(g.serialize(format="longturtle"))
-            # extract the line starting with PREFIX or prefix,
-            # and the data without the prefixes
-            prefixes = ""
-            data = ""
-            for line in graph_data.split("\n"):
-                if line.startswith("PREFIX") or line.startswith("prefix"):
-                    prefixes += line + "\n"
-                else:
-                    data += line + "\n"
-
-            # For delete the old data
-            query_template = query_template.replace("[nodes_uri]", subjects_str)
-
-            query = query_template.replace("[prefixes]", prefixes)
-            query = query.replace("[data]", data)
+            if subjects:
+                # nodes_uri: the subjects whose old data is deleted first
+                query = self._query(
+                    insert_delete_query_file, nodes_uri=subjects_str, data=data
+                )
+            else:
+                # only new blank nodes: nothing to replace
+                query = self._query(insert_data_query_file, data=data)
 
             query_result = self.__kg_service.graph_update(query)
 
@@ -903,24 +845,22 @@ class SINDITKGConnector:
                 raise Exception(f"Failed to get all relationship types. Reason: {e}")
 
     def get_node_types(self, uri_class_mapping: dict = NodeURIClassMapping):
-        type_uris = " ".join(f"<{uri}>" for uri in uri_class_mapping.keys())
+        type_uris = " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
+        query = fill_template(
+            _read_query(get_node_types_query_file), types_uri=type_uris
+        )
+        try:
+            query_result = self.__kg_service.graph_query(query, "text/csv")
+            df = pd.read_csv(StringIO(query_result), sep=",")
 
-        with open(get_node_types_query_file, "r") as f:
-            try:
-                query = f.read()
-                query = query.replace("[types_uri]", type_uris)
+            if df.empty:
+                return []
+            else:
+                df.rename(columns={"s": "uri", "d": "description"}, inplace=True)
+                return df.to_dict(orient="records")
 
-                query_result = self.__kg_service.graph_query(query, "text/csv")
-                df = pd.read_csv(StringIO(query_result), sep=",")
-
-                if df.empty:
-                    return []
-                else:
-                    df.rename(columns={"s": "uri", "d": "description"}, inplace=True)
-                    return df.to_dict(orient="records")
-
-            except Exception as e:
-                raise Exception(f"Failed to get all node types. Reason: {e}")
+        except Exception as e:
+            raise Exception(f"Failed to get all node types. Reason: {e}")
 
     def get_all_relationships(
         self,
@@ -939,14 +879,9 @@ class SINDITKGConnector:
     def get_relationships_by_node(
         self, node_uri: str, uri_class_mapping: dict = RelationshipURIClassMapping
     ):
-        with open(get_relationships_by_node_query_file, "r") as f:
-            query_template = f.read()
-            if "[graph_uri]" in query_template:
-                query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
-                )
-
-        query = query_template.replace("[node_uri]", node_uri)
+        query = self._query(
+            get_relationships_by_node_query_file, node_uri=sparql_iri(node_uri)
+        )
         query_result = self.__kg_service.graph_query(query, "application/x-trig")
         g = Graph()
         g.parse(data=query_result, format="trig")

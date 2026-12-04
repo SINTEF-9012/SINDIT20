@@ -1,6 +1,6 @@
 import asyncio
 from typing import Union, List
-from fastapi import HTTPException, Depends
+from fastapi import HTTPException, Depends, Query
 from fastapi.responses import StreamingResponse
 from sindit.api.authentication_endpoints import User, get_current_active_user
 from sindit.initialize_kg_connectors import sindit_kg_connector
@@ -28,6 +28,8 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
+from sindit.api.advanced_search_params import reject_filtering_condition
+from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, SearchOperator
 from sindit.util.log import logger
 from sindit.connectors.streaming_path import (
     InvalidStreamingPath,
@@ -652,13 +654,16 @@ async def stream_property(
 async def advanced_search_node(
     type_uri: str = None,
     attribute: str = None,
-    attribute_value: str = None,
+    attribute_value: str = Query(
+        ..., description="Value to search for; see the endpoint description."
+    ),
     is_value_uri: bool = False,
-    filtering_condition: str = None,
+    operator: SearchOperator = None,
     depth: int = 1,
     skip: int = 0,
     limit: int = 10,
     current_user: User = Depends(get_current_active_user),
+    _no_filtering_condition: None = Depends(reject_filtering_condition),
 ):
     """
     Advanced search for nodes in the knowledge graph.
@@ -671,17 +676,21 @@ async def advanced_search_node(
     - type_uri (str): The type of the node to search for. This is optinal.
     - attribute (str): The attribute name of the node to search for. This is optional
     - attribute_value (str): The value of the attribute to search
-      for. This can be a string or a URI. For numbere, try to indicate the
-      type of the number (e.g., "int", "float", etc.) in the value.
-      Example: `"7.847"^^xsd:float`
+      for (required). This can be a string or a URI. Digits (`10`, `7.5`)
+      are an integer or decimal number. For another type, write the value
+      as a typed literal, for example `"7.847"^^xsd:float`.
     - is_value_uri (bool): If `True`, the `attribute_value` is treated as a URI.
       If `False`, it is treated as a string. Defaults to `False`.
-    - filtering_condition (str): Optional filtering condition to apply to the
-      search. For example, you can use SPARQL-like syntax to filter results based on
-      specific criteria.
-      Example:
-      - `"?value > 10"` to filter nodes with values greater than 10.
-      - `CONTAINS(STR(?value), "Temp")` to filter nodes with values  containing "Temp".
+    - operator (str): Optional comparison between the node's value and
+      `attribute_value`: `eq`, `ne`, `lt`, `le`, `gt`, `ge` (compare values),
+      `contains`, `starts_with`, `ends_with` (compare text). Without an
+      operator the value must be exactly `attribute_value`.
+      Examples:
+      - `attribute_value=10&operator=gt`: values greater than 10.
+      - `attribute_value=Temp&operator=contains`: values containing "Temp".
+    - filtering_condition: no longer supported, because a free-form SPARQL
+      condition cannot be made safe; a request with it is rejected with 422.
+      Use `operator` instead.
 
     Response:
     - A list of nodes that match the specified criteria.
@@ -692,11 +701,13 @@ async def advanced_search_node(
             attribute_uri=attribute,
             attribute_value=attribute_value,
             is_value_uri=is_value_uri,
-            filtering_condition=filtering_condition,
+            operator=operator,
             depth=depth,
             skip=skip,
             limit=limit,
         )
+    except InvalidSparqlValue as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         logger.error(f"Error searching node: {e}")
         raise HTTPException(status_code=500, detail=str(e))

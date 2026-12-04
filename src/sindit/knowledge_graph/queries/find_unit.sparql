@@ -15,6 +15,6 @@ WHERE {
         ?unit samm:quantityKind ?kind .
         ?kind ?predicate ?literal .
 	}
-  FILTER (isLiteral(?literal) && CONTAINS(LCASE(STR(?literal)), "[search_term]"))
+  FILTER (isLiteral(?literal) && CONTAINS(LCASE(STR(?literal)), LCASE([search_term])))
 }
 order by (?unit)

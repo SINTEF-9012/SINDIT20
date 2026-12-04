@@ -3,9 +3,11 @@ PREFIX samm: <urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#>
 
 SELECT DISTINCT ?node
 WHERE {
-  GRAPH <[graph_uri]> {
+  GRAPH [graph_uri] {
     VALUES ?cls { [class_uris] }
     ?node a ?nodeType .
+    # blank nodes (saved without a uri) cannot be loaded by uri
+    FILTER(isIRI(?node))
   }
   ?nodeType (<urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#extends>)* ?cls .
 }
