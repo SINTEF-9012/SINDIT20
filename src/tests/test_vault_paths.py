@@ -16,6 +16,8 @@ stand-in ``sindit.initialize_kg_connectors`` (as in test_metamodel_auth.py).
 
 import importlib
 import json
+import logging
+import os
 import secrets
 import sys
 import types
@@ -59,6 +61,8 @@ TRAVERSAL_PATHS = [
     "conn\n/pass",
     "conn/\x7fpass",
     "conn/%0apass",
+    "%2525252e%2525252e/bob/conn/pass",
+    "conn/%25252525252525252541",
 ]
 
 BAD_USERNAMES = ["", ".", "..", "alice/x", "../bob", "a\\b", "%2e%2e", "a\nb"]
@@ -207,6 +211,37 @@ def test_hashicorp_listing_reads_only_the_users_folder(hashicorp, kv):
     assert kv.calls and all(
         op == "list" and path.startswith("alice/") for op, path in kv.calls
     )
+
+
+def test_hashicorp_listing_skips_names_that_are_not_valid_segments(hashicorp, kv):
+    """Names stored by other means are not listed further or returned: a
+    folder with an encoded separator would otherwise be sent back to hvac."""
+    kv.data.update(
+        {
+            "alice/..%2fbob/pass": "x",
+            "alice/%2e%2e/pass": "x",
+            "alice/odd\\name": "x",
+            "alice/conn/%2e%2e": "x",
+        }
+    )
+    assert hashicorp.get_vault("alice").listSecretPaths() == [
+        "conn/deep/token",
+        "conn/pass",
+        "key",
+    ]
+    listed = [path for op, path in kv.calls if op == "list"]
+    assert sorted(listed) == ["alice/", "alice/conn/", "alice/conn/deep/"]
+
+
+def test_hashicorp_global_listing_keeps_its_top_level_contract(kv):
+    """Only the user vault lists recursively; the global vault still returns
+    the keys at the top of the mount, folders ending with '/'."""
+    kv.data.update({"SECRET_KEY": "s", "alice/conn/pass": "p", "bob/k": "k"})
+    vault = HashiCorpVault("http://vault.invalid:8200", "token")
+    assert vault.listSecretPaths() == ["SECRET_KEY", "alice/", "bob/"]
+    assert kv.calls == [("list", "")]
+    kv.data.clear()
+    assert vault.listSecretPaths() == []
 
 
 def test_hashicorp_listing_of_a_user_without_secrets_is_empty(hashicorp):
@@ -460,3 +495,61 @@ def test_resolve_user_secret_rejects_path_and_sends_nothing(routes, path):
     assert "server-secret" not in str(raised.value)
     assert routes.kv.calls == []
     assert routes.vault.resolve_user_secret("alice", "conn/pass") == "alice-conn"
+
+
+@pytest.mark.parametrize("form", ["body", "query"])
+def test_store_route_logs_a_rejected_path_on_one_line(routes, caplog, form):
+    path = "../bob\nforged log line"
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        if form == "body":
+            response = routes.client.post(
+                "/vault/secret", json={"secret_path": path, "secret_value": "v"}
+            )
+        else:
+            response = routes.client.post(
+                "/vault/secret", params={"secret_path": path, "secret_value": "v"}
+            )
+    assert response.status_code == 400
+    assert routes.kv.calls == []
+    messages = [r.getMessage() for r in caplog.records if r.name == "sindit"]
+    assert any("forged log line" in m for m in messages)
+    assert all("\n" not in m for m in messages)
+
+
+# ------------------------------------------------- opt-in: a dev Vault server
+
+DEV_VAULT_URL = os.environ.get("SINDIT_TEST_VAULT_URL")
+DEV_VAULT_TOKEN = os.environ.get("SINDIT_TEST_VAULT_TOKEN")
+
+
+@pytest.mark.gitlab_exempt
+@pytest.mark.skipif(
+    not (DEV_VAULT_URL and DEV_VAULT_TOKEN),
+    reason="set SINDIT_TEST_VAULT_URL and SINDIT_TEST_VAULT_TOKEN (a dev Vault)",
+)
+def test_listing_against_a_dev_vault():
+    """Against a throwaway dev Vault (``vault server -dev``, KV v2 at
+    ``secret/``), with a token that may list, read, write and delete
+    ``secret/metadata/*`` and ``secret/data/*``. Uses random usernames and
+    deletes what it stored."""
+    service = HashiCorpVaultService(DEV_VAULT_URL, DEV_VAULT_TOKEN)
+    owner = f"b16-{secrets.token_hex(4)}"
+    neighbour, empty = f"{owner}x", f"{owner}-empty"
+    stored = {
+        owner: ["conn/pass", "conn/deep/token", "key"],
+        neighbour: ["key"],
+    }
+    try:
+        for user, paths in stored.items():
+            for path in paths:
+                service.get_vault(user).storeSecret(path, secrets.token_hex(8))
+        assert service.get_vault(owner).listSecretPaths() == sorted(stored[owner])
+        assert service.get_vault(neighbour).listSecretPaths() == ["key"]
+        assert service.get_vault(empty).listSecretPaths() == []
+        with pytest.raises(ValueError):
+            service.get_vault(owner).resolveSecret(f"../{neighbour}/key")
+        assert service.get_vault(owner).resolveSecret("no/such") is None
+    finally:
+        for user, paths in stored.items():
+            for path in paths:
+                service.get_vault(user).deleteSecret(path)

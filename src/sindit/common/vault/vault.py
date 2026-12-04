@@ -13,6 +13,11 @@ class InvalidSecretPath(ValueError):
     :func:`check_secret_path`. The message gives the reason, not the path."""
 
 
+# Percent-decoding passes tried on a segment (one more than any accepted
+# segment needs), so checking a segment is linear in its length.
+_MAX_PERCENT_DECODES = 3
+
+
 def _check_segment(segment: str, what: str) -> None:
     if segment == "":
         raise InvalidSecretPath(f"{what} has an empty segment")
@@ -22,9 +27,14 @@ def _check_segment(segment: str, what: str) -> None:
         raise InvalidSecretPath(f"{what} contains a backslash")
     # hvac percent-encodes '%', so an encoded segment reaches HashiCorp Vault
     # literally; it is rejected anyway, in case a proxy decodes it once more.
-    decoded, previous = segment, None
-    while decoded != previous:
+    # Decoding is bounded: a segment still changing after that is rejected.
+    decoded = segment
+    for _ in range(_MAX_PERCENT_DECODES):
         previous, decoded = decoded, unquote(decoded)
+        if decoded == previous:
+            break
+    else:
+        raise InvalidSecretPath(f"{what} is percent-encoded too many times")
     if decoded in (".", ".."):
         raise InvalidSecretPath(f"{what} has a '.' or '..' segment")
     if "/" in decoded or "\\" in decoded:
@@ -183,32 +193,50 @@ class HashiCorpVault(Vault):
         return True
 
     def listSecretPaths(self):
-        return self.listSecretPathsUnder("")
+        """The keys at the top of the mount (folders end with ``/``)."""
+        try:
+            response = self.client.secrets.kv.v2.list_secrets(path="")
+            return response["data"]["keys"]
+        except hvac.exceptions.InvalidPath:
+            return []
 
     def listSecretPathsUnder(self, prefix: str) -> list[str]:
-        """Return the secret paths under the folder *prefix* (``""`` for the
-        whole mount), relative to it, sorted.
+        """Return the secret paths under the folder *prefix*, relative to it,
+        sorted.
 
         A KV LIST returns one level only, with folders ending in ``/``, so
-        folders are listed in turn.
+        folders are listed in turn. A returned name that is not a valid path
+        segment (stored by other means) is skipped: such a folder is not
+        listed and such a secret is not returned, since it could not be read.
         """
-        if prefix:
-            check_secret_path(prefix)
-        paths, folders = [], [""]
+        check_secret_path(prefix)
+        paths, folders, skipped = [], [""], 0
         while folders:
             folder = folders.pop()
             try:
                 response = self.client.secrets.kv.v2.list_secrets(
-                    path=f"{prefix}/{folder}" if prefix else folder
+                    path=f"{prefix}/{folder}"
                 )
             except hvac.exceptions.InvalidPath:
                 # Nothing under this folder (any more).
                 continue
             for key in response["data"]["keys"]:
-                if key.endswith("/"):
-                    folders.append(folder + key)
+                is_folder = key.endswith("/")
+                name = key[:-1] if is_folder else key
+                try:
+                    _check_segment(name, "A listed name")
+                except InvalidSecretPath:
+                    skipped += 1
+                    continue
+                if is_folder:
+                    folders.append(f"{folder}{name}/")
                 else:
-                    paths.append(folder + key)
+                    paths.append(folder + name)
+        if skipped:
+            logger.warning(
+                "Skipped %d listed vault names that are not valid path segments",
+                skipped,
+            )
         return sorted(paths)
 
 
