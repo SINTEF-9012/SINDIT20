@@ -6,8 +6,18 @@ DELETE DATA {
 
 [delete_blank_objects]
 
-INSERT DATA {
+# Insert only if the node still has its class: if it was deleted after its
+# class was looked up, the update must not recreate it. One solution at most,
+# so blank nodes in the data are created once.
+INSERT {
   GRAPH [graph_uri] {
     [insert_data]
+  }
+}
+WHERE {
+  FILTER EXISTS {
+    GRAPH [graph_uri] {
+      [node_uri] a [class_uri] .
+    }
   }
 }

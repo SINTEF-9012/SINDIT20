@@ -31,6 +31,7 @@ _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 # RFC 3986 appendix B: scheme, authority, path, query, fragment
 _IRI_PARTS = re.compile(r"([^:/?#]+):(?://([^/?#]*))?([^?#]*)(?:\?[^#]*)?(?:#.*)?")
 _PORT = re.compile(r"[0-9]*", re.ASCII)
+_IP_FUTURE = re.compile(r"v[0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+", re.ASCII)
 _BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _BNODE_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_\-])?", re.ASCII)
 _INTEGER = re.compile(r"[0-9]+", re.ASCII)
@@ -94,17 +95,23 @@ def sparql_iri(value) -> str:
 
 
 def _check_authority(value: str):
-    """Brackets only around an IPv6 host, and a port is digits (RFC 3986)."""
+    """At most one ``@`` in the authority, brackets only around an IP literal
+    (IPv6 or IPvFuture) host, and a port is digits (RFC 3986)."""
     authority = _IRI_PARTS.fullmatch(value).group(2)
     rest = value
     if authority:
+        if authority.count("@") > 1:
+            raise InvalidSparqlValue(f"More than one '@' in IRI authority: {value!r}")
         host_port = authority.rpartition("@")[2]
         if host_port.startswith("["):
             host, closed, port = host_port[1:].partition("]")
-            try:
-                ipaddress.IPv6Address(host)
-            except ValueError:
-                raise InvalidSparqlValue(f"Not an IPv6 host: {value!r}") from None
+            if not _IP_FUTURE.fullmatch(host):
+                try:
+                    ipaddress.IPv6Address(host)
+                except ValueError:
+                    raise InvalidSparqlValue(
+                        f"Not an IP literal host: {value!r}"
+                    ) from None
             if not closed or (port and not port.startswith(":")):
                 raise InvalidSparqlValue(f"Malformed host in IRI: {value!r}")
             port = port[1:]

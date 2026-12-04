@@ -130,6 +130,7 @@ def test_valid_iris_are_bracketed(iri):
         "http://x/%zz",
         "http://x/a%2",
         "https://[not-ip]/unit",
+        "https://a@b@host/unit",
         "http://x/a[1]",
         "http://host:80a/x",
         "http://x/<a",
@@ -146,6 +147,8 @@ def test_unsafe_or_relative_iris_are_rejected(value):
 def test_percent_escapes_and_unicode_are_allowed():
     assert sparql_iri("http://x/a%20b%C3%A6") == "<http://x/a%20b%C3%A6>"
     assert sparql_iri("https://[::1]:8080/x") == "<https://[::1]:8080/x>"
+    assert sparql_iri("https://[v1.a]/unit") == "<https://[v1.a]/unit>"
+    assert sparql_iri("https://user:pw@host/x") == "<https://user:pw@host/x>"
     assert sparql_iri("urn:x:målestasjon") == "<urn:x:målestasjon>"
 
 
@@ -253,6 +256,7 @@ BAD_IRIS = [
     "http://x/a\x7fb",
     "http://x/%zz",
     "https://[not-ip]/unit",
+    "https://a@b@host/unit",
 ]
 
 
@@ -365,6 +369,31 @@ def test_clearing_an_anonymous_child_keeps_other_data(kg):
     assert stored(kg.service, NS + "parent", GRAPH_MODEL.assetProperties) == []
     assert stored(kg.service, NS + "parent", GRAPH_MODEL.assetDescription) == ["kept"]
     assert stored(kg.service, NS + "parent", RDFS.label) == ["parent"]
+
+
+def test_update_does_not_recreate_a_node_deleted_meanwhile(kg):
+    kg.connector.save_node(AbstractAsset(uri=NS + "gone", label="old"))
+    real_update = kg.service.graph_update
+
+    def delete_first(update):
+        # another request deletes the node after update_node looked up its class
+        kg.service.graph_update = real_update
+        kg.connector.delete_node(NS + "gone")
+        return real_update(update)
+
+    kg.service.graph_update = delete_first
+    kg.connector.update_node({"uri": NS + "gone", "label": "new"})
+
+    assert list(kg.service.ds.quads((URIRef(NS + "gone"), None, None, None))) == []
+
+
+def test_update_writes_new_values(kg):
+    kg.connector.save_node(AbstractAsset(uri=NS + "kept", label="old"))
+
+    kg.connector.update_node({"uri": NS + "kept", "label": "new"})
+
+    assert stored(kg.service, NS + "kept", RDFS.label) == ["new"]
+    assert stored(kg.service, NS + "kept", RDF.type) == [str(GRAPH_MODEL.AbstractAsset)]
 
 
 def test_pages_with_anonymous_nodes_still_load(kg):
@@ -547,6 +576,16 @@ def search_app():
         return [attribute_value, operator]
 
     return SimpleNamespace(client=TestClient(app), message=FILTERING_CONDITION_GONE)
+
+
+def test_legacy_check_runs_on_the_event_loop():
+    import inspect
+
+    from sindit.api.advanced_search_params import reject_filtering_condition
+
+    # a sync dependency would run in a worker thread after authentication
+    # has set the workspace graph (shared-graph race, BE-01)
+    assert inspect.iscoroutinefunction(reject_filtering_condition)
 
 
 def test_route_schema_requires_value_and_deprecates_condition(search_app):

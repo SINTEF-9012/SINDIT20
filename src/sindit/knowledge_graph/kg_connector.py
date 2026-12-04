@@ -726,6 +726,8 @@ class SINDITKGConnector:
         try:
             query = self._query(
                 insert_delete_data_query_file,
+                node_uri=sparql_iri(str(node_uri)),
+                class_uri=sparql_iri(str(class_uri)),
                 insert_data=insert_data,
                 delete_data=delete_data,
                 delete_blank_objects=delete_blank_objects,
