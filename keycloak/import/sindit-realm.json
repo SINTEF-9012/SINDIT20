@@ -28,7 +28,7 @@
   "oauth2DeviceCodeLifespan" : 600,
   "oauth2DevicePollingInterval" : 5,
   "enabled" : true,
-  "sslRequired" : "none",
+  "sslRequired" : "external",
   "registrationAllowed" : false,
   "registrationEmailAsUsername" : false,
   "rememberMe" : false,
@@ -37,7 +37,7 @@
   "duplicateEmailsAllowed" : false,
   "resetPasswordAllowed" : false,
   "editUsernameAllowed" : false,
-  "bruteForceProtected" : false,
+  "bruteForceProtected" : true,
   "permanentLockout" : false,
   "maxTemporaryLockouts" : 0,
   "bruteForceStrategy" : "MULTIPLE",
@@ -379,67 +379,6 @@
   "webAuthnPolicyPasswordlessAvoidSameAuthenticatorRegister" : false,
   "webAuthnPolicyPasswordlessAcceptableAaguids" : [ ],
   "webAuthnPolicyPasswordlessExtraOrigins" : [ ],
-  "users" : [ {
-    "id" : "d962ea80-e90d-4324-96f9-a6287a4b8f18",
-    "username" : "quasar",
-    "firstName" : "Quasar",
-    "lastName" : "Quasar",
-    "email" : "quasar@sintef.no",
-    "emailVerified" : true,
-    "enabled" : true,
-    "createdTimestamp" : 1777471536336,
-    "totp" : false,
-    "credentials" : [ {
-      "id" : "c0582d19-bfc0-48d2-9ba1-12ba04edf211",
-      "type" : "password",
-      "userLabel" : "My password",
-      "createdDate" : 1777471594289,
-      "secretData" : "{\"value\":\"j45X5nt0veK7m3FGXAwsIMOdfDg6A1YlBkZLRoVYyXs=\",\"salt\":\"MihRC+SmymaS57FbT5V6WQ==\",\"additionalParameters\":{}}",
-      "credentialData" : "{\"hashIterations\":5,\"algorithm\":\"argon2\",\"additionalParameters\":{\"hashLength\":[\"32\"],\"memory\":[\"7168\"],\"type\":[\"id\"],\"version\":[\"1.3\"],\"parallelism\":[\"1\"]}}"
-    } ],
-    "disableableCredentialTypes" : [ ],
-    "requiredActions" : [ ],
-    "realmRoles" : [ "default-roles-sindit" ],
-    "notBefore" : 0,
-    "groups" : [ ]
-  }, {
-    "id" : "0b7b6da3-064c-403a-98fa-d6523aa0bcac",
-    "username" : "service-account-sindit",
-    "emailVerified" : false,
-    "enabled" : true,
-    "createdTimestamp" : 1777471881298,
-    "totp" : false,
-    "serviceAccountClientId" : "sindit",
-    "credentials" : [ ],
-    "disableableCredentialTypes" : [ ],
-    "requiredActions" : [ ],
-    "realmRoles" : [ "default-roles-sindit" ],
-    "notBefore" : 0,
-    "groups" : [ ]
-  }, {
-    "id" : "e87a608c-37ba-4449-983a-38c36eab8073",
-    "username" : "sindit",
-    "firstName" : "Sindit",
-    "lastName" : "Sindit",
-    "email" : "sindit@sintef.no",
-    "emailVerified" : true,
-    "enabled" : true,
-    "createdTimestamp" : 1777471518116,
-    "totp" : false,
-    "credentials" : [ {
-      "id" : "0c51dd27-dce3-4ac8-bb7d-f423ff8d09f7",
-      "type" : "password",
-      "userLabel" : "My password",
-      "createdDate" : 1777471562712,
-      "secretData" : "{\"value\":\"iyiwzz5nIWMlsyZ5LLuY81/e2xwx0+XoW2J3ZWDX5H8=\",\"salt\":\"lwBgaKqOsGN4+gxAXyF4XQ==\",\"additionalParameters\":{}}",
-      "credentialData" : "{\"hashIterations\":5,\"algorithm\":\"argon2\",\"additionalParameters\":{\"hashLength\":[\"32\"],\"memory\":[\"7168\"],\"type\":[\"id\"],\"version\":[\"1.3\"],\"parallelism\":[\"1\"]}}"
-    } ],
-    "disableableCredentialTypes" : [ ],
-    "requiredActions" : [ ],
-    "realmRoles" : [ "default-roles-sindit" ],
-    "notBefore" : 0,
-    "groups" : [ ]
-  } ],
   "scopeMappings" : [ {
     "clientScope" : "offline_access",
     "roles" : [ "offline_access" ]
@@ -782,7 +721,7 @@
     "enabled" : true,
     "alwaysDisplayInConsole" : false,
     "clientAuthenticatorType" : "client-secret",
-    "secret" : "jmft2AEGXas6HXPFzyBbpn87bXpUvEWz",
+    "secret" : "${KEYCLOAK_CLIENT_SECRET}",
     "redirectUris" : [ "/*" ],
     "webOrigins" : [ "/*" ],
     "notBefore" : 0,
@@ -798,7 +737,6 @@
     "attributes" : {
       "realm_client" : "false",
       "oidc.ciba.grant.enabled" : "false",
-      "client.secret.creation.time" : "1777471881",
       "backchannel.logout.session.required" : "true",
       "standard.token.exchange.enabled" : "false",
       "frontchannel.logout.session.required" : "true",
@@ -1518,51 +1456,6 @@
       "subComponents" : { },
       "config" : {
         "allow-default-scopes" : [ "true" ]
-      }
-    } ],
-    "org.keycloak.keys.KeyProvider" : [ {
-      "id" : "3b10bb69-8ff2-48fa-8111-ae7d3d05bbeb",
-      "name" : "rsa-generated",
-      "providerId" : "rsa-generated",
-      "subComponents" : { },
-      "config" : {
-        "privateKey" : [ "MIIEowIBAAKCAQEAs2mhjMrhHfxeiTtk6We1V13y6JqH6TrmyMSLERrLjkM7KQzPj7wSSq6N5mYBJfJZvfZul+B8XuESz+lh5ukQuA32H/Vu2I3gcI8HVGgaEIyXDX7HLcvZe7UptJuYU7HqThhocauULF94IH/TJVPDsDjX/BaNQGrs3pmo//Gs5k6Fdh3uq1qiqeLH2iVmFoEuj46lhOCqS8aSk+oLA4RtKkvQjieNe+6oZFfvZQ2pAlfuAy9mqBrmTqo7Ctr68GlfKtSBKZ7gDVsCgxvhxqEru4cpySgzUKqLqo7+gDV5hip97lKbmk30kgqTKwOoqMfUJ002eJHpnklYZnKihShM8wIDAQABAoIBAAN+HIJ+L4Es0WxQaaVNGJSt3KRbacRNEG8nlAkEUsoLdqAF/chDWEiVXUCod3aQOcwrLIhdrB4k4Nhf2MEZNWlOAEYXsFKIhIbjztWHPW4Kga8NdLkZjACAArGkRaGtAt8Zok8u8xfWMt6B3UroJ7xZ6WXcB5tgdwl3FozMDkamOP0Q9emeDznkqrF+tm/jnKeerxcWo4Rs+HLuRCiwbM7UsiHp7FSH2ja0Q0iBbIirDrCtU0bHnQkBY/414Zjf8WniWfesySUtJ/YvaL76CtgFL1VAUO3M8kEmM9Ap6HCf2+KPdaPIBtbZzLOYXhJi8VN+1voAHWL2TXf9aKRbDf0CgYEA6aHyQMTE5OyKpxr5afQlaajLzTkNqvshAaFqo1+pOuzXNK4DiuKfr9zAhJUHCHCZqyc9lV8yhPHFvDHXG2N5DL+tZoqeSrnGRDJqqx2i2imgRIMqxt9q5lCRUem9k9G7oUM08lPFGxc9kLFumpCgNYY3UtOTNVAg2ZBaGUSkf10CgYEAxJbRfPaawhQkawzSZbqb3s0p0yXel1C77RGYTpMXnC6ZMJwpJb0S3wrlPHYBR1vTRhGl7p8UyyeiCikkI/Y8tO37aeQOAmgeabFfiWRzISEoXsLQqf9gppMr4wv4c5IXcWkB4lJm1FFsEPlnCE8prRjAf/E1/hvLOhVZwQ8PSI8CgYBHSnF/rgtex4cvop2E5UkdSrKVttki2Wqi8rx1idU789Vfb9II6UpNAZGFY2w3+RQLE/hIwjnKM3RhDtxSsTHY4Axrg9T1fGaxnKjL+kkdRSJwhY3iDX6zNNaDJk4A8zjL5pQbddBpidfxdRMI+yTH8GKlVYZP+FltygyUNUv0yQKBgQCmdFkuqRPCjxGC/tlLP6VpEmh+m0sM7lQg2EwRA+Ty3lXhXehNRvmql2wgNH7CsBKE+r53/IS7u3QtjEZImN8wB21gbLQb/5L4xTHygHYnMA8hpWzO9CgfAvAfD+yv1pw478OjoUfmMIcDHFnMJFNSeGnOKywfW+NI6/kSSbEUKwKBgHONxzVSh4zRU8BRQB4TesQNl0M1fUK4vdKZteeIOO8f3y4Ps9+z5sqGUPCwE5vap5jjRnJQPD0r+l+YgqfV8TtzDtndiimsRS1ytK7iyIKQ01VhFd1bDFNzoMn7peGCGbePTTvlSSNsJcWIm7HJyGNjUGJ6cO39ZuDv5rd6CIJO" ],
-        "keyUse" : [ "SIG" ],
-        "certificate" : [ "MIICmzCCAYMCBgGd2Y40eTANBgkqhkiG9w0BAQsFADARMQ8wDQYDVQQDDAZzaW5kaXQwHhcNMjYwNDI5MTQwMjQ4WhcNMzYwNDI5MTQwNDI4WjARMQ8wDQYDVQQDDAZzaW5kaXQwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCzaaGMyuEd/F6JO2TpZ7VXXfLomofpOubIxIsRGsuOQzspDM+PvBJKro3mZgEl8lm99m6X4Hxe4RLP6WHm6RC4DfYf9W7YjeBwjwdUaBoQjJcNfscty9l7tSm0m5hTsepOGGhxq5QsX3ggf9MlU8OwONf8Fo1Aauzemaj/8azmToV2He6rWqKp4sfaJWYWgS6PjqWE4KpLxpKT6gsDhG0qS9COJ4177qhkV+9lDakCV+4DL2aoGuZOqjsK2vrwaV8q1IEpnuANWwKDG+HGoSu7hynJKDNQqouqjv6ANXmGKn3uUpuaTfSSCpMrA6iox9QnTTZ4kemeSVhmcqKFKEzzAgMBAAEwDQYJKoZIhvcNAQELBQADggEBAI9UVHZONsIpt10RubAPfhsOoxUDcPM0LovTOXE3oEG99kr3j7R9O5urPnLTvCDCZoMjUMfo3v2u/EdJDFeC0I+V7H85ZEFSGc+OQZm+8Z/0CCGR2qxSZcRXdar2bn/hmhYdEvceljxsVs3AlE/8TDr1OQHublsSC0kvhbXTNffKhxYSaZPDVoDz/j7wtAj6MByfoR4WjrgsFsg7ZS1KaKN72zmFgrrhII3G3rB3fj2kIl1NnmpTGrX7+C9+jeLtE2C3n8fVtxdSgqWf3u+dV3Jr9VJ9UGZBt+01mfs1EU3MAPtubWG4NVUcaid3Vm/CDGDR6NKvaXXJAIc8sFRJgA0=" ],
-        "priority" : [ "100" ]
-      }
-    }, {
-      "id" : "bc03e826-db8a-428c-9573-a05baaa53020",
-      "name" : "rsa-enc-generated",
-      "providerId" : "rsa-enc-generated",
-      "subComponents" : { },
-      "config" : {
-        "privateKey" : [ "MIIEogIBAAKCAQEAqrHyI1UwrpsK1/NdKcChUdRDaFLywAf6ML8Jhwn1k7BF7cWXR3XFP/Xo4t9XzR/UzHjMFMr8qQOD6RQgn1PWSi+E5jGhXUU1k7udKxj9lm5NTplHPcfZEklCnppVts2DFB6tv1e+JAS23mXQ0va/iEV69/aZrHy6GmD58G7q6tGw9Mu430HNIgoE3U8q6ppX+Qxsuu5Mjz0uh+UQhztTDOOaHpPWEuJqVWKgkVeCrA/z7WicATGKccasFpOVp/fJKzFD6OYY0mv/ZuZI3AxqPLF+vHwk6h8UIiBgmyhijn3JSF/iVIvN6HKAwVr8+uDYh26HYdOyF5C0QUC0c2QSnwIDAQABAoIBAA5ZOPZ5Ycc7pzSx82HgHG9pfWUWm+tCgGh6lo1wa+FHTwmGs4nBP5x5ymLPzWyjwVqSyOzyhzyZ3AvKsldST9AaoHxNLbhOaguKGNMXnbF4gi0aO1/ZHckouV3lsVDVg7A8R/SupoAWmVymiGBDd6Q32vdfFlnmfipbfocUe9DTPnxZn/5tsG58nJIZ9s8efB1CrIB15s2YMCvLDgqSAoMdd8QSt7U9Xd+9eMKWuXlMLDt+kwkc7uGs0G5qOQUe0uc7l04cYSw8kdlJ9hPjnY77f7NeWpftr4qqzGMbdDOM7mWoJmaYAXbOVhDQ39krR7ZKc+wb/kG8zCkZe51AqAECgYEA00iFTbpwwmnIkijUDFHRiGuZgbVa+awe64gDDuDJnbVtkhOIKknl8qsnRwvJHydW1eAi7dRhTZMLkOmxWNAC3nU5dNlvW7zDPljb8TEXBtljHtNumX4/KFmBJjklWzTf/Hr0oXSJP6dSKjzsjih+nbQ+EI6Lvat5nNA+ct5W/AECgYEAztJUEIamQAMRxI0MzieGWUDUp37Xh1P+KYkA6pKBpL8K1P6dpEJQepZreAC5XrsnvIcrogO8ZUUp4mEJ2xo6tnn/3phUtba78ShCCtB5P2SO45B6y8S2E6NWdFWoidYCRPHrInMRGRE5wz+o0GfSyMMyOFgkHB6fh88sI2+Vjp8CgYA/OTVClCbH1lXBftwtL5KOyvvtd3JYweuiuVmI6zUJr0+xZYzacrCPlC21sc4mN2RhradmGaZgSz8rxvJdzCj/nn5p++K5xdt63aY7H2BvmT9y6vvujHujvFzMLk+CYmkgKT7ozXGAjbYlk4OJ6o4w7M2hsLYaNKS4iwwU3XmUAQKBgEsRJjf1V2RGeO15MJum1umQUV8V986Dmu2ib3W0hV+xg5H5dGhJNYK5E/qzcJTEo1CXUyvz5S5woxoqlHQ1GfhfYZJ+gciOsbp/HTFlp4xtyDsqlpddJ6ULFPcWnByjU6GImQqg7yTFDs0iTviNpoD98D1pKHoYV1joxiF6f7MLAoGANbQutJ2ApW1jwHr9T00Qvjf9sG5SKCw/lhUICC1CU7kIrI/97mzy4RLZ9v8qQa5x/B1KpT492qqMDszAWNyEjGxfl5LhThLQ45lSNP5FhEG3A2knism29DCseo3rOi9DgB5FBO229q1stUvna4LGXeStzJVZMVNgBRcLLfny0Gg=" ],
-        "keyUse" : [ "ENC" ],
-        "certificate" : [ "MIICmzCCAYMCBgGd2Y40pDANBgkqhkiG9w0BAQsFADARMQ8wDQYDVQQDDAZzaW5kaXQwHhcNMjYwNDI5MTQwMjQ4WhcNMzYwNDI5MTQwNDI4WjARMQ8wDQYDVQQDDAZzaW5kaXQwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCqsfIjVTCumwrX810pwKFR1ENoUvLAB/owvwmHCfWTsEXtxZdHdcU/9eji31fNH9TMeMwUyvypA4PpFCCfU9ZKL4TmMaFdRTWTu50rGP2Wbk1OmUc9x9kSSUKemlW2zYMUHq2/V74kBLbeZdDS9r+IRXr39pmsfLoaYPnwburq0bD0y7jfQc0iCgTdTyrqmlf5DGy67kyPPS6H5RCHO1MM45oek9YS4mpVYqCRV4KsD/PtaJwBMYpxxqwWk5Wn98krMUPo5hjSa/9m5kjcDGo8sX68fCTqHxQiIGCbKGKOfclIX+JUi83ocoDBWvz64NiHbodh07IXkLRBQLRzZBKfAgMBAAEwDQYJKoZIhvcNAQELBQADggEBAHVuFVQSJVXxFH7zPKdchSGfz4iN1WA3w8Xm6vBNLWmDKaCssHLQm9hNmVETBICFXlJFTqpZWSExk4OsjaV0zWoh+ku+9JKrGlXLYy26EhowFGi2D+41tT0KgGPcCthIjGkBS3aFSpuuLpk4i4oX0CQ3nhP/m7dueKf1cxToH8eI4cCHK7H0Fa8etjiTa5XvM44Fo1UU3QRIa1mk58tWmi2jBZ2twHk8dOxjaWVsb8W5u2DP5x4jPIAI/ERpVglr6QpWsgRDbMfbbfWiUwTFk6wk1UXL1K1WU2v8R3Or8TTQ+VJd4p9FA0YrxpVOE/owk33gTu9OoUKzGfVAaO4JEGY=" ],
-        "priority" : [ "100" ],
-        "algorithm" : [ "RSA-OAEP" ]
-      }
-    }, {
-      "id" : "a2850584-6d13-4791-9910-82105630f338",
-      "name" : "hmac-generated-hs512",
-      "providerId" : "hmac-generated",
-      "subComponents" : { },
-      "config" : {
-        "kid" : [ "73a5d843-42ff-4159-bfcb-6ead598ce609" ],
-        "secret" : [ "iYv-rylr6iOWOIjoDFrqiRexuQs91GyfGGX1TzW2KUjPryUW1-DsaRh6dDyUve29Rdhav5Nwmbp0QOYSBYBLbCjjuyz198BE4XuIl9ZHmOJx2e89bLmGUA44r2fOc0vElV_y3HNMiZLlIg0BkEVfFLroY_9wCMiFmfiyHpMjAW8" ],
-        "priority" : [ "100" ],
-        "algorithm" : [ "HS512" ]
-      }
-    }, {
-      "id" : "336c8b9f-b700-4959-bc42-b814dfeb39e4",
-      "name" : "aes-generated",
-      "providerId" : "aes-generated",
-      "subComponents" : { },
-      "config" : {
-        "kid" : [ "b9842e03-cb6d-42a3-90ec-69763e7a0667" ],
-        "secret" : [ "KKedDfVq2hLo-A4Z3uneEw" ],
-        "priority" : [ "100" ]
       }
     } ]
   },

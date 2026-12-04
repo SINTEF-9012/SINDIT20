@@ -275,14 +275,14 @@ def _dockerignore_regex(pattern):
     return re.compile(out)
 
 
-def _excluded_from_context(path):
+def _excluded_from_context(path, dockerignore=DOCKERIGNORE):
     """Docker's .dockerignore rule: the last pattern matching the path or one
     of its parent folders decides; `!` patterns put a path back."""
-    if not DOCKERIGNORE.exists():
+    if not dockerignore.exists():
         return False
     excluded = False
     parts = path.split("/")
-    for line in DOCKERIGNORE.read_text().splitlines():
+    for line in dockerignore.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -351,7 +351,6 @@ _PASSWORD_LITERALS = [
 ]
 _SKIPPED_FILES = (
     "src/sindit/environment_and_configuration/user.json",
-    "keycloak/import/sindit-realm.json",  # B1.7b
     "uv.lock",
 )
 
