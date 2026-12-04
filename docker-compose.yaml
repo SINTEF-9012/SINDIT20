@@ -5,8 +5,12 @@ services:
     build:
       context: ./GraphDB
       dockerfile: ./Dockerfile
+    # GraphDB runs with security off: the backend reaches it over the internal
+    # Compose network (graphdb:7200). The host port is for local development only
+    # (workbench, a backend run outside Docker) and is bound to the loopback
+    # interface, so other machines cannot reach it (see README).
     ports:
-      - "7200:7200"
+      - "127.0.0.1:7200:7200"
     volumes:
       # Mount only the data directory to persist repositories
       - ./GraphDB/home/data:/opt/graphdb/dist/data/
@@ -17,6 +21,14 @@ services:
       dockerfile: ./Dockerfile
     env_file:
       - src/sindit/environment_and_configuration/docker_environment_backend.env  # Load environment variables from this file
+    environment:
+      # Keycloak client secret, never committed: set it in the shell or in a
+      # `.env` file next to this file (git-ignored). Only used with USE_KEYCLOAK.
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
+    extra_hosts:
+      # Lets the backend reach a Keycloak published on the Docker host
+      # (KEYCLOAK_SERVER_URL in docker_environment_backend.env).
+      - "host.docker.internal:host-gateway"
     depends_on:
       - graphdb
     ports:

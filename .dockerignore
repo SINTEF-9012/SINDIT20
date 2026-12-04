@@ -1,0 +1,5 @@
+# Development files kept out of the backend image (BE-09): the development
+# accounts (user.json), the development environment file, and any local vault
+# or workspace files. Only the shared configuration (config.cfg) is shipped.
+src/sindit/environment_and_configuration/*
+!src/sindit/environment_and_configuration/config.cfg
