@@ -1,0 +1,359 @@
+"""Values placed into SPARQL are validated (IRIs) or escaped (literals).
+
+Before this fix, node URIs, type URIs, attribute names and values, the unit
+search term and the unit URI were pasted into SPARQL templates as they were,
+and advanced search pasted a free-form ``filtering_condition`` into FILTER(...).
+A caller could close the IRI or the literal and add their own graph patterns,
+for example to read or probe other workspaces' named graphs (BE-03). The unit
+search lower-cased the stored labels but not the search term (BE-62).
+
+The connector tests run the real query templates against an in-memory rdflib
+dataset in place of GraphDB.
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from rdflib import RDF, RDFS, Dataset, Literal, Namespace, URIRef
+
+import sindit.knowledge_graph.kg_connector as kg_connector_module
+from sindit.knowledge_graph.graph_model import GRAPH_MODEL, AbstractAsset
+from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.sparql_values import (
+    InvalidSparqlValue,
+    SearchOperator,
+    fill_template,
+    sparql_filter,
+    sparql_int,
+    sparql_iri,
+    sparql_literal,
+    sparql_value,
+)
+
+SAMM = Namespace("urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#")
+UNIT = Namespace("urn:samm:org.eclipse.esmf.samm:unit:2.1.0#")
+NS = "http://sindit.sintef.no/2.0#"
+TRICKY = 'He said "hi" \\ back\nand left'
+
+
+class InMemoryKG:
+    """SemanticKGPersistenceService stand-in that runs queries with rdflib."""
+
+    def __init__(self):
+        self.ds = Dataset()
+        self.queries = []
+
+    def graph_query(self, query, accept_content):
+        self.queries.append(query)
+        result = self.ds.query(query)
+        if accept_content == "text/csv":
+            return result.serialize(format="csv").decode()
+        return result.graph.serialize(format="turtle")
+
+    def graph_update(self, update):
+        self.queries.append(update)
+        self.ds.update(update)
+        return SimpleNamespace(ok=True, content="")
+
+
+@pytest.fixture
+def kg(monkeypatch):
+    # query templates are opened relative to the package directory
+    monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
+    service = InMemoryKG()
+    connector = SINDITKGConnector(service)
+    connector.set_graph_uri(NS + "workspace-a")
+    return SimpleNamespace(service=service, connector=connector)
+
+
+def add_unit(service, name, label):
+    unit = UNIT[name]
+    service.ds.add((unit, RDF.type, SAMM.Unit))
+    service.ds.add((unit, SAMM.preferredName, Literal(label)))
+    service.ds.add((unit, SAMM.symbol, Literal(name)))
+    return unit
+
+
+def add_asset(service, name, graph=NS + "workspace-a", label=None, **values):
+    node = URIRef(NS + name)
+    g = service.ds.graph(URIRef(graph))
+    g.add((node, RDF.type, GRAPH_MODEL.AbstractAsset))
+    g.add((node, RDFS.label, Literal(label or name)))
+    for key, value in values.items():
+        g.add((node, GRAPH_MODEL[key], value))
+    return str(node)
+
+
+# --- helpers -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "iri",
+    [
+        "http://sindit.sintef.no/2.0#asset",
+        "urn:samm:org.eclipse.esmf.samm:unit:2.1.0#degreeCelsius",
+        "https://example.org/a/b?c=d&e=%20f",
+    ],
+)
+def test_valid_iris_are_bracketed(iri):
+    assert sparql_iri(iri) == f"<{iri}>"
+    assert sparql_iri(URIRef(iri)) == f"<{iri}>"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://x/a> . ?s ?p ?o . <http://x/b",
+        "http://x/a b",
+        "http://x/a\tb",
+        "http://x/a\nb",
+        "http://x/a b",
+        'http://x/a"b',
+        "http://x/{a}",
+        "http://x/a|b",
+        "http://x/a^b",
+        "http://x/a`b",
+        "http://x/a\\u003E",
+        "http://x/<a",
+        "relative/path",
+        "",
+        None,
+    ],
+)
+def test_unsafe_or_relative_iris_are_rejected(value):
+    with pytest.raises(InvalidSparqlValue):
+        sparql_iri(value)
+
+
+def test_literals_are_escaped():
+    assert sparql_literal(TRICKY) == '"He said \\"hi\\" \\\\ back\\nand left"'
+    assert sparql_literal("x", lang="en-GB") == '"x"@en-GB'
+    assert (
+        sparql_literal("1", datatype="http://www.w3.org/2001/XMLSchema#int")
+        == '"1"^^<http://www.w3.org/2001/XMLSchema#int>'
+    )
+    with pytest.raises(InvalidSparqlValue):
+        sparql_literal("x", lang="en } ?s ?p ?o {")
+
+
+@pytest.mark.parametrize(
+    "value, term",
+    [
+        ("10", '"10"^^<http://www.w3.org/2001/XMLSchema#integer>'),
+        ("7.5", '"7.5"^^<http://www.w3.org/2001/XMLSchema#decimal>'),
+        ('"7.847"^^xsd:float', '"7.847"^^<http://www.w3.org/2001/XMLSchema#float>'),
+        ('"hello"@en', '"hello"@en'),
+        ("'hello'", '"hello"'),
+        ("²", '"²"'),
+        ('"} } ?s ?p ?o', '"\\"} } ?s ?p ?o"'),
+        ('"a"^^<http://x/t>', '"a"^^<http://x/t>'),
+    ],
+)
+def test_search_values_become_one_term(value, term):
+    assert sparql_value(value) == term
+
+
+def test_typed_value_with_unsafe_datatype_is_rejected():
+    with pytest.raises(InvalidSparqlValue):
+        sparql_value('"a"^^<http://x/t {>')
+
+
+def test_offsets_must_be_non_negative_integers():
+    assert sparql_int(0) == "0"
+    assert sparql_int("25") == "25"
+    for bad in [-1, "1; DROP ALL", 1.5, True, None]:
+        with pytest.raises(InvalidSparqlValue):
+            sparql_int(bad)
+
+
+def test_template_is_filled_in_one_pass():
+    template = "A [first] B [second] C [unknown]"
+    filled = fill_template(template, first='"[second]"', second="<http://x/b>")
+    assert filled == 'A "[second]" B <http://x/b> C [unknown]'
+
+
+def test_only_the_fixed_operators_are_accepted():
+    assert {op.value for op in SearchOperator} == {
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "contains",
+        "starts_with",
+        "ends_with",
+    }
+    assert (
+        sparql_filter("value", "gt", "10")
+        == 'FILTER(?value > "10"^^<http://www.w3.org/2001/XMLSchema#integer>)'
+    )
+    assert sparql_filter("value", "contains", 'a"b') == (
+        'FILTER(CONTAINS(STR(?value), "a\\"b"))'
+    )
+    for bad in ["?value > 10", "> 10", "regex", "", None]:
+        with pytest.raises(InvalidSparqlValue):
+            sparql_filter("value", bad, "10")
+
+
+# --- connector: IRIs are rejected before any query is sent ---------------------
+
+BAD_IRIS = [
+    "http://x/a> ?p ?o } GRAPH ?g { ?s ?p ?o",
+    "http://x/a b",
+    "http://x/a\nb",
+]
+
+
+@pytest.mark.parametrize("bad", BAD_IRIS)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c, bad: c.get_unit_by_uri(bad),
+        lambda c, bad: c.load_node_by_uri(bad),
+        lambda c, bad: c.delete_node(bad),
+        lambda c, bad: c.get_relationships_by_node(bad),
+        lambda c, bad: c.load_nodes_by_class(bad),
+        lambda c, bad: c.update_node({"uri": bad, "label": "x"}),
+        lambda c, bad: c.find_node_by_attribute(bad, "label", "x"),
+        lambda c, bad: c.find_node_by_attribute(None, None, bad, is_value_uri=True),
+        lambda c, bad: c.find_node_by_attribute(None, "a> ?b", "x"),
+    ],
+    ids=[
+        "unit",
+        "load",
+        "delete",
+        "relationships",
+        "by_class",
+        "update",
+        "type_uri",
+        "value_uri",
+        "attribute",
+    ],
+)
+def test_unsafe_iris_never_reach_the_store(kg, call, bad):
+    with pytest.raises(InvalidSparqlValue):
+        call(kg.connector, bad)
+    assert kg.service.queries == []
+
+
+def test_unsafe_graph_uri_is_rejected(kg):
+    for bad in ["http://x/g> { ?s ?p ?o", "ws a", "ws\nb"]:
+        with pytest.raises(Exception):
+            kg.connector.set_graph_uri(bad)
+    assert kg.connector.get_graph_uri() == NS + "workspace-a"
+
+
+def test_save_node_rejects_unsafe_subject(kg):
+    # rdflib already refuses to serialize IRIs with "<>" or spaces, not newlines
+    asset = AbstractAsset(uri="http://x/a\nb", label="x")
+    with pytest.raises(InvalidSparqlValue):
+        kg.connector.save_node(asset)
+    assert kg.service.queries == []
+
+
+# --- connector: literals are escaped and still match ---------------------------
+
+
+def test_unit_search_escapes_the_search_term(kg):
+    add_unit(kg.service, "quote", 'inch "tricky" \\ unit')
+    add_unit(kg.service, "metre", "metre")
+
+    assert kg.connector.search_unit('"tricky" \\') == [
+        {"uri": str(UNIT.quote), "symbol": "quote", "prefName": 'inch "tricky" \\ unit'}
+    ]
+    # an injection attempt is only text that matches nothing
+    assert kg.connector.search_unit('")) } UNION { ?unit ?p ?literal #') == []
+
+
+def test_unit_search_ignores_case_of_the_search_term(kg):
+    add_unit(kg.service, "degreeCelsius", "degree celsius")
+
+    found = kg.connector.search_unit("Celsius")
+
+    assert [unit["uri"] for unit in found] == [str(UNIT.degreeCelsius)]
+
+
+def test_unit_by_uri_still_finds_the_unit(kg):
+    unit = add_unit(kg.service, "metre", "metre")
+    assert kg.connector.get_unit_by_uri(str(unit))[0]["uri"] == str(unit)
+
+
+def test_label_with_quotes_and_backslashes_is_found(kg):
+    # rdflib, unlike GraphDB, does not treat "x"^^xsd:string (what save_node
+    # writes) as equal to "x", so the label is added as a plain literal here.
+    add_asset(kg.service, "tricky", label=TRICKY)
+    add_asset(kg.service, "plain")
+
+    found = kg.connector.find_node_by_attribute(None, "label", TRICKY)
+
+    assert [str(node.uri) for node in found] == [NS + "tricky"]
+    assert str(found[0].label) == TRICKY
+
+
+def test_saved_label_is_found_with_a_typed_value(kg):
+    kg.connector.save_node(AbstractAsset(uri=NS + "tricky", label=TRICKY))
+
+    found = kg.connector.find_node_by_attribute(
+        None, "label", f'"{TRICKY}"^^xsd:string'
+    )
+
+    assert [str(node.uri) for node in found] == [NS + "tricky"]
+
+
+def test_attribute_value_cannot_add_graph_patterns(kg):
+    add_asset(kg.service, "mine")
+    add_asset(kg.service, "theirs", graph=NS + "workspace-b")
+
+    injected = '"x" . } GRAPH ?g { ?node ?p ?o'
+    assert kg.connector.find_node_by_attribute(None, None, injected) == []
+    assert kg.connector.find_node_by_attribute(None, None, injected, operator="ne")
+    found = kg.connector.find_node_by_attribute(None, None, injected, operator="ne")
+    assert NS + "theirs" not in {str(node.uri) for node in found}
+
+
+# --- connector: advanced search operators -------------------------------------
+
+
+def test_advanced_search_compares_with_operators(kg):
+    add_asset(kg.service, "small", assetDescription=Literal(5))
+    add_asset(kg.service, "large", assetDescription=Literal(12))
+    add_asset(kg.service, "text", assetType=Literal("Temperature sensor"))
+
+    def search(value, operator, attribute="assetDescription"):
+        found = kg.connector.find_node_by_attribute(
+            None, attribute, value, operator=operator
+        )
+        return sorted(str(node.uri).removeprefix(NS) for node in found)
+
+    assert search("10", "gt") == ["large"]
+    assert search("5", "le") == ["small"]
+    assert search("12", "eq") == ["large"]
+    assert search("Temp", "contains", "assetType") == ["text"]
+    assert search("temp", "contains", "assetType") == []
+    assert search("Temp", "starts_with", "assetType") == ["text"]
+    assert search("sensor", "ends_with", "assetType") == ["text"]
+    assert search("sensor", "ne", "assetType") == ["text"]
+    assert search("12", None) == ["large"]
+
+
+def test_advanced_search_by_type_still_works(kg):
+    add_asset(kg.service, "a1")
+
+    found = kg.connector.find_node_by_attribute(
+        str(GRAPH_MODEL.AbstractAsset), "label", "a1"
+    )
+
+    assert [str(node.uri) for node in found] == [NS + "a1"]
+
+
+def test_advanced_search_rejects_unknown_operator_and_raw_condition(kg):
+    for bad in ["?value > 10", "CONTAINS(STR(?value), 'x')", "like"]:
+        with pytest.raises(InvalidSparqlValue):
+            kg.connector.find_node_by_attribute(None, None, "10", operator=bad)
+    with pytest.raises(TypeError):
+        kg.connector.find_node_by_attribute(
+            None, None, "10", filtering_condition="?value > 10"
+        )
+    assert kg.service.queries == []

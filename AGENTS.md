@@ -272,6 +272,8 @@ Query templates in `knowledge_graph/queries/`:
 - `advanced_search_node.sparql`
 - `find_unit.sparql`, `get_all_units.sparql`
 
+Placeholders are filled with `fill_template()` from `knowledge_graph/sparql_values.py`, and every value goes through `sparql_iri()` (validated absolute IRI) or `sparql_literal()` (escaped string), never through plain string formatting. Advanced search takes an `operator` from a fixed set, not a SPARQL condition.
+
 ## CI/CD Pipeline (GitLab)
 Stages:
 1. `test` - pytest, coverage

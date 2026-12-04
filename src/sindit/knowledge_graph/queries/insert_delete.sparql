@@ -1,19 +1,19 @@
 [prefixes]
 
 DELETE {
-  GRAPH <[graph_uri]> {
+  GRAPH [graph_uri] {
     ?s ?p ?o .
   }
 }
 WHERE {
   VALUES ?s { [nodes_uri] }
-  GRAPH <[graph_uri]> {
+  GRAPH [graph_uri] {
     ?s ?p ?o .
   }
 };
 
 INSERT DATA {
-  GRAPH <[graph_uri]> {
+  GRAPH [graph_uri] {
     [data]
   }
 };
