@@ -1,9 +1,65 @@
 import os
 import threading
+import unicodedata
+from urllib.parse import unquote
 
 import hvac
 from jproperties import Properties
 from sindit.util.log import logger
+
+
+class InvalidSecretPath(ValueError):
+    """A secret path or vault owner name breaks the path rules of
+    :func:`check_secret_path`. The message gives the reason, not the path."""
+
+
+def _check_segment(segment: str, what: str) -> None:
+    if segment == "":
+        raise InvalidSecretPath(f"{what} has an empty segment")
+    if any(unicodedata.category(c) == "Cc" for c in segment):
+        raise InvalidSecretPath(f"{what} contains a control character")
+    if "\\" in segment:
+        raise InvalidSecretPath(f"{what} contains a backslash")
+    # hvac percent-encodes '%', so an encoded segment reaches HashiCorp Vault
+    # literally; it is rejected anyway, in case a proxy decodes it once more.
+    decoded, previous = segment, None
+    while decoded != previous:
+        previous, decoded = decoded, unquote(decoded)
+    if decoded in (".", ".."):
+        raise InvalidSecretPath(f"{what} has a '.' or '..' segment")
+    if "/" in decoded or "\\" in decoded:
+        raise InvalidSecretPath(f"{what} has an encoded '/' or backslash")
+    if any(unicodedata.category(c) == "Cc" for c in decoded):
+        raise InvalidSecretPath(f"{what} contains an encoded control character")
+
+
+def check_secret_path(path) -> str:
+    """Return *path* if it is a usable secret path, else raise
+    :class:`InvalidSecretPath`.
+
+    A secret path is one or more segments separated by ``/``. It must not be
+    absolute or end with ``/``, and no segment may be empty, ``.`` or ``..``
+    (also percent-encoded), or contain a backslash or a control character.
+    HashiCorp Vault paths are built from it (BE-16): ``..`` would leave the
+    user's prefix, and empty or ``.`` segments are normalised away on the way.
+    """
+    if not isinstance(path, str):
+        raise InvalidSecretPath("A secret path must be text")
+    for segment in path.split("/"):
+        _check_segment(segment, "The secret path")
+    return path
+
+
+def check_vault_owner(username) -> str:
+    """Return *username* if it can name a user's vault: a single path
+    segment under the rules of :func:`check_secret_path`, so that one user's
+    vault never lies inside another's."""
+    if not isinstance(username, str):
+        raise InvalidSecretPath("A vault owner name must be text")
+    _check_segment(username, "The vault owner name")
+    if "/" in username:
+        raise InvalidSecretPath("The vault owner name contains '/'")
+    return username
 
 
 class Vault:
@@ -48,6 +104,11 @@ class Vault:
 class FsVault(Vault):
     """
     Implements a vault backed by a properties file.
+
+    New secrets must have a valid path (:func:`check_secret_path`), as in
+    HashiCorp Vault. Reading and deleting look the key up literally, so
+    secrets stored before the path rules stay reachable; keys are never
+    turned into file paths.
     """
 
     def __init__(self, vaultPath):
@@ -67,6 +128,7 @@ class FsVault(Vault):
         return secret.data if secret else None
 
     def storeSecret(self, secretPath, secretValue) -> bool:
+        check_secret_path(secretPath)
         self.configs[secretPath] = secretValue
         with open(self.vaultPath, "wb") as f:
             self.configs.store(f, encoding="utf-8")
@@ -82,11 +144,13 @@ class FsVault(Vault):
         return [key for key in self.configs.keys()]
 
 
-# Warning: This implementation is not tested.
+# Warning: This implementation is not tested against a running Vault.
 class HashiCorpVault(Vault):
     """
-    Implements a vault backed by HashiCorp Vault.
-    Warning: This implementation is not tested.
+    Implements a vault backed by HashiCorp Vault (KV version 2).
+
+    Every path is checked with :func:`check_secret_path` before a request is
+    made. Warning: This implementation is not tested against a running Vault.
     """
 
     def __init__(self, vaultUrl, token):
@@ -96,25 +160,56 @@ class HashiCorpVault(Vault):
         logger.info(f"Connected to HashiCorp Vault at {vaultUrl}")
 
     def resolveSecret(self, secretPath) -> str:
-        response = self.client.secrets.kv.v2.read_secret_version(path=secretPath)
+        check_secret_path(secretPath)
+        try:
+            response = self.client.secrets.kv.v2.read_secret_version(
+                path=secretPath, raise_on_deleted_version=True
+            )
+        except hvac.exceptions.InvalidPath:
+            # Nothing stored at this path.
+            return None
         return response["data"]["data"]["value"]
 
     def storeSecret(self, secretPath, secretValue) -> bool:
+        check_secret_path(secretPath)
         self.client.secrets.kv.v2.create_or_update_secret(
             path=secretPath, secret=dict(value=secretValue)
         )
         return True
 
     def deleteSecret(self, secretPath) -> bool:
+        check_secret_path(secretPath)
         self.client.secrets.kv.v2.delete_metadata_and_all_versions(path=secretPath)
         return True
 
     def listSecretPaths(self):
-        try:
-            response = self.client.secrets.kv.v2.list_secrets(path="")
-            return response["data"]["keys"]
-        except hvac.exceptions.InvalidPath:
-            return []
+        return self.listSecretPathsUnder("")
+
+    def listSecretPathsUnder(self, prefix: str) -> list[str]:
+        """Return the secret paths under the folder *prefix* (``""`` for the
+        whole mount), relative to it, sorted.
+
+        A KV LIST returns one level only, with folders ending in ``/``, so
+        folders are listed in turn.
+        """
+        if prefix:
+            check_secret_path(prefix)
+        paths, folders = [], [""]
+        while folders:
+            folder = folders.pop()
+            try:
+                response = self.client.secrets.kv.v2.list_secrets(
+                    path=f"{prefix}/{folder}" if prefix else folder
+                )
+            except hvac.exceptions.InvalidPath:
+                # Nothing under this folder (any more).
+                continue
+            for key in response["data"]["keys"]:
+                if key.endswith("/"):
+                    folders.append(folder + key)
+                else:
+                    paths.append(folder + key)
+        return sorted(paths)
 
 
 class UserScopedHashiCorpVault(Vault):
@@ -122,15 +217,17 @@ class UserScopedHashiCorpVault(Vault):
 
     This ensures secrets stored by user ``alice`` at path ``myConn/pass``
     live under ``alice/myConn/pass`` in HashiCorp Vault, isolated from
-    other users.
+    other users. The username must be a single path segment and every path
+    is checked (:func:`check_secret_path`) before it is prefixed, so no path
+    leaves the user's prefix (BE-16).
     """
 
     def __init__(self, base_vault: "HashiCorpVault", username: str):
         self._base = base_vault
-        self._prefix = username
+        self._prefix = check_vault_owner(username)
 
     def _scoped(self, path: str) -> str:
-        return f"{self._prefix}/{path}"
+        return f"{self._prefix}/{check_secret_path(path)}"
 
     def resolveSecret(self, secretPath) -> str:
         return self._base.resolveSecret(self._scoped(secretPath))
@@ -142,9 +239,8 @@ class UserScopedHashiCorpVault(Vault):
         return self._base.deleteSecret(self._scoped(secretPath))
 
     def listSecretPaths(self):
-        prefix = f"{self._prefix}/"
-        all_paths = self._base.listSecretPaths()
-        return [p[len(prefix) :] for p in all_paths if p.startswith(prefix)]
+        """The user's secret paths, relative to the user's prefix (BE-29)."""
+        return self._base.listSecretPathsUnder(self._prefix)
 
 
 class VaultService:
@@ -159,7 +255,11 @@ class VaultService:
         self._lock = threading.Lock()
 
     def get_vault(self, username: str) -> Vault:
-        """Return (lazily creating) the vault scoped to *username*."""
+        """Return (lazily creating) the vault scoped to *username*.
+
+        Raises :class:`InvalidSecretPath` if *username* is not a single path
+        segment (:func:`check_vault_owner`)."""
+        check_vault_owner(username)
         with self._lock:
             if username not in self._vaults:
                 self._vaults[username] = self._create_vault(username)

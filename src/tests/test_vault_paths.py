@@ -1,0 +1,462 @@
+"""Secret paths cannot leave a user's vault, and a user lists only their own
+secrets (BE-16, BE-29).
+
+Before this fix the HashiCorp user vault built ``<username>/<path>`` without
+checking the path: hvac keeps ``..`` segments and urllib3 removes them, so
+``../bob/x`` read bob's secret under the shared token. Its listing read only
+the top level of the mount and turned the user's folder into one empty path.
+
+HashiCorp Vault is replaced by :class:`FakeKV` (KV version 2 semantics:
+one-level LIST with folders ending in ``/``, ``InvalidPath`` for nothing
+there), or, where the URL that would be sent matters, by a real hvac client
+whose HTTP transport records requests. File vaults are temporary files.
+The /vault routes are imported with HashiCorp Vault enabled against a
+stand-in ``sindit.initialize_kg_connectors`` (as in test_metamodel_auth.py).
+"""
+
+import importlib
+import json
+import secrets
+import sys
+import types
+from unittest import mock
+
+import hvac
+import pytest
+import requests
+from fastapi.testclient import TestClient
+from requests.adapters import BaseAdapter
+
+from sindit.common.vault import vault as vault_module
+from sindit.common.vault.vault import (
+    FsVault,
+    FsVaultService,
+    HashiCorpVault,
+    HashiCorpVaultService,
+)
+
+TRAVERSAL_PATHS = [
+    "../bob/conn/pass",
+    "conn/../../bob/conn/pass",
+    "..",
+    ".",
+    "./conn/pass",
+    "conn/./pass",
+    "/bob/conn/pass",
+    "/",
+    "",
+    "conn//pass",
+    "conn/pass/",
+    "conn\\..\\..\\bob",
+    "..\\bob",
+    "%2e%2e/bob/conn/pass",
+    "%2E%2E/bob/conn/pass",
+    ".%2e/bob/conn/pass",
+    "%252e%252e/bob/conn/pass",
+    "..%2fbob/conn/pass",
+    "conn%2F..%2F..%2Fbob",
+    "conn/pass\x00",
+    "conn\n/pass",
+    "conn/\x7fpass",
+    "conn/%0apass",
+]
+
+BAD_USERNAMES = ["", ".", "..", "alice/x", "../bob", "a\\b", "%2e%2e", "a\nb"]
+
+
+class FakeKV:
+    """``client.secrets.kv.v2`` of hvac over a dict, recording every call."""
+
+    def __init__(self):
+        self.data = {}
+        self.calls = []
+
+    def read_secret_version(self, path, raise_on_deleted_version=None):
+        self.calls.append(("read", path))
+        if path not in self.data:
+            raise hvac.exceptions.InvalidPath()
+        return {"data": {"data": {"value": self.data[path]}}}
+
+    def create_or_update_secret(self, path, secret):
+        self.calls.append(("write", path))
+        self.data[path] = secret["value"]
+
+    def delete_metadata_and_all_versions(self, path):
+        self.calls.append(("delete", path))
+        self.data.pop(path, None)
+
+    def list_secrets(self, path):
+        self.calls.append(("list", path))
+        folder = path.strip("/")
+        folder = folder + "/" if folder else ""
+        keys = set()
+        for key in self.data:
+            if key.startswith(folder):
+                rest = key[len(folder) :]
+                head, sep, _ = rest.partition("/")
+                keys.add(head + sep)
+        if not keys:
+            raise hvac.exceptions.InvalidPath()
+        return {"data": {"keys": sorted(keys)}}
+
+
+@pytest.fixture
+def kv(monkeypatch):
+    fake = FakeKV()
+    client = mock.MagicMock()
+    client.secrets.kv.v2 = fake
+    monkeypatch.setattr(vault_module.hvac, "Client", lambda **_: client)
+    return fake
+
+
+@pytest.fixture
+def hashicorp(kv):
+    service = HashiCorpVaultService("http://vault.invalid:8200", "token")
+    kv.data.update(
+        {
+            "alice/conn/pass": "alice-conn",
+            "alice/conn/deep/token": "alice-deep",
+            "alice/key": "alice-key",
+            "bob/conn/pass": "bob-conn",
+            "alicex/key": "alicex-key",
+            "SECRET_KEY": "server-secret",
+        }
+    )
+    kv.calls.clear()
+    return service
+
+
+# ------------------------------------------------------- HashiCorp: paths
+
+
+@pytest.mark.parametrize("path", TRAVERSAL_PATHS)
+def test_hashicorp_user_vault_rejects_path_and_sends_nothing(hashicorp, kv, path):
+    alice = hashicorp.get_vault("alice")
+    with pytest.raises(ValueError):
+        alice.resolveSecret(path)
+    with pytest.raises(ValueError):
+        alice.storeSecret(path, "overwritten")
+    with pytest.raises(ValueError):
+        alice.deleteSecret(path)
+    assert kv.calls == []
+    assert kv.data["bob/conn/pass"] == "bob-conn"
+
+
+@pytest.mark.parametrize("path", ["../SECRET_KEY", "%2e%2e/SECRET_KEY"])
+def test_hashicorp_user_vault_cannot_reach_server_secrets(hashicorp, kv, path):
+    with pytest.raises(ValueError):
+        hashicorp.get_vault("alice").resolveSecret(path)
+    assert kv.calls == []
+
+
+@pytest.mark.parametrize("path", TRAVERSAL_PATHS)
+def test_hashicorp_global_vault_rejects_path_and_sends_nothing(kv, path):
+    vault = HashiCorpVault("http://vault.invalid:8200", "token")
+    with pytest.raises(ValueError):
+        vault.resolveSecret(path)
+    with pytest.raises(ValueError):
+        vault.storeSecret(path, "x")
+    with pytest.raises(ValueError):
+        vault.deleteSecret(path)
+    assert kv.calls == []
+
+
+def test_hashicorp_user_vault_keeps_valid_paths_under_its_prefix(hashicorp, kv):
+    alice = hashicorp.get_vault("alice")
+    assert alice.resolveSecret("conn/pass") == "alice-conn"
+    assert alice.resolveSecret("conn/deep/token") == "alice-deep"
+    assert alice.storeSecret("new secret/with spaces.and-dots..x", "v") is True
+    assert kv.data["alice/new secret/with spaces.and-dots..x"] == "v"
+    assert alice.deleteSecret("key") is True
+    assert "alice/key" not in kv.data
+    assert all(path.startswith("alice/") for _, path in kv.calls)
+
+
+def test_hashicorp_missing_secret_resolves_to_none(hashicorp):
+    # The Vault interface: None if the secret was not found (B1.4 follow-up).
+    assert hashicorp.get_vault("alice").resolveSecret("no/such/secret") is None
+    assert HashiCorpVault("http://vault.invalid", "t").resolveSecret("none") is None
+
+
+@pytest.mark.parametrize("username", BAD_USERNAMES)
+def test_hashicorp_vault_needs_a_single_segment_username(hashicorp, kv, username):
+    with pytest.raises(ValueError):
+        hashicorp.get_vault(username)
+    assert kv.calls == []
+
+
+# ----------------------------------------------------- HashiCorp: listing
+
+
+def test_hashicorp_listing_returns_own_paths_relative_to_the_prefix(hashicorp, kv):
+    assert hashicorp.get_vault("alice").listSecretPaths() == [
+        "conn/deep/token",
+        "conn/pass",
+        "key",
+    ]
+    assert hashicorp.get_vault("bob").listSecretPaths() == ["conn/pass"]
+    assert hashicorp.get_vault("alicex").listSecretPaths() == ["key"]
+    listed = [path for op, path in kv.calls if op == "list"]
+    assert listed and all(
+        path.split("/")[0] in ("alice", "bob", "alicex") for path in listed
+    )
+
+
+def test_hashicorp_listing_reads_only_the_users_folder(hashicorp, kv):
+    hashicorp.get_vault("alice").listSecretPaths()
+    assert kv.calls and all(
+        op == "list" and path.startswith("alice/") for op, path in kv.calls
+    )
+
+
+def test_hashicorp_listing_of_a_user_without_secrets_is_empty(hashicorp):
+    assert hashicorp.get_vault("carol").listSecretPaths() == []
+
+
+def test_hashicorp_listed_paths_resolve(hashicorp):
+    alice = hashicorp.get_vault("alice")
+    values = {path: alice.resolveSecret(path) for path in alice.listSecretPaths()}
+    assert values == {
+        "conn/deep/token": "alice-deep",
+        "conn/pass": "alice-conn",
+        "key": "alice-key",
+    }
+
+
+# ------------------------------------- HashiCorp: what reaches the server
+
+
+class RecordingTransport(BaseAdapter):
+    """Records each HTTP request hvac would send and answers it with an empty
+    secret, so no server is contacted."""
+
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def send(self, request, **_):
+        self.urls.append(request.url)
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps(
+            {"data": {"data": {"value": "v"}, "keys": []}}
+        ).encode()
+        response.request, response.url = request, request.url
+        return response
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def transport():
+    recorder = RecordingTransport()
+    service = HashiCorpVaultService("http://vault.invalid:8200", "token")
+    service._base_vault.client.adapter.session.mount("http://", recorder)
+    return service, recorder
+
+
+def test_hvac_would_send_dot_segments_outside_the_prefix(transport):
+    """Why '..' must be rejected before hvac: the URL it sends has the dot
+    segments removed, while percent-encoded ones stay literal (hvac encodes
+    '%'). The real client and HTTP stack, with a recording transport."""
+    service, recorder = transport
+    client = service._base_vault.client
+    client.secrets.kv.v2.read_secret_version(
+        path="alice/../bob/x", raise_on_deleted_version=True
+    )
+    assert recorder.urls[-1].endswith("/v1/secret/data/bob/x")
+    client.secrets.kv.v2.read_secret_version(
+        path="alice/%2e%2e/bob/x", raise_on_deleted_version=True
+    )
+    assert recorder.urls[-1].endswith("/v1/secret/data/alice/%252e%252e/bob/x")
+
+
+@pytest.mark.parametrize("path", TRAVERSAL_PATHS)
+def test_rejected_paths_send_no_request(transport, path):
+    service, recorder = transport
+    with pytest.raises(ValueError):
+        service.get_vault("alice").resolveSecret(path)
+    assert recorder.urls == []
+
+
+def test_valid_path_is_sent_under_the_prefix(transport):
+    service, recorder = transport
+    assert service.get_vault("alice").resolveSecret("conn/pass") == "v"
+    assert recorder.urls == ["http://vault.invalid:8200/v1/secret/data/alice/conn/pass"]
+
+
+# ------------------------------------------------------------- file vault
+
+
+@pytest.fixture
+def fs(tmp_path):
+    return FsVaultService(str(tmp_path / "vault.properties"))
+
+
+@pytest.mark.parametrize("path", TRAVERSAL_PATHS)
+def test_file_vault_rejects_storing_an_invalid_path(fs, tmp_path, path):
+    alice = fs.get_vault("alice")
+    alice.storeSecret("conn/pass", "kept")
+    before = (tmp_path / "vault_alice.properties").read_bytes()
+    with pytest.raises(ValueError):
+        alice.storeSecret(path, "x")
+    assert (tmp_path / "vault_alice.properties").read_bytes() == before
+    assert alice.listSecretPaths() == ["conn/pass"]
+
+
+def test_file_vault_still_reads_secrets_stored_before_the_rules(tmp_path):
+    """Keys are looked up literally and never become file paths, so a secret
+    stored under an old-style path stays readable and deletable (the stored
+    layout does not change)."""
+    path = tmp_path / "vault_alice.properties"
+    legacy = FsVault(str(path))
+    legacy.configs["/old/path"] = "legacy"
+    with open(path, "wb") as f:
+        legacy.configs.store(f, encoding="utf-8")
+
+    alice = FsVaultService(str(tmp_path / "vault.properties")).get_vault("alice")
+    assert alice.resolveSecret("/old/path") == "legacy"
+    assert alice.listSecretPaths() == ["/old/path"]
+    assert alice.deleteSecret("/old/path") is True
+    assert alice.listSecretPaths() == []
+
+
+def test_file_vault_listing_returns_only_own_paths(fs):
+    fs.get_vault("alice").storeSecret("conn/pass", secrets.token_hex(8))
+    fs.get_vault("bob").storeSecret("bob/only", secrets.token_hex(8))
+    assert fs.get_vault("alice").listSecretPaths() == ["conn/pass"]
+    assert fs.get_vault("bob").listSecretPaths() == ["bob/only"]
+
+
+@pytest.mark.parametrize("username", BAD_USERNAMES)
+def test_file_vault_needs_a_single_segment_username(fs, tmp_path, username):
+    with pytest.raises(ValueError):
+        fs.get_vault(username)
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+# ------------------------------------------- /vault routes, HashiCorp backend
+
+# Modules imported fresh here, and restored afterwards.
+_FRESH = (
+    "sindit.api.api",
+    "sindit.api.authentication_endpoints",
+    "sindit.api.vault_endpoints",
+    "sindit.initialize_authentication",
+    "sindit.initialize_kg_connectors",
+    "sindit.initialize_vault",
+)
+
+
+@pytest.fixture(scope="module")
+def api(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("vault_paths")
+    (tmp / "user.json").write_text("{}")
+    kv = FakeKV()
+    client = mock.MagicMock()
+    client.secrets.kv.v2 = kv
+    stand_in = types.ModuleType("sindit.initialize_kg_connectors")
+    stand_in.sindit_kg_connector = mock.MagicMock()
+    saved = {name: sys.modules.pop(name) for name in _FRESH if name in sys.modules}
+    missing = object()
+    saved_attrs = {}
+    for name in _FRESH:
+        parent, child = name.rsplit(".", 1)
+        saved_attrs[name] = getattr(importlib.import_module(parent), child, missing)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("USE_KEYCLOAK", "False")
+        mp.setenv("USE_HASHICORP_VAULT", "True")
+        mp.setenv("HASHICORP_URL", "http://vault.invalid:8200")
+        mp.setenv("HASHICORP_TOKEN", "not-a-token")
+        mp.setenv("SECRET_KEY", secrets.token_hex(32))
+        mp.setenv("USER_PATH", str(tmp / "user.json"))
+        mp.setenv("WORKSPACE_PATH", str(tmp / "workspace.json"))
+        mp.setattr(vault_module.hvac, "Client", lambda **_: client)
+        sys.modules["sindit.initialize_kg_connectors"] = stand_in
+        try:
+            from sindit.api.api import app
+            from sindit.api.authentication_endpoints import get_current_active_user
+            import sindit.api.vault_endpoints  # noqa: F401 - registers the routes
+            import sindit.initialize_vault as initialize_vault
+            from sindit.authentication.models import User
+
+            user = {"name": "alice"}
+            app.dependency_overrides[get_current_active_user] = lambda: User(
+                username=user["name"]
+            )
+            yield types.SimpleNamespace(
+                client=TestClient(app), kv=kv, user=user, vault=initialize_vault
+            )
+        finally:
+            app.dependency_overrides.clear()
+            for name in _FRESH:
+                sys.modules.pop(name, None)
+            sys.modules.update(saved)
+            # Imports also bind each module on its parent package; undo that too.
+            for name, value in saved_attrs.items():
+                parent, child = name.rsplit(".", 1)
+                if value is missing:
+                    if hasattr(sys.modules[parent], child):
+                        delattr(sys.modules[parent], child)
+                else:
+                    setattr(sys.modules[parent], child, value)
+
+
+@pytest.fixture
+def routes(api):
+    api.kv.data.clear()
+    api.kv.data.update(
+        {
+            "alice/conn/pass": "alice-conn",
+            "alice/key": "alice-key",
+            "bob/conn/pass": "bob-conn",
+            "SECRET_KEY": "server-secret",
+        }
+    )
+    api.kv.calls.clear()
+    api.user["name"] = "alice"
+    return api
+
+
+@pytest.mark.parametrize("path", TRAVERSAL_PATHS)
+def test_store_route_rejects_path_and_sends_nothing(routes, path):
+    response = routes.client.post(
+        "/vault/secret", json={"secret_path": path, "secret_value": "overwritten"}
+    )
+    assert response.status_code == 400
+    assert routes.kv.calls == []
+    assert routes.kv.data["bob/conn/pass"] == "bob-conn"
+
+
+def test_store_route_stores_under_the_users_prefix(routes):
+    response = routes.client.post(
+        "/vault/secret", json={"secret_path": "new/secret", "secret_value": "v"}
+    )
+    assert response.status_code == 200
+    assert routes.kv.data["alice/new/secret"] == "v"
+
+
+def test_list_route_returns_only_the_users_paths(routes):
+    response = routes.client.get("/vault/path")
+    assert response.status_code == 200
+    assert response.json() == {"secret_paths": ["conn/pass", "key"]}
+    routes.user["name"] = "bob"
+    assert routes.client.get("/vault/path").json() == {"secret_paths": ["conn/pass"]}
+    routes.user["name"] = "carol"
+    assert routes.client.get("/vault/path").json() == {"secret_paths": []}
+    assert all(path.split("/")[0] != "SECRET_KEY" for _, path in routes.kv.calls)
+
+
+@pytest.mark.parametrize(
+    "path", ["../bob/conn/pass", "../SECRET_KEY", "%2e%2e/SECRET_KEY", "/x"]
+)
+def test_resolve_user_secret_rejects_path_and_sends_nothing(routes, path):
+    with pytest.raises(routes.vault.UnresolvedSecret) as raised:
+        routes.vault.resolve_user_secret("alice", path)
+    assert "bob-conn" not in str(raised.value)
+    assert "server-secret" not in str(raised.value)
+    assert routes.kv.calls == []
+    assert routes.vault.resolve_user_secret("alice", "conn/pass") == "alice-conn"
