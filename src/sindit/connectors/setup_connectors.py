@@ -36,82 +36,6 @@ _running_connection_tasks = set()
 _running_property_tasks = set()
 _tasks_lock = threading.Lock()
 
-# Workspace graph each registered connection was built in. A failed
-# replacement only stops a connection of the same workspace.
-_connection_workspaces: dict[str, str | None] = {}
-# Properties detached from a connection whose replacement failed, with that
-# workspace: they are attached again when the connection is rebuilt there.
-_detached_properties: dict[str, tuple[str | None, list]] = {}
-# One lock per connection URI: registering, retiring and starting a
-# connection don't interleave.
-_lifecycle_locks: dict[str, threading.RLock] = {}
-
-
-def _lifecycle_lock(connection_uri: str) -> threading.RLock:
-    with _tasks_lock:
-        return _lifecycle_locks.setdefault(connection_uri, threading.RLock())
-
-
-def current_workspace_graph() -> str | None:
-    """The workspace graph the shared KG connector is set to now (by the
-    request that calls in). Captured once per update, before any work is
-    handed to a background thread."""
-    try:
-        graph = sindit_kg_connector.get_graph_uri()
-    except Exception:
-        return None
-    return str(graph) if graph else None
-
-
-def kg_for_workspace(workspace: str | None):
-    """A KG connector bound to ``workspace``, or the shared one without it."""
-    return (
-        sindit_kg_connector.for_graph(workspace) if workspace else sindit_kg_connector
-    )
-
-
-def _retire_connection(node_uri: str, workspace: str | None) -> None:
-    """Stop and unregister the connection at ``node_uri`` after its
-    replacement failed, if it belongs to ``workspace``. Its properties are
-    detached and kept for the next successful rebuild in that workspace."""
-    with _lifecycle_lock(node_uri):
-        old = connections.get(node_uri)
-        if old is None:
-            return
-        if _connection_workspaces.get(node_uri) != workspace:
-            logger.warning(
-                f"Connection {node_uri} runs for another workspace; left running"
-            )
-            return
-        del connections[node_uri]
-        _connection_workspaces.pop(node_uri, None)
-        with old.observers_lock:
-            observers = list((old._observers or {}).values())
-            old._observers = {}
-        for prop in observers:
-            prop.connector = None
-        _detached_properties[node_uri] = (workspace, observers)
-        try:
-            old.stop()
-            old.cleanup()
-        except Exception as e:
-            logger.warning(f"Error stopping connection {node_uri}: {e}")
-
-
-def _reattach_detached(node_uri: str, workspace: str | None, connector) -> None:
-    """Attach the properties detached by a failed replacement in the same
-    workspace, if they are still the registered ones."""
-    entry = _detached_properties.pop(node_uri, None)
-    if entry is None:
-        return
-    detached_workspace, observers = entry
-    if detached_workspace != workspace:
-        _detached_properties[node_uri] = entry
-        return
-    for prop in observers:
-        if properties.get(str(prop.uri)) is prop:
-            connector.attach(prop)
-
 
 def update_property_node(
     node: AbstractAssetProperty,
@@ -255,10 +179,7 @@ def remove_connection_node(node: Connection):
         connection.stop()
         connection.cleanup()
         del connections[node_uri]
-        _connection_workspaces.pop(node_uri, None)
-        _detached_properties.pop(node_uri, None)
         return True
-    _detached_properties.pop(node_uri, None)
     return False
 
 
@@ -304,11 +225,6 @@ def create_property(
                         node=node,
                     )
                     if new_property is not None:
-                        # A property reattached after a failed replacement
-                        # is replaced by the new one.
-                        stale = (connection._observers or {}).get(node_uri)
-                        if stale is not None and stale is not new_property:
-                            connection.detach(stale)
                         connection.attach(new_property)
 
     return new_property
@@ -325,7 +241,9 @@ def create_connector(node: Connection, username: str | None = None) -> Connector
         node_uri = str(node.uri)
         # Only the owner's vault, never the global one (BE-06). A path that is
         # set but not in that vault raises UnresolvedSecret, so the connector
-        # is not created and does not connect without its secret.
+        # is not created and does not connect without its secret. A connector
+        # this would replace keeps running unchanged (with the secret it was
+        # built with); its teardown waits for workspace isolation (B2.2).
         password = resolve_user_secret(username, node.passwordPath)
         token = resolve_user_secret(username, node.tokenPath)
 
@@ -386,7 +304,6 @@ def update_connection_node(
             holds its secrets) is missing.
     """
     require_vault_owner(username)
-    workspace = current_workspace_graph()
     try:
         node_uri = str(node.uri)
 
@@ -403,21 +320,18 @@ def update_connection_node(
 
         connector = create_connector(node, username=username)
         if connector is not None:
-            with _lifecycle_lock(node_uri):
-                if node_uri in connections:
-                    old_connector = connections[node_uri]
+            if node_uri in connections:
+                old_connector = connections[node_uri]
 
-                    try:
-                        old_connector.stop()
-                    except Exception:
-                        pass
+                try:
+                    old_connector.stop()
+                except Exception:
+                    pass
 
-                    replace_connector(connector, old_connector)
-                    del old_connector
+                replace_connector(connector, old_connector)
+                del old_connector
 
-                connections[node_uri] = connector
-                _connection_workspaces[node_uri] = workspace
-                _reattach_detached(node_uri, workspace, connector)
+            connections[node_uri] = connector
 
             if async_start:
                 _start_connector_async(connector, node)
@@ -428,42 +342,26 @@ def update_connection_node(
     except Exception as e:
         logger.error(f"Error updating connection node {node.uri}: {e}")
 
-        # A failed replacement (for example, a secret path that is not in the
-        # owner's vault) must not leave the old connector of this workspace
-        # running with its previous secret while the graph says disconnected.
-        if replace and node is not None:
-            _retire_connection(str(node.uri), workspace)
-
-        # Change the isConnected property to False, in the caller's workspace
+        # Change the isConnected property to False
         if node is not None:
             node.isConnected = False
-            try:
-                kg_for_workspace(workspace).save_node(node)
-            except Exception as save_error:
-                logger.error(
-                    f"Could not save the status of connection {node.uri}: "
-                    f"{save_error}"
-                )
+            sindit_kg_connector.save_node(node)
 
     return None
 
 
 def _start_connector_sync(connector: Connector, node: Connection):
-    """Start connector synchronously, unless it was replaced or retired."""
+    """Start connector synchronously."""
     try:
-        with _lifecycle_lock(str(connector.uri)):
-            if connections.get(str(connector.uri)) is not connector:
-                logger.info(f"Connection {connector.uri} was replaced; not started")
-                return
-            # Stop the connector first to ensure a fresh start
-            try:
-                connector.stop(no_update_connection_status=True)
-            except Exception as e:
-                logger.debug(
-                    f"Could not stop connector {connector.uri} " f"before starting: {e}"
-                )
+        # Stop the connector first to ensure a fresh start
+        try:
+            connector.stop(no_update_connection_status=True)
+        except Exception as e:
+            logger.debug(
+                f"Could not stop connector {connector.uri} " f"before starting: {e}"
+            )
 
-            connector.start()
+        connector.start()
     except Exception as e:
         logger.error(f"Error starting connector {connector.uri}: {e}")
         node.isConnected = False
@@ -483,26 +381,17 @@ def _start_connector_async(connector: Connector, node: Connection):
 
     def _start():
         try:
-            # Start what is registered when the task runs, under the lock that
-            # replacing and retiring take: a connector replaced or retired
-            # while this task waited is not started.
-            with _lifecycle_lock(connector_uri):
-                current = connections.get(connector_uri)
-                if current is None:
-                    logger.info(f"Connection {connector_uri} was removed; not started")
-                    return
-                logger.info(f"Starting connector {connector_uri} in background...")
+            logger.info(f"Starting connector {connector_uri} in background...")
 
-                # Stop the connector first to ensure a fresh start
-                try:
-                    current.stop(no_update_connection_status=True)
-                except Exception as e:
-                    logger.debug(
-                        f"Could not stop connector {connector_uri} "
-                        f"before starting: {e}"
-                    )
+            # Stop the connector first to ensure a fresh start
+            try:
+                connector.stop(no_update_connection_status=True)
+            except Exception as e:
+                logger.debug(
+                    f"Could not stop connector {connector_uri} " f"before starting: {e}"
+                )
 
-                current.start()
+            connector.start()
             logger.info(f"Connector {connector_uri} started successfully")
         except Exception as e:
             logger.error(
