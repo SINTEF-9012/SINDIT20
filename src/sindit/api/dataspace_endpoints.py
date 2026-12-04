@@ -8,11 +8,7 @@ from sindit.api.api import app
 from sindit.api.authentication_endpoints import User, get_current_active_user
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.dataspace.connector_dataspace import _extract_node_uris
-from sindit.dataspace.edc_mapping import (
-    asset_belongs_to,
-    redact_asset_secrets,
-    sindit_uri_to_edc_asset_id,
-)
+from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
@@ -186,51 +182,22 @@ async def delete_dataspace_management(
 ) -> dict:
     """Delete a DataspaceManagement node.
 
-    The deletion is done in three steps so resources don't dangle:
+    1. Stop and forget the in-process ``DataspaceConnector``.
+    2. Delete the ``DataspaceManagement`` node from the knowledge graph.
 
-    1. Best-effort: clean up every SINDIT-published asset and contract
-       definition currently registered in the corresponding EDC that this
-       dataspace node published. Asset ids derive from the node URI alone,
-       so another workspace's dataspace on the same EDC may own the offer
-       for the same URI; such offers are left alone.
-    2. Stop and forget the in-process ``DataspaceConnector``.
-    3. Delete the ``DataspaceManagement`` node from the knowledge graph.
-
-    EDC errors during step 1 are logged and ignored so the user can always
-    remove a stale dataspace, even if its EDC is unreachable.
+    The dataspace's offers (assets and contract definitions) stay in the EDC.
+    EDC asset ids derive from the node URI alone, so the same id can belong to
+    another workspace's dataspace on the same EDC, and deleting it here could
+    remove that offer. Cleanup on delete returns once ids include the
+    dataspace (B2.3b, decision 4) and cleanup is made safe (B3.4a, BE-20).
     """
     ds_node = _get_dataspace_node_or_404(uri, ws)
     node_uri = str(ds_node.uri)
 
-    # 1) Best-effort: drop every asset/contract we ever published to this EDC.
-    connector = dataspace_connectors.get(_connector_key(ws.uri, node_uri))
-    if connector is not None:
-        try:
-            owned = {
-                a.get("@id")
-                for a in connector.client.list_assets()
-                if asset_belongs_to(a, connector.uri, connector.sindit_workspace_uri)
-            }
-            for item in ds_node.dataspaceAssets or []:
-                item_uri = str(getattr(item, "uri", item))
-                if not item_uri or sindit_uri_to_edc_asset_id(item_uri) not in owned:
-                    continue
-                try:
-                    connector.unpublish_node(item_uri)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(
-                        "Could not unpublish %s from %s during delete: %s",
-                        item_uri,
-                        node_uri,
-                        e,
-                    )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Catalog cleanup for dataspace %s failed: %s", node_uri, e)
-
-    # 2) Stop the in-process connector and remove it from the registry.
+    # 1) Stop the in-process connector and remove it from the registry.
     remove_dataspace_node(node_uri, workspace_uri=ws.uri)
 
-    # 3) Delete the KG node.
+    # 2) Delete the KG node.
     try:
         result = ws.kg.delete_node(node_uri)
     except Exception as e:

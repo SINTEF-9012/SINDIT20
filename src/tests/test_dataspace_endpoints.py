@@ -44,7 +44,6 @@ USERS = ("alice", "bob")
 CALLBACK_KEY_PATH = "dataspace/callback-key"
 EX = "http://example.org/test#"
 PUBLISHED, UNPUBLISHED, CHILD = EX + "published", EX + "unpublished", EX + "child"
-SHARED = EX + "shared"
 
 # Modules imported fresh here, and restored afterwards.
 _FRESH = (
@@ -86,6 +85,7 @@ class FakeEDC:
     """In-memory EDC Management API shared by every connector."""
 
     assets: dict = {}
+    deleted: list = []
 
     def __init__(self, endpoint=None, auth_type=None, auth_key=None, **_):
         pass
@@ -107,9 +107,11 @@ class FakeEDC:
         return payload["@id"]
 
     def delete_contract_definition(self, cd_id):
+        FakeEDC.deleted.append(cd_id)
         return True
 
     def delete_asset(self, asset_id):
+        FakeEDC.deleted.append(asset_id)
         return FakeEDC.assets.pop(asset_id, None) is not None
 
 
@@ -205,6 +207,7 @@ def fresh(api):
         api.registry.clear()
         api.loaded.clear()
         FakeEDC.assets.clear()
+        FakeEDC.deleted.clear()
         api.app.dependency_overrides.clear()
 
     reset()
@@ -529,40 +532,19 @@ def test_edc_errors_neither_raise_nor_log_body_or_reason(caplog):
     assert key not in caplog.text
 
 
-def _publish_same_uri_from_both_workspaces(api, last):
-    """Alice and Bob each list SHARED in their own dataspace. The EDC holds
-    one asset for it (ids derive from the node URI), owned by whoever
-    published last."""
-    for user in USERS:
-        _in_graph(api, api.workspaces[user]).save_node(
-            AbstractAsset(uri=SHARED, label=f"{user}'s")
-        )
-        _create_dataspace(api, user, EX + f"{user}-dataspace")
-    first = [u for u in USERS if u != last][0]
-    for user in (first, last):
-        _publish(api, user, EX + f"{user}-dataspace", [SHARED])
-    (asset,) = FakeEDC.assets.values()
-    return asset["@id"]
-
-
-def _delete_dataspace(api, user):
+def test_delete_does_not_delete_edc_offers(published):
+    """Kept off until EDC ids include the dataspace (B2.3b, decision 4) and
+    cleanup is made safe (B3.4a): the same asset id can belong to another
+    workspace's dataspace on the same EDC (!9, review finding 9)."""
+    api = published
+    offers = dict(FakeEDC.assets)
+    assert offers
     response = api.client.delete(
         "/dataspace/management",
-        params={"uri": EX + f"{user}-dataspace"},
-        headers=_auth(api, user),
+        params={"uri": api.dataspace_uri},
+        headers=_auth(api, "alice"),
     )
     assert response.status_code == 200, response.text
-
-
-def test_delete_leaves_another_workspaces_offer_for_the_same_uri(fresh):
-    api = fresh
-    asset_id = _publish_same_uri_from_both_workspaces(api, last="bob")
-    _delete_dataspace(api, "alice")
-    assert asset_id in FakeEDC.assets
-
-
-def test_delete_removes_its_own_offers(fresh):
-    api = fresh
-    asset_id = _publish_same_uri_from_both_workspaces(api, last="alice")
-    _delete_dataspace(api, "alice")
-    assert asset_id not in FakeEDC.assets
+    assert FakeEDC.deleted == []
+    assert FakeEDC.assets == offers
+    assert not any(k.endswith(f"::{api.dataspace_uri}") for k in api.registry)
