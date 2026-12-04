@@ -1,10 +1,25 @@
 from fastapi import Body, HTTPException, Depends, Query
 from pydantic import BaseModel
+from sindit.common.vault.vault import VaultFileError
 from sindit.initialize_vault import vault_service
 from sindit.util.log import logger
 from sindit.api.authentication_endpoints import User, get_current_active_user
 
 from sindit.api.api import app
+
+
+STORAGE_ERROR = {
+    "description": "The vault's storage could not be read or written",
+    "content": {"application/json": {"example": {"detail": "Vault storage error"}}},
+}
+
+
+def _storage_error(action: str, error: Exception) -> HTTPException:
+    """A fault of the server's vault storage (a file that cannot be read,
+    parsed or written): 500 without detail, since the message names server
+    files; the log has the error type."""
+    logger.error("Vault storage error while %s (%s)", action, type(error).__name__)
+    return HTTPException(status_code=500, detail="Vault storage error")
 
 
 class StoreSecretRequest(BaseModel):
@@ -28,6 +43,7 @@ class StoreSecretRequest(BaseModel):
                 }
             },
         },
+        500: STORAGE_ERROR,
     },
 )
 async def store_secret(
@@ -67,6 +83,8 @@ async def store_secret(
             secret_path, secret_value
         )
         return {"result": result}
+    except (VaultFileError, OSError) as e:
+        raise _storage_error("storing a secret", e)
     except Exception as e:
         # Neither the path (the caller's text) nor the value is logged.
         # Only the error type: backend errors can quote the path.
@@ -92,6 +110,7 @@ async def store_secret(
                 }
             },
         },
+        500: STORAGE_ERROR,
     },
 )
 def list_secret_paths(
@@ -108,6 +127,8 @@ def list_secret_paths(
                 current_user.username
             ).listSecretPaths()
         }
+    except (VaultFileError, OSError) as e:
+        raise _storage_error("listing secret paths", e)
     except Exception as e:
         logger.error(f"Error listing secret paths: {e}")
         raise HTTPException(status_code=400, detail=str(e))
