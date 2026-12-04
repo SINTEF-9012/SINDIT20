@@ -40,7 +40,13 @@ class S3UploadPoller:
         """Register a property for upload polling."""
         with self._lock:
             self._properties[property_obj.uri] = property_obj
-            if self._thread is None or not self._thread.is_alive():
+            # A worker told to stop may still be finishing a check and would
+            # then exit without seeing this property: start a new one.
+            if (
+                self._thread is None
+                or not self._thread.is_alive()
+                or self._stop_event.is_set()
+            ):
                 self._start_polling()
 
     def unregister(self, property_obj):
@@ -52,24 +58,31 @@ class S3UploadPoller:
         with self._lock:
             if self._properties.get(property_obj.uri) is property_obj:
                 del self._properties[property_obj.uri]
-            # Stop thread if no properties to monitor
-            if not self._properties and self._thread is not None:
+            # Stop the worker if no properties to monitor
+            if not self._properties:
                 self._stop_event.set()
 
     def _start_polling(self):
-        """Start the polling thread."""
-        self._stop_event.clear()
+        """Start a polling worker with its own stop event (lock held).
+
+        A worker that was told to stop keeps its own, set event, so it exits
+        after its current check while the new worker goes on.
+        """
+        self._stop_event = threading.Event()
         self._thread = threading.Thread(
-            target=self._poll_loop, name="s3_upload_poller", daemon=True
+            target=self._poll_loop,
+            args=(self._stop_event,),
+            name="s3_upload_poller",
+            daemon=True,
         )
         self._thread.start()
         logger.info("Started shared S3 upload polling thread")
 
-    def _poll_loop(self):
+    def _poll_loop(self, stop_event: threading.Event):
         """Main polling loop."""
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             self._check_uploads()
-            self._stop_event.wait(self._poll_interval)
+            stop_event.wait(self._poll_interval)
 
     def _check_uploads(self):
         """Check all registered properties for upload completion."""
@@ -95,8 +108,10 @@ class S3UploadPoller:
                         f"Upload detected for {prop.bucket}/{prop.key}, "
                         f"switching to download mode"
                     )
-                    prop.create_download_url = False
+                    # Writes nothing if the property was replaced or
+                    # removed meanwhile (see S3Property.cleanup).
                     prop._generate_download_url(prop.connector)
+                    prop.create_download_url = False
                     self.unregister(prop)
             except Exception as e:
                 logger.error(f"Error checking upload for {prop.uri}: {e}")
@@ -133,6 +148,10 @@ class S3Property(Property):
         self.value = None
         self.kg_connector = kg_connector
         self.create_download_url = None
+        # Set by cleanup: a detached property no longer writes its URL to
+        # the knowledge graph, so it cannot overwrite its replacement's.
+        self._retired = False
+        self._publish_lock = threading.Lock()
         if expiration is not None:
             self.expiration = expiration
         else:
@@ -147,8 +166,12 @@ class S3Property(Property):
         it, and the knowledge graph may still do so (BE-17).
         """
         logger.debug(f"Cleaning up S3 property {self.uri}")
+        # Waits for a URL being written (by the upload poller) to finish;
+        # after this the property writes nothing more.
+        with self._publish_lock:
+            self._retired = True
+            self.create_download_url = False
         _upload_poller.unregister(self)
-        self.create_download_url = False
 
     def _bucket_exists(self, connector: S3Connector) -> bool:
         """
@@ -223,30 +246,36 @@ class S3Property(Property):
         Generate a presigned upload URL.
         Uses PUT method which is simpler than POST (no form fields policy issues).
         """
-        logger.debug(f"Creating presigned upload URL for {self.uri}")
+        with self._publish_lock:
+            if self._retired:
+                return
+            logger.debug(f"Creating presigned upload URL for {self.uri}")
 
-        # Use PUT method (use_post=False) for simpler uploads
-        self.value = connector.create_presigned_url_for_upload_object(
-            bucket=self.bucket,
-            key=self.key,
-            expiration=self.expiration,
-            use_post=False,  # Use PUT instead of POST
-        )
-        self.timestamp = get_current_local_time()
-        self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
-        self._update_url_mode("upload")
+            # Use PUT method (use_post=False) for simpler uploads
+            self.value = connector.create_presigned_url_for_upload_object(
+                bucket=self.bucket,
+                key=self.key,
+                expiration=self.expiration,
+                use_post=False,  # Use PUT instead of POST
+            )
+            self.timestamp = get_current_local_time()
+            self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
+            self._update_url_mode("upload")
 
     def _generate_download_url(self, connector: S3Connector) -> None:
         """
         Generate a presigned download URL.
         """
-        logger.debug(f"Creating presigned download URL for {self.uri}")
-        self.value = connector.create_presigned_url_for_download_object(
-            bucket=self.bucket, key=self.key, expiration=self.expiration
-        )
-        self.timestamp = get_current_local_time()
-        self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
-        self._update_url_mode("download")
+        with self._publish_lock:
+            if self._retired:
+                return
+            logger.debug(f"Creating presigned download URL for {self.uri}")
+            self.value = connector.create_presigned_url_for_download_object(
+                bucket=self.bucket, key=self.key, expiration=self.expiration
+            )
+            self.timestamp = get_current_local_time()
+            self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
+            self._update_url_mode("download")
 
     def update_value(self, connector: S3Connector, **kwargs) -> None:
         """
@@ -260,6 +289,8 @@ class S3Property(Property):
         3) If key exists: generates download URL
         """
         logger.debug(f"Updating S3 property value {self.uri}")
+        if self._retired:
+            return
         if self.connector is None:
             logger.error("No connector attached to the property")
             return

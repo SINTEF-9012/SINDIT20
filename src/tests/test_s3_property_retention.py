@@ -24,6 +24,7 @@ import importlib
 import json
 import secrets
 import sys
+import threading
 import types
 from pathlib import Path
 from unittest import mock
@@ -38,12 +39,15 @@ import sindit.connectors.property_s3 as property_s3
 import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 
+# The fixture stops the poller from starting threads; the worker tests need it.
+_START_POLLING = property_s3.S3UploadPoller._start_polling
+
 USER = "alice"
 PASSWORD = "only-for-this-test"
 EX = "http://example.org/test#"
 CONNECTION_A, CONNECTION_B = EX + "connection-a", EX + "connection-b"
 PROPERTY = EX + "s3-property"
-BUCKET, KEY = "bucket", "reports/report.pdf"
+BUCKET, KEY, OTHER_KEY = "bucket", "reports/report.pdf", "reports/other.pdf"
 A_SECRET_PATH = "s3/connection-a"
 ONTOLOGY = Path(__file__).parents[2] / "GraphDB" / "graph_model" / "SINDITKG.ttl"
 
@@ -91,6 +95,9 @@ class FakeS3Client:
 
     objects: set = set()
     deleted: list = []
+    # (entered, release): the next listing sets ``entered`` and waits for
+    # ``release``, to hold an upload check halfway.
+    gate = None
 
     def __init__(self, endpoint_url=None, **_):
         self.endpoint_url = endpoint_url
@@ -102,6 +109,11 @@ class FakeS3Client:
         return {}
 
     def list_objects_v2(self, Bucket):
+        gate, FakeS3Client.gate = FakeS3Client.gate, None
+        if gate is not None:
+            entered, release = gate
+            entered.set()
+            release.wait(5)
         keys = [{"Key": k} for b, k in sorted(self.objects) if b == Bucket]
         return {"Contents": keys} if keys else {}
 
@@ -211,6 +223,7 @@ def fresh(api):
         api.kg_service.reset()
         FakeS3Client.objects.clear()
         FakeS3Client.deleted.clear()
+        FakeS3Client.gate = None
         if api.vault.resolveSecret(A_SECRET_PATH) is not None:
             api.vault.deleteSecret(A_SECRET_PATH)
 
@@ -233,7 +246,7 @@ def _save_connection(api, uri, **fields):
     return connector
 
 
-def _save_property(api, connection_uri, description="first"):
+def _save_property(api, connection_uri, description="first", key=KEY):
     _post(
         api,
         "/kg/s3_object",
@@ -242,11 +255,27 @@ def _save_property(api, connection_uri, description="first"):
             "label": "report",
             "propertyDescription": description,
             "bucket": BUCKET,
-            "key": KEY,
+            "key": key,
             "propertyConnection": {"uri": connection_uri},
         },
     )
     return api.connectors.properties[PROPERTY]
+
+
+def _delete(api, node_uri):
+    response = api.client.delete(
+        "/kg/node", params={"node_uri": node_uri}, headers=api.headers
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"result": True}
+
+
+def _stored_node(api):
+    response = api.client.get(
+        "/kg/node", params={"node_uri": PROPERTY}, headers=api.headers
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 @pytest.fixture
@@ -334,15 +363,29 @@ def test_deleting_the_property_node_keeps_the_object(stored):
     no option to delete the file through SINDIT)."""
     api = stored
 
-    response = api.client.delete(
-        "/kg/node", params={"node_uri": PROPERTY}, headers=api.headers
-    )
+    _delete(api, PROPERTY)
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"result": True}
     _object_kept()
     assert PROPERTY not in api.connectors.properties
     assert api.connection_a._observers == {}
+
+
+def test_deleting_the_connection_then_the_property_stops_polling(fresh):
+    """Removing a connection cleans up its properties (nothing is deleted
+    in S3), so a property waiting for an upload is no longer polled, also
+    when the property node is deleted afterwards."""
+    api = fresh
+    _save_connection(api, CONNECTION_A)
+    _save_property(api, CONNECTION_A)
+    assert PROPERTY in api.poller._properties
+
+    _delete(api, CONNECTION_A)
+    assert api.poller._properties == {}
+
+    _delete(api, PROPERTY)
+    assert PROPERTY not in api.connectors.properties
+    assert api.poller._properties == {}
+    assert FakeS3Client.deleted == []
 
 
 def test_cleanup_never_deletes_the_object():
@@ -401,3 +444,81 @@ def test_unregistering_a_stale_instance_keeps_the_registered_one():
         assert PROPERTY not in poller._properties
     finally:
         poller._properties.pop(PROPERTY, None)
+
+
+def test_a_check_finishing_after_a_resave_does_not_overwrite_the_new_url(fresh):
+    """The poller is checking the old key when the property is re-saved with
+    another key. The old instance must not publish its download URL over
+    the replacement's upload URL when its check finishes."""
+    api = fresh
+    _save_connection(api, CONNECTION_A)
+    _save_property(api, CONNECTION_A)  # waits for KEY
+    FakeS3Client.objects.add((BUCKET, KEY))  # KEY's upload arrives
+    entered, release = threading.Event(), threading.Event()
+    FakeS3Client.gate = (entered, release)
+    check = threading.Thread(target=api.poller._check_uploads)
+    check.start()
+    try:
+        assert entered.wait(5)  # the poller is checking KEY
+        new = _save_property(api, CONNECTION_A, key=OTHER_KEY)
+    finally:
+        release.set()
+        check.join(5)
+    assert not check.is_alive()
+
+    node = _stored_node(api)
+    assert node["key"] == OTHER_KEY
+    assert (
+        node["propertyValue"] == f"https://s3.invalid/put_object/{BUCKET}/{OTHER_KEY}"
+    )
+    assert node["urlMode"] == "upload"
+    assert api.poller._properties == {PROPERTY: new}
+
+
+class PendingUpload:
+    """A property waiting for an upload, as the poller sees it. Its check
+    can be held at ``gate``."""
+
+    def __init__(self, gate=None):
+        self.uri, self.bucket, self.key = PROPERTY, BUCKET, KEY
+        self.connector = object()
+        self.create_download_url = True
+        self.gate = gate
+        self.uploaded = False
+        self.checking = threading.Event()
+        self.noticed = threading.Event()
+
+    def _key_exists(self, connector):
+        self.checking.set()
+        if self.gate is not None:
+            self.gate.wait(5)
+        return self.uploaded
+
+    def _generate_download_url(self, connector):
+        self.noticed.set()
+
+
+def test_a_replacement_registered_while_the_worker_stops_is_polled(monkeypatch):
+    """The only pending property is replaced while the worker checks it: the
+    registry runs empty, so the worker is told to stop. The replacement must
+    still be polled (by a new worker) without anyone calling the check."""
+    poller = property_s3._upload_poller
+    monkeypatch.setattr(property_s3.S3UploadPoller, "_start_polling", _START_POLLING)
+    monkeypatch.setattr(poller, "_poll_interval", 0.05)
+    gate = threading.Event()
+    old, new = PendingUpload(gate), PendingUpload()
+    try:
+        poller.register(old)
+        assert old.checking.wait(5)  # the worker is inside old's check
+        poller.unregister(old)  # nothing left: the worker is told to stop
+        poller.register(new)
+        new.uploaded = True
+        gate.set()  # the old worker finishes its check
+
+        assert new.noticed.wait(5)
+        assert not new.create_download_url
+    finally:
+        gate.set()
+        with poller._lock:
+            poller._properties.clear()
+            poller._stop_event.set()

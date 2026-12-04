@@ -163,6 +163,10 @@ def remove_property_node(node: AbstractAssetProperty):
         connection = remove_property.connector
         if connection is not None:
             connection.detach(remove_property)
+        else:
+            # Its connection was removed first; cleanup is safe to repeat and
+            # never deletes stored data (BE-17).
+            remove_property.cleanup()
         del properties[node_uri]
         return True
     return False
@@ -176,6 +180,9 @@ def remove_connection_node(node: Connection):
         connection.observers_lock.acquire()
         try:
             for property in connection._observers.values():
+                # Stops work such as S3 upload polling; never deletes
+                # stored data (BE-17).
+                property.cleanup()
                 property.connector = None
         finally:
             connection.observers_lock.release()
