@@ -37,6 +37,8 @@ from rdflib import Dataset
 import sindit.connectors.connector_s3 as connector_s3
 import sindit.connectors.property_s3 as property_s3
 import sindit.knowledge_graph.kg_connector as kg_connector_module
+from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
+from sindit.knowledge_graph.graph_model import S3ObjectProperty
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 
 # The fixture stops the poller from starting threads; the worker tests need it.
@@ -523,7 +525,8 @@ def test_a_url_written_during_a_resave_lands_only_on_its_own_object(
 
     hold_poller("load_node_by_uri", reads=True)
     for write in ("save_node", "update_node", "update_node_if_matches"):
-        hold_poller(write, reads=False)
+        if hasattr(api.kg, write):  # update_node_if_matches is new
+            hold_poller(write, reads=False)
     resave = threading.Thread(
         target=_post,
         args=(api, "/kg/s3_object", _property_body(connection, key=OTHER_KEY)),
@@ -556,6 +559,45 @@ def test_a_url_written_during_a_resave_lands_only_on_its_own_object(
         assert node.get("propertyValue") is None
         assert node.get("urlMode") is None
         assert api.poller._properties == {}
+
+
+@pytest.mark.parametrize("changed", [None, "bucket", "key", "connection"])
+def test_a_url_is_stored_only_on_a_node_with_the_same_object(fresh, changed):
+    """A property stores its URL only if the stored node still has its
+    bucket, key and connection; a node that differs in any one of them is
+    left as it is."""
+    kg = fresh.kg.for_graph(EX + "url-guard")
+    kg.save_node(
+        S3ObjectProperty(
+            uri=PROPERTY,
+            bucket=BUCKET,
+            key=KEY,
+            propertyConnection=URIRefNode(uri=CONNECTION_A),
+        )
+    )
+    prop = property_s3.S3Property(
+        uri=PROPERTY,
+        bucket="other-bucket" if changed == "bucket" else BUCKET,
+        key=OTHER_KEY if changed == "key" else KEY,
+        kg_connector=kg,
+    )
+    connection = CONNECTION_B if changed == "connection" else CONNECTION_A
+    prop.connector = types.SimpleNamespace(uri=connection)
+    url = f"https://s3.invalid/get_object/{prop.bucket}/{prop.key}"
+
+    prop._publish(url, "download")
+
+    node = kg.load_node_by_uri(PROPERTY)
+    assert (str(node.bucket), str(node.key)) == (BUCKET, KEY)
+    assert str(node.propertyConnection.uri) == CONNECTION_A
+    if changed is None:
+        assert str(node.propertyValue) == url
+        assert str(node.urlMode) == "download"
+        assert node.propertyValueTimestamp is not None
+    else:
+        assert node.propertyValue is None
+        assert node.urlMode is None
+        assert node.propertyValueTimestamp is None
 
 
 class PendingUpload:
