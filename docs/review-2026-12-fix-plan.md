@@ -625,6 +625,8 @@ Answer decision 3 (interface change used by the frontend).
 
 **Tests:** a user edit between a background read and write survives; PATCH of a nested reference leaves one value.
 
+Also: review finding #13 on !6, class-guarded deletes in update_node.
+
 - **BE-23 – Background value/status writes save whole nodes and overwrite concurrent edits (lost update)** (should-fix, confirmed)
   - Problem: Connector/property/AI/dataspace background writers load a node, change one or two fields and call save_node, which deletes all triples of the subject and inserts the snapshot; failed-start closures save the original request object. Publish similarly rewrites dataspaceAssets while status persistence rewrites the same node, so a just-published node can be dropped and later removed by sync.
   - Fails when: A user renames a property while an MQTT update is between load and save; the rename is reverted. A status save racing a publish drops the new asset from dataspaceAssets.
