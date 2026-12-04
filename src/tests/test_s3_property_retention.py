@@ -186,6 +186,7 @@ def api(tmp_path_factory):
                 client=client,
                 headers={"Authorization": f"Bearer {response.json()['access_token']}"},
                 connectors=setup_connectors,
+                kg=stand_in.sindit_kg_connector,
                 kg_service=stand_in.sindit_kg_connector._SINDITKGConnector__kg_service,
                 vault=vault_service.get_vault(USER),
                 poller=property_s3._upload_poller,
@@ -475,6 +476,70 @@ def test_a_check_finishing_after_a_resave_does_not_overwrite_the_new_url(fresh):
     assert api.poller._properties == {PROPERTY: new}
 
 
+def test_a_url_written_during_a_resave_keeps_the_new_key(fresh, monkeypatch):
+    """The poller is storing the old key's download URL when a re-save
+    stores another key (the route saves the node before it replaces the
+    property). The URL write must not put the old key back: the node ends
+    with the new key and the new key's upload URL."""
+    api = fresh
+    _save_connection(api, CONNECTION_A)
+    _save_property(api, CONNECTION_A)  # waits for KEY
+    FakeS3Client.objects.add((BUCKET, KEY))  # KEY's upload arrives
+
+    poller_in_kg, resaved, release = (threading.Event() for _ in range(3))
+    check = threading.Thread(target=api.poller._check_uploads)
+
+    def hold_poller(name, reads):
+        real = getattr(api.kg, name)
+
+        def call(*args, **kwargs):
+            if threading.current_thread() is not check or poller_in_kg.is_set():
+                result = real(*args, **kwargs)
+                node = args[0] if args else None
+                if name == "save_node" and getattr(node, "key", None) == OTHER_KEY:
+                    resaved.set()
+                return result
+            if reads:  # hold the poller after it read the node
+                result = real(*args, **kwargs)
+                poller_in_kg.set()
+                release.wait(5)
+                return result
+            poller_in_kg.set()  # hold the poller before it writes
+            release.wait(5)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(api.kg, name, call)
+
+    hold_poller("load_node_by_uri", reads=True)
+    hold_poller("save_node", reads=False)
+    hold_poller("update_node", reads=False)
+    resave = threading.Thread(
+        target=_save_property, args=(api, CONNECTION_A), kwargs={"key": OTHER_KEY}
+    )
+    check.start()
+    try:
+        assert poller_in_kg.wait(5)  # the poller is storing KEY's URL
+        resave.start()
+        assert resaved.wait(5)  # the re-save stored OTHER_KEY
+    finally:
+        release.set()
+        check.join(5)
+        if resave.ident is not None:
+            resave.join(5)
+    assert not check.is_alive() and not resave.is_alive()
+    monkeypatch.undo()
+
+    node = _stored_node(api)
+    assert node["key"] == OTHER_KEY
+    assert (
+        node["propertyValue"] == f"https://s3.invalid/put_object/{BUCKET}/{OTHER_KEY}"
+    )
+    assert node["urlMode"] == "upload"
+    new = api.connectors.properties[PROPERTY]
+    assert new.key == OTHER_KEY
+    assert api.poller._properties == {PROPERTY: new}
+
+
 class PendingUpload:
     """A property waiting for an upload, as the poller sees it. Its check
     can be held at ``gate``."""
@@ -507,18 +572,29 @@ def test_a_replacement_registered_while_the_worker_stops_is_polled(monkeypatch):
     monkeypatch.setattr(poller, "_poll_interval", 0.05)
     gate = threading.Event()
     old, new = PendingUpload(gate), PendingUpload()
+    workers = []
     try:
         poller.register(old)
+        workers.append(poller._thread)
         assert old.checking.wait(5)  # the worker is inside old's check
         poller.unregister(old)  # nothing left: the worker is told to stop
         poller.register(new)
+        workers.append(poller._thread)
         new.uploaded = True
         gate.set()  # the old worker finishes its check
 
         assert new.noticed.wait(5)
+        # Noticing the upload empties the registry, so both workers stop.
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
+        assert workers[0] is not workers[1]
         assert not new.create_download_url
+        assert poller._properties == {}
     finally:
         gate.set()
         with poller._lock:
             poller._properties.clear()
             poller._stop_event.set()
+        for worker in workers:
+            worker.join(5)

@@ -222,24 +222,32 @@ class S3Property(Property):
         )
         self.update_value(connector)
 
-    def _update_url_mode(self, mode: str) -> None:
+    def _publish(self, value, mode: str) -> None:
         """
-        Update the urlMode field in the knowledge graph.
+        Store a presigned URL, its timestamp and the URL mode ("upload" or
+        "download") on the property node.
 
-        Args:
-            mode: Either "upload" or "download"
+        Only these three fields are written (a partial update): the node's
+        other fields, such as a bucket and key saved meanwhile by a re-save,
+        are never overwritten with an older copy of the node.
         """
+        self.value = value
+        self.timestamp = get_current_local_time()
         if self.kg_connector is None:
             return
-
         try:
-            node = self.kg_connector.load_node_by_uri(self.uri)
-            if node is not None:
-                node.urlMode = mode
-                self.kg_connector.save_node(node)
-                logger.debug(f"Updated urlMode to '{mode}' for {self.uri}")
+            self.kg_connector.update_node(
+                {
+                    "uri": self.uri,
+                    "propertyValue": value,
+                    "propertyValueTimestamp": self.timestamp,
+                    "urlMode": mode,
+                },
+                overwrite=True,
+            )
+            logger.debug(f"Stored {mode} URL for {self.uri}")
         except Exception as e:
-            logger.error(f"Failed to update urlMode for {self.uri}: {e}")
+            logger.error(f"Failed to store the {mode} URL for {self.uri}: {e}")
 
     def _generate_upload_url(self, connector: S3Connector) -> None:
         """
@@ -252,15 +260,13 @@ class S3Property(Property):
             logger.debug(f"Creating presigned upload URL for {self.uri}")
 
             # Use PUT method (use_post=False) for simpler uploads
-            self.value = connector.create_presigned_url_for_upload_object(
+            url = connector.create_presigned_url_for_upload_object(
                 bucket=self.bucket,
                 key=self.key,
                 expiration=self.expiration,
                 use_post=False,  # Use PUT instead of POST
             )
-            self.timestamp = get_current_local_time()
-            self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
-            self._update_url_mode("upload")
+            self._publish(url, "upload")
 
     def _generate_download_url(self, connector: S3Connector) -> None:
         """
@@ -270,12 +276,10 @@ class S3Property(Property):
             if self._retired:
                 return
             logger.debug(f"Creating presigned download URL for {self.uri}")
-            self.value = connector.create_presigned_url_for_download_object(
+            url = connector.create_presigned_url_for_download_object(
                 bucket=self.bucket, key=self.key, expiration=self.expiration
             )
-            self.timestamp = get_current_local_time()
-            self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
-            self._update_url_mode("download")
+            self._publish(url, "download")
 
     def update_value(self, connector: S3Connector, **kwargs) -> None:
         """
