@@ -422,8 +422,12 @@ def test_docker_keycloak_client_secret_comes_from_the_environment():
     environment = _compose()["services"]["sindit"].get("environment", {})
     if isinstance(environment, list):
         environment = dict(item.split("=", 1) for item in environment)
-    # No fallback value: a secret must never be committed as a default.
-    assert re.fullmatch(
-        r"\$\{KEYCLOAK_CLIENT_SECRET(:?-)?\}",
-        str(environment.get("KEYCLOAK_CLIENT_SECRET", "")),
-    ), "docker-compose.yaml does not pass KEYCLOAK_CLIENT_SECRET from the shell"
+    # No fallback value: a secret must never be committed as a default. The
+    # value is matched without being shown (a failure must not print it).
+    from_shell = bool(
+        re.fullmatch(
+            r"\$\{KEYCLOAK_CLIENT_SECRET(:?-)?\}",
+            str(environment.get("KEYCLOAK_CLIENT_SECRET", "")),
+        )
+    )
+    assert from_shell, "Compose must pass KEYCLOAK_CLIENT_SECRET with no fallback"

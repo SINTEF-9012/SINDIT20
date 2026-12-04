@@ -33,7 +33,7 @@ GraphDB runs with security off, so anyone who can reach its port can read and de
 ### Accounts (in-memory authentication)
 The image contains no accounts and no development files: the Docker entrypoint copies nothing into `./data_sindit`, and the image does not include `user.json`, the `*.env` files or local vault and workspace files from `src/sindit/environment_and_configuration` (`.dockerignore`). On a new installation the backend creates an empty `./data_sindit/user.json` (mode 0600) on first start, and nobody can log in until you add the first account there (see [Add a user](#add-a-user)) and restart the backend.
 
-- The backend restricts an existing account file that others can read or write to its owner (mode 0600) when it starts; this also applies to the tracked file below in a local checkout.
+- When it starts, the backend removes group and other permissions from an existing account file (this also applies to the tracked file below in a local checkout). If it may not change the file (for example a read-only mount or another owner), it logs a warning and goes on: restrict the file on the host yourself (`chmod 600`).
 - `src/sindit/environment_and_configuration/user.json` holds development accounts for running the backend locally outside Docker. Their passwords are known from the repository: never use that file on a machine others can reach.
 - **Upgrading a deployment:** a `./data_sindit/user.json` created by an earlier image holds those development accounts. Delete them from the file, or give them new passwords, and restart the backend.
 
