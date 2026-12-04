@@ -31,7 +31,7 @@ from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.util.log import logger
 from sindit.connectors.streaming_path import (
     InvalidStreamingPath,
-    validate_streaming_path,
+    check_streaming_paths,
 )
 
 from sindit.api.api import app
@@ -204,6 +204,7 @@ async def create_sindit_kg(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         return {"result": result}
@@ -226,6 +227,7 @@ async def create_asset(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         return {"result": result}
@@ -252,6 +254,7 @@ async def create_connection(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -282,6 +285,7 @@ async def create_asset_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -310,6 +314,7 @@ async def create_database_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -323,15 +328,13 @@ async def create_database_property(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-def _check_streaming_path(path) -> None:
-    """Reject a streamingPath that is not a plain lookup path (422).
+def _check_streaming_paths(node) -> None:
+    """Reject a body with an unusable streamingPath, also in nested nodes (422).
 
-    None is allowed: the field is optional.
+    Runs before anything is written. A missing or null streamingPath is allowed.
     """
-    if path is None:
-        return
     try:
-        validate_streaming_path(str(path))
+        check_streaming_paths(node)
     except InvalidStreamingPath as e:
         raise HTTPException(status_code=422, detail=str(e))
 
@@ -351,7 +354,7 @@ async def create_streaming_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
-    _check_streaming_path(node.streamingPath)
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -380,6 +383,7 @@ async def create_timeseries_property(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -411,6 +415,7 @@ async def create_file(
     **Deprecated**: This API is deprecated and may be removed in future versions.
     Use S3ObjectProperty instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -440,6 +445,7 @@ async def create_s3_object(
     a json-object that can be used to upload the object.
     Query the node to get the json-object with the upload url.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -467,6 +473,7 @@ async def create_property_collection(
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.save_node(node)
         if result:
@@ -526,8 +533,7 @@ async def update_node(
     }
     ```
     """
-    if isinstance(node, dict) and "streamingPath" in node:
-        _check_streaming_path(node["streamingPath"])
+    _check_streaming_paths(node)
     try:
         result = sindit_kg_connector.update_node(node, overwrite=overwrite)
         if result:

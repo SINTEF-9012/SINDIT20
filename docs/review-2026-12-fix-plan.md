@@ -33,6 +33,7 @@ This document describes weaknesses that are not fixed yet. `main` is mirrored pu
 | 16 | Integration branch | develop created from main for this plan | done (this plan is on develop) | decided |
 | 17 | Where the plan lives | committed on develop in docs/; local only | committed on develop (this file) | decided |
 | 18 | This plan on main (public mirror) | merge docs/ into main as is; remove or shorten the plan before the first develop-to-main merge; merge only after all must-fix items are deployed | merge only after the must-fix steps are deployed | open |
+| 19 | streamingPath syntax (B1.1, review finding on !5) | reject code-like characters (`()[]{}'";\`, `__`) with 422; reject only expression-looking paths | any text without control characters is a literal key or slash path; expression-style paths are accepted but never match (warning logged) | decided (owner, 2026-12-04) |
 
 Answers given during a run are added here as the next numbers, with the options not chosen.
 
@@ -805,4 +806,4 @@ Decisions 7–14 (BE-69, BE-70, BE-71, BE-72, BE-73, X-06, X-03, FE-44) gate the
 
 One line per merged step: step, what was built, deviations, merge request.
 
-- **B1.1** (BE-02): `eval()` removed; streaming paths are key or slash lookups with list indices, validated with 422 on save. Deviation: kept the existing slash syntax instead of the dotted syntax the step text mentions, so stored paths keep working. !5
+- **B1.1** (BE-02): `eval()` removed. Streaming paths are literal keys or slash paths with list indices (decision 19); every create endpoint and `POST /kg/node` reject unusable paths, including nested ones, with 422 before writing; README documents the syntax. Deviation: kept the existing slash syntax instead of the dotted syntax the step text mentions. Stored expression-style paths stop matching (logged once). !5

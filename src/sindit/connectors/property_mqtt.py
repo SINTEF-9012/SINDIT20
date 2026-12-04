@@ -91,15 +91,25 @@ class MQTTProperty(Property):
 
     def _extract_value_from_json(self, json_data, path_or_code):
         # The path is a declarative lookup only (see streaming_path). Paths that
-        # relied on the removed eval() fallback no longer match anything.
+        # relied on the removed eval() fallback are plain keys that don't match.
         try:
             validate_streaming_path(path_or_code)
         except InvalidStreamingPath as e:
-            if not self._invalid_path_logged:
-                logger.warning(f"Property {self.uri}: ignoring streamingPath: {e}")
-                self._invalid_path_logged = True
+            self._warn_once(f"ignoring streamingPath: {e}")
             return None
-        return extract_by_path(json_data, path_or_code)
+        value = extract_by_path(json_data, path_or_code)
+        if value is None:
+            self._warn_once(
+                "streamingPath matched nothing in the message; paths are keys or "
+                "slash-separated segments (e.g. sensor/readings/0/value) and are "
+                "never evaluated as expressions"
+            )
+        return value
+
+    def _warn_once(self, message: str) -> None:
+        if not self._invalid_path_logged:
+            logger.warning(f"Property {self.uri}: {message}")
+            self._invalid_path_logged = True
 
 
 class MQTTPropertyBuilder(ObjectBuilder):

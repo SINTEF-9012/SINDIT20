@@ -114,6 +114,16 @@ The API requires a valid authentication token for most endpoints. Follow these s
 
 ---
 
+### Streaming property paths
+A streaming (MQTT) property's `streamingPath` says which value of a JSON message the property reads. It is a lookup path, never code:
+
+- a single key: `temperature`, `temperature[°C]` (any text is taken literally);
+- slash-separated segments for nested values: `sensor/readings/0/value`, where a segment of digits indexes a list.
+
+The API rejects empty paths, empty segments (`a//b`, `/a`) and control characters with 422. Older paths written as Python expressions (for example `data['sensor']['value']`) are no longer evaluated: they are treated as a literal key, match nothing, and the backend logs a warning once. Rewrite them in the slash form (`sensor/value`).
+
+---
+
 ### Generate New Username and Password
 To add a new user, update the `fake_users_db` in `authentication_endpoints.py` with the following credentials:
 
