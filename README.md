@@ -25,9 +25,23 @@ docker-compose up --build
 
 This will build the GraphDB docker image and the FastAPI docker image.
 
-The GraphDB instance will be available at: `localhost:7200`
-
 The FastAPI documentation will be exposed at: `http://0.0.0.0:9017`
+
+### GraphDB port
+GraphDB runs with security off, so anyone who can reach its port can read and delete every user's data. The backend reaches it over the internal Compose network (`graphdb:7200`). For local development (the workbench, or a backend run outside Docker), Compose also publishes it on the Docker host's loopback interface only: `http://localhost:7200` on that machine. Do not change the binding to all interfaces. To open the workbench of a GraphDB on a server, use an SSH tunnel (`ssh -L 7200:localhost:7200 <server>`, then `http://localhost:7200`). Docker Engine before 28.0.0 does not stop other machines on the same local network from reaching containers directly (also ports published on `127.0.0.1`): on a server, use Docker 28.0.0 or later, or a host firewall that drops traffic to the container networks from outside.
+
+### Accounts (in-memory authentication)
+The image contains no accounts and no development files: the Docker entrypoint copies nothing into `./data_sindit`, and the image does not include `user.json`, the `*.env` files or local vault and workspace files from `src/sindit/environment_and_configuration` (`.dockerignore`). On a new installation the backend creates an empty `./data_sindit/user.json` (mode 0600) on first start, and nobody can log in until you add the first account there (see [Add a user](#add-a-user)) and restart the backend.
+
+- When it starts, the backend removes group and other permissions from an existing account file (this also applies to the tracked file below in a local checkout). If it may not change the file (for example a read-only mount or another owner), it logs a warning and goes on: restrict the file on the host yourself (`chmod 600`).
+- `src/sindit/environment_and_configuration/user.json` holds development accounts for running the backend locally outside Docker. Their passwords are known from the repository: never use that file on a machine others can reach.
+- **Upgrading a deployment:** a `./data_sindit/user.json` created by an earlier image holds those development accounts. Delete them from the file, or give them new passwords, and restart the backend.
+
+### Keycloak with Docker Compose
+With `USE_KEYCLOAK=True` in `docker_environment_backend.env`:
+
+- **Client secret:** Compose passes `KEYCLOAK_CLIENT_SECRET` from the shell, or from a `.env` file next to `docker-compose.yaml` (git-ignored, and kept out of the image's build context), for example `KEYCLOAK_CLIENT_SECRET=<the sindit client's secret from Keycloak>`. `docker_environment_backend.env` holds no client secret. Do not reuse the value in `dev_environment_backend.env`, which is for local development only.
+- **Server URL:** `KEYCLOAK_SERVER_URL` is the URL the backend container uses to reach Keycloak (`localhost` would be the backend container itself). The default, `http://host.docker.internal:8081`, reaches a Keycloak started with `keycloak/docker-compose.keycloak.yaml` on the same host with its default port and `KC_HTTP_BIND=0.0.0.0`. If Keycloak is bound to `127.0.0.1` or runs elsewhere, set its public URL instead.
 
 ### Vault and workspace files
 With the file vault (`USE_HASHICORP_VAULT` off), secrets are stored in `FSVAULT_PATH` (global) and `<name>_<username><suffix>` next to it (per user); each user's workspaces are stored in `WORKSPACE_PATH`. With Docker Compose these are in `./data_sindit` (`vault.properties`, `vault_<username>.properties`, `workspace.json`).
@@ -156,22 +170,25 @@ The API rejects empty paths, empty segments (`a//b`, `/a`) and control character
 
 ---
 
-### Generate New Username and Password
-To add a new user, update the `fake_users_db` in `authentication_endpoints.py` with the following credentials:
+### Add a user
+With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally. To add one, create a bcrypt hash of its password without writing the password to a file (with Docker, run it in the container: `docker compose exec sindit python -c ...`):
 
-```python
-fake_users_db = {
+```bash
+uv run python -c "import getpass; from passlib.context import CryptContext; print(CryptContext(schemes=['bcrypt']).hash(getpass.getpass()))"
+```
+
+Add an entry with that hash to the file, then restart the backend:
+
+```json
+{
     "new_user": {
         "username": "new_user",
         "full_name": "New User",
         "email": "new_user@example.com",
-        "hashed_password": "$2b$12$eW5j9GdY3.EciS3oKQxJjOyIpoUNiFZxrON4SXt3wVrgSbE1gDMba",  # Password: new_password
-        "disabled": False,
+        "hashed_password": "<the hash printed above>",
+        "disabled": false
     }
 }
 ```
-
-To generate a new hashed password, use the  Python snippet in `password_hash.py`.
-Replace `"new_password"` with your desired password.
 
 ---

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from sindit.authentication.models import Token, TokenData, User, UserInDB
 from sindit.util.log import logger
+from sindit.util.private_file import read_private_file, write_private_file
 from sindit.common.vault.vault import Vault
 from sindit.util.environment_and_configuration import (
     get_environment_variable,
@@ -111,20 +112,20 @@ class InMemoryAuthService(AuthService):
             if os.path.isabs(_workspace_path)
             else os.path.join(_base, _workspace_path)
         )
-        # read users from file, create file if it does not exist
+        # read users from file, create file if it does not exist. The file
+        # holds password hashes: it is created with mode 0600, and an existing
+        # file readable or writable by others is restricted to its owner.
         if os.path.exists(self.USER_PATH):
-            with open(self.USER_PATH, "r") as f:
-                try:
-                    self.users_db = json.load(f)
-                except json.JSONDecodeError:
-                    logger.error("Error decoding JSON from %s", self.USER_PATH)
-                    self.users_db = {}
+            try:
+                self.users_db = json.loads(read_private_file(self.USER_PATH))
+            except json.JSONDecodeError:
+                logger.error("Error decoding JSON from %s", self.USER_PATH)
+                self.users_db = {}
         else:
             logger.warning(
                 "User file %s does not exist, creating empty file", self.USER_PATH
             )
-            with open(self.USER_PATH, "w") as f:
-                f.write("{}")
+            write_private_file(self.USER_PATH, b"{}")
             self.users_db = {}
 
     def verify_password(self, plain_password, hashed_password):

@@ -2,9 +2,12 @@
 Test script to poll the /kg/node API for S3 credentials and upload a file to MinIO.
 """
 
-import requests
-import time
+import getpass
 import json
+import os
+import time
+
+import requests
 
 # Configuration
 API_BASE_URL = "https://sindit2-api.sintef.cloud/"  # Adjust to your API URL
@@ -13,7 +16,8 @@ NODE_URI = (
     "fabd3332-8b44-4968-8f9c-7b501f023024/attachments/image_01"
 )
 USERNAME = "quasar"  # Adjust to your username
-PASSWORD = "quasar"  # Adjust to your password
+# The password is never stored here: set SINDIT_PASSWORD or type it when asked.
+PASSWORD = os.environ.get("SINDIT_PASSWORD")
 
 # Test file to upload
 TEST_FILE_PATH = "test_file.txt"
@@ -27,7 +31,8 @@ def get_auth_token():
         f"{API_BASE_URL}/token",
         data={
             "username": USERNAME,
-            "password": PASSWORD,
+            "password": PASSWORD
+            or getpass.getpass(f"SINDIT password for {USERNAME}: "),
         },
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )

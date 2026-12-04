@@ -1,0 +1,13 @@
+# Kept out of the backend image's build context (BE-09).
+# The development files of the package: the development accounts (user.json),
+# the environment files, and any local vault or workspace files. Only the
+# shared configuration (config.cfg) is shipped.
+src/sindit/environment_and_configuration/*
+!src/sindit/environment_and_configuration/config.cfg
+# Local secrets and data that must never reach the build daemon: the operator's
+# .env (Compose reads KEYCLOAK_CLIENT_SECRET from it), the backend's data folder
+# (vault, accounts, workspaces) and GraphDB's data.
+.env
+**/.env
+data_sindit/
+GraphDB/home/
