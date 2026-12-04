@@ -7,8 +7,9 @@ leaves either the old or the new content, never a torn file. The files are
 created with mode 0600 (owner read and write only), and a file that is
 readable by others is tightened to 0600 when it is read or written.
 
-POSIX permissions do not apply on Windows; there the files are written
-atomically but their access is left to the folder's settings.
+Permissions and ownership are handled on POSIX systems only. On Windows the
+files are written atomically, but who may read them is decided by the
+folder's access control list (ACL), which the new file inherits.
 """
 
 import errno
@@ -72,22 +73,31 @@ def read_private_file(path: str) -> bytes:
 
 
 def _fsync_folder(folder: str, target: str) -> None:
-    """Make the rename in *folder* durable. A file system or platform that
-    cannot sync a folder is skipped; a storage error raises
+    """Make the rename in *folder* durable.
+
+    Only a platform without folder descriptors (not POSIX) or a file system
+    that cannot sync a folder (``EINVAL``, ``ENOTSUP``, ...) is skipped; any
+    other failure to open, sync or close the folder raises
     :class:`NotDurableError`."""
+    if not _POSIX_MODES:
+        return
     try:
         fd = os.open(folder, os.O_RDONLY)
     except OSError as exc:
-        if exc.errno == errno.EIO:
-            raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
-        return  # The folder cannot be opened for syncing (platform, rights).
+        raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
     try:
         os.fsync(fd)
     except OSError as exc:
         if exc.errno not in _FSYNC_UNSUPPORTED:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
-    finally:
+    try:
         os.close(fd)
+    except OSError as exc:
+        raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
 
 
 def _check_existing(target: str, fd: int) -> None:
@@ -96,7 +106,7 @@ def _check_existing(target: str, fd: int) -> None:
 
     *fd* is the temporary file; it gets the existing file's owner and group.
     Raises ``PermissionError`` (nothing replaced) if the existing file is not
-    writable, or belongs to another user and SINDIT cannot keep that owner.
+    writable, or its owner or group cannot be kept.
     """
     try:
         existing = os.stat(target)
@@ -111,15 +121,13 @@ def _check_existing(target: str, fd: int) -> None:
         return
     try:
         os.fchown(fd, existing.st_uid, existing.st_gid)
-    except PermissionError:
-        if existing.st_uid != temp.st_uid:
-            raise PermissionError(
-                errno.EPERM,
-                "The file belongs to another user; make the backend's user "
-                "its owner",
-                target,
-            ) from None
-        # Same owner, a group SINDIT is not in: harmless with mode 0600.
+    except OSError as exc:
+        raise PermissionError(
+            exc.errno,
+            "The file's owner or group cannot be kept; make the backend's user "
+            "its owner and a member of its group",
+            target,
+        ) from None
 
 
 def write_private_file(path: str, data: bytes) -> None:
@@ -131,9 +139,9 @@ def write_private_file(path: str, data: bytes) -> None:
     before the rename, *path* is unchanged and the temporary file is removed;
     if the rename cannot be flushed to disk, :class:`NotDurableError` is
     raised after it. If *path* is a symbolic link, the file it points to is
-    replaced and the link is kept. The folder must be writable. An existing
-    file keeps its owner and group; one the backend may not write, or that
-    belongs to another user it cannot hand the new file to, is not replaced
+    replaced and the link is kept. The folder must be writable. On POSIX
+    systems an existing file keeps its owner and group; one the backend may
+    not write, or whose owner or group it cannot keep, is not replaced
     (``PermissionError``). A file that is a mount point (a single file
     mounted into a container) cannot be replaced: ``OSError`` (``EBUSY``),
     file unchanged.

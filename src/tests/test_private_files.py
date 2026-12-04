@@ -41,6 +41,11 @@ def leftovers(folder) -> list[str]:
     return sorted(name for name in os.listdir(folder) if name.endswith(".tmp"))
 
 
+posix_only = pytest.mark.skipif(
+    os.name != "posix", reason="permissions and folder sync are POSIX only"
+)
+
+
 @pytest.fixture(autouse=True)
 def usual_umask():
     """New files would be 0644 without an explicit mode."""
@@ -70,6 +75,7 @@ def fail(exc: OSError):
 # ------------------------------------------------------------ owner only
 
 
+@posix_only
 def test_new_vault_files_are_owner_only(tmp_path):
     path = tmp_path / "vault.properties"
     vault = FsVault(str(path))
@@ -82,6 +88,7 @@ def test_new_vault_files_are_owner_only(tmp_path):
     assert mode_of(tmp_path / "vault_alice.properties") == 0o600
 
 
+@posix_only
 def test_new_workspace_registry_is_owner_only(registry_path):
     service = WorkspaceService()
     assert registry_path.read_text() == "{}"
@@ -90,6 +97,7 @@ def test_new_workspace_registry_is_owner_only(registry_path):
     assert mode_of(registry_path) == 0o600
 
 
+@posix_only
 def test_existing_wide_files_are_tightened_when_loaded(tmp_path, registry_path):
     vault_path = tmp_path / "vault.properties"
     vault_path.write_text("conn/pass=secret\n")
@@ -106,6 +114,7 @@ def test_existing_wide_files_are_tightened_when_loaded(tmp_path, registry_path):
     assert registry_path.read_text() == '{"alice": {}}'
 
 
+@posix_only
 def test_a_symlinked_vault_file_keeps_its_link(tmp_path):
     real = tmp_path / "data" / "vault.properties"
     real.parent.mkdir()
@@ -194,6 +203,7 @@ def fail_on_folders(error_number):
     return fsync
 
 
+@posix_only
 def test_a_failed_folder_sync_is_reported_and_kept_in_memory(tmp_path, registry_path):
     """After the rename the file holds the new content; a folder sync that
     fails with a storage error is reported, and memory keeps the change."""
@@ -211,6 +221,36 @@ def test_a_failed_folder_sync_is_reported_and_kept_in_memory(tmp_path, registry_
     assert WorkspaceService().workspaces == service.workspaces
 
 
+@posix_only
+@pytest.mark.parametrize("failing", ["open", "close"])
+def test_a_folder_that_cannot_be_opened_or_closed_is_reported(tmp_path, failing):
+    """Opening or closing the folder for its sync fails (for example out of
+    descriptors): reported after the rename, never taken as success."""
+    path = tmp_path / "vault.properties"
+    vault = FsVault(str(path))
+    real = getattr(os, failing)
+    folder = str(tmp_path)
+
+    def on_folder_only(target, *args, **kwargs):
+        is_folder = (
+            target == folder
+            if failing == "open"
+            else stat.S_ISDIR(os.fstat(target).st_mode)
+        )
+        if is_folder:
+            if failing == "close":
+                real(target)
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real(target, *args, **kwargs)
+
+    with mock.patch.object(os, failing, on_folder_only):
+        with pytest.raises(private_file.NotDurableError):
+            vault.storeSecret("conn/pass", "new")
+    assert vault.resolveSecret("conn/pass") == "new"
+    assert FsVault(str(path)).resolveSecret("conn/pass") == "new"
+
+
+@posix_only
 @pytest.mark.parametrize("error_number", [errno.EINVAL, errno.ENOTSUP])
 def test_an_unsupported_folder_sync_is_skipped(tmp_path, error_number):
     path = tmp_path / "vault.properties"
@@ -232,8 +272,8 @@ def test_a_long_file_name_still_fits_its_temporary_file(tmp_path):
 def test_without_posix_modes_files_are_still_written(tmp_path, monkeypatch):
     """Windows (Python 3.11, 3.12) has no ``os.fchmod`` or ``os.fchown``."""
     monkeypatch.setattr(private_file, "_POSIX_MODES", False)
-    monkeypatch.delattr(os, "fchmod")
-    monkeypatch.delattr(os, "fchown")
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    monkeypatch.delattr(os, "fchown", raising=False)
     path = tmp_path / "vault.properties"
     FsVault(str(path)).storeSecret("conn/pass", "secret")
     monkeypatch.undo()
@@ -241,7 +281,8 @@ def test_without_posix_modes_files_are_still_written(tmp_path, monkeypatch):
 
 
 not_root = pytest.mark.skipif(
-    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root may write anything"
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX only, and root may write anything",
 )
 
 
@@ -262,8 +303,8 @@ def test_a_read_only_file_is_not_replaced(tmp_path):
     assert leftovers(tmp_path) == []
 
 
-def owned_by(path, uid_offset):
-    """``os.stat`` that reports *path* as owned by another user."""
+def owned_by(path, uid_offset, gid_offset=None):
+    """``os.stat`` that reports *path* as owned by another user and group."""
     real_stat = os.stat
     target = os.path.realpath(path)
 
@@ -272,7 +313,7 @@ def owned_by(path, uid_offset):
         if os.fspath(p) == target:
             fields = list(result[:10])
             fields[4] += uid_offset  # st_uid
-            fields[5] += uid_offset  # st_gid
+            fields[5] += uid_offset if gid_offset is None else gid_offset
             return os.stat_result(fields)
         return result
 
@@ -294,6 +335,31 @@ def test_a_file_of_another_user_is_not_taken_over(tmp_path):
     assert leftovers(tmp_path) == []
 
 
+@not_root
+def test_a_file_whose_group_cannot_be_kept_is_not_replaced(tmp_path):
+    """The backend owns the file but is not in its group: refused, so the
+    file keeps its bytes and group."""
+    path = tmp_path / "vault.properties"
+    vault = FsVault(str(path))
+    vault.storeSecret("old", "kept")
+    before = path.read_bytes()
+    group = os.stat(path).st_gid
+
+    def refuse(fd, uid, gid):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    with mock.patch.object(os, "stat", owned_by(path, 0, 1)), mock.patch.object(
+        os, "fchown", refuse
+    ):
+        with pytest.raises(PermissionError):
+            vault.storeSecret("new", "lost")
+    assert path.read_bytes() == before
+    assert os.stat(path).st_gid == group
+    assert vault.listSecretPaths() == ["old"]
+    assert leftovers(tmp_path) == []
+
+
+@posix_only
 def test_a_replaced_file_keeps_its_owner_and_group(tmp_path):
     """A backend running as root writing a file owned by a host user hands
     the new file to that user, as the in-place write did."""
@@ -458,6 +524,7 @@ def test_many_concurrent_registry_writes(registry_path):
     assert leftovers(registry_path.parent) == []
 
 
+@posix_only
 def test_private_file_helper_creates_owner_only_files(tmp_path):
     path = tmp_path / "new.json"
     private_file.write_private_file(str(path), b"{}")
