@@ -276,6 +276,7 @@ def test_an_interrupted_folder_sync_closes_the_folder(tmp_path):
     assert len(closed) == 1
 
 
+@posix_only
 def test_a_storage_error_of_fchown_is_not_a_permission_error(tmp_path):
     path = tmp_path / "vault.properties"
     vault = FsVault(str(path))
@@ -302,6 +303,7 @@ def test_an_unsupported_folder_sync_is_skipped(tmp_path, error_number):
     assert FsVault(str(path)).resolveSecret("conn/pass") == "new"
 
 
+@posix_only
 def test_a_long_file_name_still_fits_its_temporary_file(tmp_path):
     """The temporary name does not grow with the file name, so a vault whose
     name is at the file system's limit (255 bytes) can still be written."""
