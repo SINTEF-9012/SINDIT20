@@ -7,7 +7,11 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.initialize_kg_connectors import sindit_kg_connector
-from sindit.initialize_vault import get_vault_for_username
+from sindit.initialize_vault import (
+    UnresolvedSecret,
+    require_vault_owner,
+    resolve_user_secret,
+)
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.util.log import logger
@@ -54,7 +58,12 @@ def update_property_node(
 
     Returns:
         The property instance
+
+    Raises:
+        VaultOwnerRequired: if ``username`` (the node's owner, whose vault
+            holds its connection's secrets) is missing.
     """
+    require_vault_owner(username)
     if async_start:
         return _update_property_async(node, replace, username)
     else:
@@ -234,18 +243,13 @@ def create_connector(node: Connection, username: str | None = None) -> Connector
 
     if node is not None:
         node_uri = str(node.uri)
-        _vault = get_vault_for_username(username)
-        try:
-            password = _vault.resolveSecret(node.passwordPath)
-        except Exception:
-            # logger.debug(f"Error getting password for {node_uri}: {e}")
-            pass
-
-        try:
-            token = _vault.resolveSecret(node.tokenPath)
-        except Exception:
-            # logger.debug(f"Error getting token for {node_uri}: {e}")
-            pass
+        # Only the owner's vault, never the global one (BE-06). A path that is
+        # set but not in that vault raises UnresolvedSecret, so the connector
+        # is not created and does not connect without its secret. A connector
+        # this would replace keeps running unchanged (with the secret it was
+        # built with); its teardown waits for workspace isolation (B2.2).
+        password = resolve_user_secret(username, node.passwordPath)
+        token = resolve_user_secret(username, node.tokenPath)
 
         connector = connector_factory.create(
             key=str(node.type).lower(),
@@ -295,8 +299,15 @@ def update_connection_node(
         async_start: If True, start the connector in a background thread
 
     Returns:
-        The connector instance (may not be started yet if async_start=True)
+        The connector instance (may not be started yet if async_start=True),
+        or None if it could not be created (for example, a secret path that is
+        not in the owner's vault)
+
+    Raises:
+        VaultOwnerRequired: if ``username`` (the node's owner, whose vault
+            holds its secrets) is missing.
     """
+    require_vault_owner(username)
     try:
         node_uri = str(node.uri)
 
@@ -332,6 +343,13 @@ def update_connection_node(
                 _start_connector_sync(connector, node)
 
             return connector
+    except UnresolvedSecret as e:
+        # Nothing was built and nothing written: a connector this would
+        # replace keeps running (decision 21), and the node is not saved
+        # through the shared KG connector, whose graph may have changed
+        # since the node was loaded.
+        logger.error(f"Connection {node.uri} not created: {e}")
+        return None
     except Exception as e:
         logger.error(f"Error updating connection node {node.uri}: {e}")
 
@@ -441,14 +459,26 @@ def initialize_connections_and_properties(
         async_start: If True, start connections and properties asynchronously
         username: The username to scope vault lookups
     """
+    require_vault_owner(username)
     # First initialize all connections
+    not_built = set()
     for node in _iter_nodes_by_class(Connection.CLASS_URI, batch_size):
-        update_connection_node(
+        connector = update_connection_node(
             node, replace=replace, async_start=async_start, username=username
         )
+        if connector is None:
+            not_built.add(str(node.uri))
 
-    # Then initialize all properties
+    # Then initialize all properties, except those of connections that were
+    # not built now: replacing such a property would detach it from the
+    # connector still running, and detaching an S3 property deletes its object.
     for node in _iter_nodes_by_class(AbstractAssetProperty.CLASS_URI, batch_size):
+        connection = getattr(node, "propertyConnection", None)
+        if connection is not None and str(connection.uri) in not_built:
+            logger.info(
+                f"Property {node.uri} not refreshed: its connection was not built"
+            )
+            continue
         update_property_node(
             node, replace=replace, async_start=async_start, username=username
         )

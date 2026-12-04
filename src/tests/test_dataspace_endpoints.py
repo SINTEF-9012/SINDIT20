@@ -7,7 +7,10 @@ Before this fix:
   workspace graph;
 - the callback ``GET /dataspace/node`` served any node of that workspace at a
   caller-chosen depth, published or not, and switched the shared graph;
-- ``GET /dataspace/catalog`` returned the callback key (``authCode``).
+- ``GET /dataspace/catalog`` returned the callback key (``authCode``);
+- test, publish, sync and catalog rebuilt a missing connector without a
+  username, so its key paths were resolved in the global vault, which holds
+  server secrets such as the token signing key (BE-06).
 
 The routes are tested over HTTP without GraphDB, as in test_metamodel_auth.py:
 the API modules are imported against a stand-in
@@ -50,6 +53,8 @@ _FRESH = (
     "sindit.api.api",
     "sindit.api.authentication_endpoints",
     "sindit.api.dataspace_endpoints",
+    "sindit.api.kg_endpoints",
+    "sindit.connectors.setup_connectors",
     "sindit.dataspace.setup_dataspace",
     "sindit.initialize_authentication",
     "sindit.initialize_kg_connectors",
@@ -82,15 +87,20 @@ class InMemoryKGService:
 
 
 class FakeEDC:
-    """In-memory EDC Management API shared by every connector."""
+    """In-memory EDC Management API shared by every connector. ``keys`` has
+    the management key of every client built, ``health_checks`` counts calls
+    to the EDC's health endpoint."""
 
     assets: dict = {}
     deleted: list = []
+    keys: list = []
+    health_checks: list = []
 
     def __init__(self, endpoint=None, auth_type=None, auth_key=None, **_):
-        pass
+        FakeEDC.keys.append(auth_key)
 
     def health_check(self):
+        FakeEDC.health_checks.append(True)
         return True
 
     def create_policy_definition(self, payload):
@@ -148,8 +158,11 @@ def api(tmp_path_factory):
             from sindit.api.api import app
             import sindit.api.authentication_endpoints as auth_endpoints
             import sindit.api.dataspace_endpoints as ds_endpoints
+            import sindit.api.kg_endpoints  # noqa: F401 - POST /kg/connection
+            import sindit.connectors.setup_connectors as setup_connectors
             import sindit.dataspace.setup_dataspace as setup_dataspace
             from sindit.initialize_authentication import workspaceService
+            import sindit.initialize_vault as initialize_vault
             from sindit.initialize_vault import vault_service
             from sindit.authentication.models import User
 
@@ -173,6 +186,7 @@ def api(tmp_path_factory):
                 auth_endpoints=auth_endpoints,
                 ds_endpoints=ds_endpoints,
                 setup_dataspace=setup_dataspace,
+                setup_connectors=setup_connectors,
                 client=client,
                 kg=stand_in.sindit_kg_connector,
                 kg_service=stand_in.sindit_kg_connector._SINDITKGConnector__kg_service,
@@ -181,6 +195,8 @@ def api(tmp_path_factory):
                 tokens=tokens,
                 workspaces=workspaces,
                 callback_keys=callback_keys,
+                vault=initialize_vault,
+                user_vault=vault_service.get_vault,
             )
         finally:
             for name in _FRESH:
@@ -208,6 +224,8 @@ def fresh(api):
         api.loaded.clear()
         FakeEDC.assets.clear()
         FakeEDC.deleted.clear()
+        FakeEDC.keys.clear()
+        FakeEDC.health_checks.clear()
         api.app.dependency_overrides.clear()
 
     reset()
@@ -548,3 +566,191 @@ def test_delete_does_not_delete_edc_offers(published):
     assert FakeEDC.deleted == []
     assert FakeEDC.assets == offers
     assert not any(k.endswith(f"::{api.dataspace_uri}") for k in api.registry)
+
+
+# ------------------------------------------------------------------- BE-06
+
+# A path that exists only in the global vault: the in-memory auth service
+# keeps its signing key there under this name.
+GLOBAL_ONLY_PATH = "SECRET_KEY"
+MANAGEMENT_KEY_PATH = "dataspace/management-key"
+
+# The routes that rebuild a dataspace's connector when it is not running.
+REBUILDING_ROUTES = [
+    ("POST", "/dataspace/test_connection", None, 200),
+    ("POST", "/dataspace/publish", {"node_uris": [PUBLISHED]}, 200),
+    ("POST", "/dataspace/sync", None, 400),
+    ("GET", "/dataspace/catalog", None, 400),
+]
+
+
+def _not_running_dataspace(api, key_path):
+    """Alice's dataspace with its management key at ``key_path``, stored but
+    not running although her workspace counts as loaded (as after a start
+    that failed), so the next route rebuilds its connector."""
+    dataspace_uri = EX + "not-running"
+    _in_graph(api, api.workspaces["alice"]).save_node(
+        DataspaceManagement(
+            **_dataspace_body(
+                dataspace_uri,
+                authenticationKeyPath=key_path,
+                sinditWorkspaceUri=api.workspaces["alice"],
+            )
+        )
+    )
+    api.loaded.add(api.workspaces["alice"])
+    return dataspace_uri
+
+
+@pytest.fixture
+def server_secret(fresh):
+    """A server secret in the global vault only."""
+    value = secrets.token_hex(16)
+    fresh.vault.secret_vault.storeSecret(GLOBAL_ONLY_PATH, value)
+    assert fresh.user_vault("alice").resolveSecret(GLOBAL_ONLY_PATH) is None
+    yield value
+    fresh.vault.secret_vault.deleteSecret(GLOBAL_ONLY_PATH)
+
+
+@pytest.mark.parametrize(
+    "method,path,body,status", REBUILDING_ROUTES, ids=[r[1] for r in REBUILDING_ROUTES]
+)
+def test_rebuild_does_not_resolve_a_global_vault_path(
+    fresh, server_secret, method, path, body, status
+):
+    api = fresh
+    dataspace_uri = _not_running_dataspace(api, GLOBAL_ONLY_PATH)
+
+    response = api.client.request(
+        method,
+        path,
+        params={"uri": dataspace_uri},
+        json=body,
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == status, response.text
+    assert server_secret not in response.text
+    # Nothing was built for the EDC, so nothing was sent to it.
+    assert FakeEDC.keys == []
+    assert FakeEDC.health_checks == []
+    assert FakeEDC.assets == {}
+    assert not any(k.endswith(f"::{dataspace_uri}") for k in api.registry)
+
+
+def test_test_connection_reports_the_unresolved_key(fresh, server_secret):
+    api = fresh
+    dataspace_uri = _not_running_dataspace(api, GLOBAL_ONLY_PATH)
+    response = api.client.post(
+        "/dataspace/test_connection",
+        params={"uri": dataspace_uri},
+        headers=_auth(api, "alice"),
+    )
+    assert response.json() == {"healthy": False, "reason": "connector not started"}
+
+
+def test_rebuild_resolves_the_owners_key(fresh):
+    api = fresh
+    key = secrets.token_hex(16)
+    api.user_vault("alice").storeSecret(MANAGEMENT_KEY_PATH, key)
+    dataspace_uri = _not_running_dataspace(api, MANAGEMENT_KEY_PATH)
+    try:
+        response = api.client.post(
+            "/dataspace/test_connection",
+            params={"uri": dataspace_uri},
+            headers=_auth(api, "alice"),
+        )
+    finally:
+        api.user_vault("alice").deleteSecret(MANAGEMENT_KEY_PATH)
+    assert response.json() == {"healthy": True}
+    assert FakeEDC.keys == [key]
+
+
+def test_rebuild_does_not_resolve_another_users_path(fresh):
+    api = fresh
+    api.user_vault("bob").storeSecret(MANAGEMENT_KEY_PATH, secrets.token_hex(16))
+    dataspace_uri = _not_running_dataspace(api, MANAGEMENT_KEY_PATH)
+    try:
+        response = api.client.post(
+            "/dataspace/test_connection",
+            params={"uri": dataspace_uri},
+            headers=_auth(api, "alice"),
+        )
+    finally:
+        api.user_vault("bob").deleteSecret(MANAGEMENT_KEY_PATH)
+    assert response.json()["healthy"] is False
+    assert FakeEDC.keys == []
+
+
+@pytest.mark.parametrize("username", [None, "", "  "])
+def test_rebuild_without_username_raises(fresh, server_secret, username):
+    api = fresh
+    dataspace_uri = _not_running_dataspace(api, GLOBAL_ONLY_PATH)
+    node = _in_graph(api, api.workspaces["alice"]).get_dataspace_node_by_uri(
+        dataspace_uri
+    )
+
+    with pytest.raises(api.vault.VaultOwnerRequired):
+        api.setup_dataspace.update_dataspace_node(
+            node, replace=False, username=username
+        )
+    with pytest.raises(api.vault.VaultOwnerRequired):
+        api.setup_dataspace.load_dataspaces_for_current_graph(
+            force=True, username=username, workspace_uri=api.workspaces["alice"]
+        )
+    with pytest.raises(api.vault.VaultOwnerRequired):
+        api.vault.get_vault_for_username(username)
+
+    assert FakeEDC.keys == []
+    assert FakeEDC.health_checks == []
+
+
+def test_a_healthy_dataspace_becomes_inactive_when_its_key_is_gone(fresh):
+    api = fresh
+    dataspace_uri = EX + "was-healthy"
+    alice = api.user_vault("alice")
+    alice.storeSecret(MANAGEMENT_KEY_PATH, secrets.token_hex(16))
+    _create_dataspace(
+        api, "alice", dataspace_uri, authenticationKeyPath=MANAGEMENT_KEY_PATH
+    )
+    kg = _in_graph(api, api.workspaces["alice"])
+    assert str(kg.get_dataspace_node_by_uri(dataspace_uri).isActive) == "True"
+
+    alice.deleteSecret(MANAGEMENT_KEY_PATH)
+    _create_dataspace(
+        api, "alice", dataspace_uri, authenticationKeyPath=MANAGEMENT_KEY_PATH
+    )
+
+    assert str(kg.get_dataspace_node_by_uri(dataspace_uri).isActive) == "False"
+    assert not any(k.endswith(f"::{dataspace_uri}") for k in api.registry)
+    response = api.client.post(
+        "/dataspace/test_connection",
+        params={"uri": dataspace_uri},
+        headers=_auth(api, "alice"),
+    )
+    assert response.json() == {"healthy": False, "reason": "connector not started"}
+
+
+def test_connection_route_does_not_report_starting_without_its_secret(
+    fresh, server_secret
+):
+    api = fresh
+    uri = EX + "connection"
+    try:
+        response = api.client.post(
+            "/kg/connection",
+            json={
+                "uri": uri,
+                "type": "mqtt",
+                "host": "broker.invalid",
+                "port": 1883,
+                "passwordPath": GLOBAL_ONLY_PATH,
+            },
+            headers=_auth(api, "alice"),
+        )
+        registered = uri in api.setup_connectors.connections
+    finally:
+        api.setup_connectors.connections.pop(uri, None)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"result": True}
+    assert not registered
