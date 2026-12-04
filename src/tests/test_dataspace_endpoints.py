@@ -19,18 +19,21 @@ with temporary user, workspace and vault files.
 
 import importlib
 import json
+import logging
 import secrets
 import sys
 import types
 from pathlib import Path
 
 import pytest
+from fastapi import Depends
 from fastapi.testclient import TestClient
 from passlib.context import CryptContext
 from rdflib import Dataset
 
 import sindit.dataspace.connector_dataspace as connector_dataspace
 import sindit.knowledge_graph.kg_connector as kg_connector_module
+from sindit.dataspace.edc_client import EDCManagementClient, EDCManagementClientError
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.graph_model import AbstractAsset, AbstractAssetProperty
@@ -59,9 +62,15 @@ class InMemoryKGService:
     dataset, so named graphs (workspaces) are kept apart as in GraphDB."""
 
     def __init__(self):
+        self.reset()
+        self.failure = None
+
+    def reset(self):
         self.dataset = Dataset(default_union=True)
 
     def graph_query(self, query, accept):
+        if self.failure:
+            raise self.failure
         result = self.dataset.query(query)
         if result.type == "CONSTRUCT":
             return result.graph.serialize(format="turtle")
@@ -134,7 +143,8 @@ def api(tmp_path_factory):
         sys.modules["sindit.initialize_kg_connectors"] = stand_in
         try:
             from sindit.api.api import app
-            import sindit.api.dataspace_endpoints  # noqa: F401  (registers routes)
+            import sindit.api.authentication_endpoints as auth_endpoints
+            import sindit.api.dataspace_endpoints as ds_endpoints
             import sindit.dataspace.setup_dataspace as setup_dataspace
             from sindit.initialize_authentication import workspaceService
             from sindit.initialize_vault import vault_service
@@ -156,8 +166,13 @@ def api(tmp_path_factory):
                 )
 
             yield types.SimpleNamespace(
+                app=app,
+                auth_endpoints=auth_endpoints,
+                ds_endpoints=ds_endpoints,
+                setup_dataspace=setup_dataspace,
                 client=client,
                 kg=stand_in.sindit_kg_connector,
+                kg_service=stand_in.sindit_kg_connector._SINDITKGConnector__kg_service,
                 registry=setup_dataspace.dataspace_connectors,
                 loaded=setup_dataspace._initialized_workspaces,
                 tokens=tokens,
@@ -180,14 +195,20 @@ def api(tmp_path_factory):
 
 @pytest.fixture
 def fresh(api):
-    """Each test starts with no running connectors and an empty EDC."""
-    api.registry.clear()
-    api.loaded.clear()
-    FakeEDC.assets.clear()
+    """Each test starts with an empty knowledge graph, no running connectors
+    and an empty EDC."""
+
+    def reset():
+        api.kg_service.reset()
+        api.kg_service.failure = None
+        api.registry.clear()
+        api.loaded.clear()
+        FakeEDC.assets.clear()
+        api.app.dependency_overrides.clear()
+
+    reset()
     yield api
-    api.registry.clear()
-    api.loaded.clear()
-    FakeEDC.assets.clear()
+    reset()
 
 
 def _auth(api, user):
@@ -195,9 +216,7 @@ def _auth(api, user):
 
 
 def _in_graph(api, graph_uri):
-    kg = SINDITKGConnector(api.kg._SINDITKGConnector__kg_service)
-    kg.set_graph_uri(graph_uri)
-    return kg
+    return api.kg.for_graph(graph_uri)
 
 
 def _dataspace_body(uri, **extra):
@@ -314,6 +333,62 @@ def test_stored_foreign_workspace_uri_is_not_used(fresh):
     _assert_bound_to_alice(api, dataspace_uri)
 
 
+def _shared_graph_moves_to_bob_after_login(api):
+    """Simulate Bob's request switching the shared graph between Alice's
+    login dependency and her route handler."""
+    real = api.ds_endpoints._load_dataspaces
+
+    def switched(
+        current_user=Depends(api.auth_endpoints.get_current_active_user),
+    ):
+        workspace = real(current_user)
+        api.kg.set_graph_uri(api.workspaces["bob"])
+        return workspace
+
+    api.app.dependency_overrides[real] = switched
+
+
+def test_management_writes_the_callers_graph_whatever_the_shared_graph(fresh):
+    api = fresh
+    dataspace_uri = EX + "same-uri"
+    bob_kg = _in_graph(api, api.workspaces["bob"])
+    bob_kg.save_node(
+        DataspaceManagement(
+            **_dataspace_body(dataspace_uri, dataspaceDescription="bob's")
+        )
+    )
+    _shared_graph_moves_to_bob_after_login(api)
+
+    _create_dataspace(api, "alice", dataspace_uri, dataspaceDescription="alice's")
+
+    bob_node = bob_kg.get_dataspace_node_by_uri(dataspace_uri)
+    assert str(bob_node.dataspaceDescription) == "bob's"
+    alice_node = _in_graph(api, api.workspaces["alice"]).get_dataspace_node_by_uri(
+        dataspace_uri
+    )
+    assert str(alice_node.dataspaceDescription) == "alice's"
+    _assert_bound_to_alice(api, dataspace_uri)
+
+
+def test_loading_reads_the_given_workspace_whatever_the_shared_graph(fresh):
+    api = fresh
+    for user in USERS:
+        _in_graph(api, api.workspaces[user]).save_node(
+            DataspaceManagement(**_dataspace_body(EX + f"{user}-dataspace"))
+        )
+    api.kg.set_graph_uri(api.workspaces["bob"])
+
+    api.setup_dataspace.load_dataspaces_for_current_graph(
+        force=True, username="alice", workspace_uri=api.workspaces["alice"]
+    )
+
+    assert list(api.registry) == [f"{api.workspaces['alice']}::{EX}alice-dataspace"]
+    connector = api.registry[f"{api.workspaces['alice']}::{EX}alice-dataspace"]
+    # Its sync and status writes go to Alice's graph too.
+    assert connector.kg_connector.get_graph_uri() == api.workspaces["alice"]
+    assert api.kg.get_graph_uri() == api.workspaces["bob"]
+
+
 # ------------------------------------------------------------------- BE-05
 
 
@@ -357,6 +432,25 @@ def test_callback_ignores_a_depth_parameter(published):
     assert "child-only-at-depth-2" not in deep.text
 
 
+def test_callback_rejects_a_listed_node_that_no_longer_exists(published):
+    api = published
+    # Only the node's own triples: the published list still names it.
+    graph = api.workspaces["alice"]
+    api.kg_service.dataset.update(
+        f"DELETE WHERE {{ GRAPH <{graph}> {{ <{PUBLISHED}> ?p ?o }} }}"
+    )
+    response = _callback(api, api.dataspace_uri, PUBLISHED, api.callback_keys["alice"])
+    assert response.status_code == 404
+
+
+def test_callback_reports_a_failed_kg_query_without_detail(published):
+    api = published
+    api.kg_service.failure = RuntimeError("internal graphdb detail")
+    response = _callback(api, api.dataspace_uri, PUBLISHED, api.callback_keys["alice"])
+    assert response.status_code == 503
+    assert "internal graphdb detail" not in response.text
+
+
 def test_callback_still_requires_the_key(published):
     api = published
     response = _callback(api, api.dataspace_uri, PUBLISHED, "wrong-key")
@@ -394,3 +488,41 @@ def test_catalog_contains_no_callback_key(published):
         a["dataAddress"].get("authCode") == api.callback_keys["alice"]
         for a in FakeEDC.assets.values()
     )
+
+
+def test_catalog_hides_prefixed_and_expanded_credential_fields(published):
+    api = published
+    key = api.callback_keys["alice"]
+    (asset,) = FakeEDC.assets.values()
+    data_address = asset["dataAddress"]
+    data_address["edc:authCode"] = key
+    data_address["https://w3id.org/edc/v0.0.1/ns/authCode"] = key
+    data_address["edc:secretName"] = key
+    response = api.client.get(
+        "/dataspace/catalog",
+        params={"uri": api.dataspace_uri},
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200
+    assert key not in response.text
+    (returned,) = response.json()
+    assert returned["dataAddress"]["baseUrl"] == data_address["baseUrl"]
+
+
+def test_edc_errors_neither_raise_nor_log_the_response_body(caplog):
+    key = secrets.token_hex(16)
+    client = EDCManagementClient(endpoint="http://edc.invalid/management")
+    echoed = types.SimpleNamespace(
+        status_code=500,
+        reason="Server Error",
+        text=json.dumps({"dataAddress": {"authCode": key}}),
+    )
+    client._client = types.SimpleNamespace(post=lambda *a, **k: echoed)
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(EDCManagementClientError) as raised:
+            client.list_assets()
+
+    assert "500" in str(raised.value)
+    assert key not in str(raised.value)
+    assert key not in caplog.text

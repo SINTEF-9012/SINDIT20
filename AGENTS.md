@@ -178,7 +178,10 @@ All endpoints require OAuth2 authentication token.
 
 **Workspace (`/workspace/*`):** Multi-tenant workspace management
 **Vault (`/vault/*`):** Secret management
-**Dataspace (`/dataspace/*`):** Data sharing configuration
+**Dataspace (`/dataspace/*`):** Data sharing configuration (EDC)
+- A dataspace belongs to the caller's current workspace: `POST /dataspace/management` stores that workspace in `sinditWorkspaceUri` and ignores a client value. The dataspace routes read and write that workspace's graph (`SINDITKGConnector.for_graph`), as do the dataspace connectors.
+- `GET /dataspace/node` is the EDC data-plane callback. It needs no user token, only the dataspace's callback key (`X-Api-Key`, from the owner's vault at `sinditCallbackKeyPath`). It serves only nodes in the dataspace's published list (`dataspaceAssets`, managed by `POST`/`DELETE /dataspace/publish`) at depth 1, and returns 404 for anything else. `depth` is deprecated and ignored.
+- `GET /dataspace/catalog` returns the dataspace's EDC assets without callback-key fields (`authCode`, `authKey`). EDC error bodies are neither logged nor returned.
 
 ## Development Guidelines
 

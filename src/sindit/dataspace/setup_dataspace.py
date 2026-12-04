@@ -99,7 +99,9 @@ def _build_connector_from_node(
         sindit_workspace_uri=workspace_uri,
         sindit_callback_key=callback_key,
         uri=str(node.uri),
-        kg_connector=sindit_kg_connector,
+        # Bound to its own workspace: its sync and status writes must not
+        # follow the graph of whatever request ran last (BE-01).
+        kg_connector=sindit_kg_connector.for_graph(workspace_uri),
     )
 
 
@@ -188,10 +190,15 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
 
 
 def load_dataspaces_for_current_graph(
-    force: bool = False, username: str | None = None
+    force: bool = False,
+    username: str | None = None,
+    workspace_uri: str | None = None,
 ) -> None:
-    """Load and (re)start all ``DataspaceManagement`` nodes from the currently
-    active named graph (i.e. the caller's workspace).
+    """Load and (re)start all ``DataspaceManagement`` nodes of a workspace.
+
+    ``workspace_uri`` is the caller's workspace graph; pass it, so that the
+    nodes are read from that graph whatever graph the shared KG connector is
+    set to. Without it the shared connector's current graph is used.
 
     Skips the KG round-trip if this workspace has already been loaded, unless
     ``force=True`` (used after ``POST /dataspace/management`` to pick up a
@@ -200,13 +207,16 @@ def load_dataspaces_for_current_graph(
     Safe to call on every authenticated request — the ``_initialized_workspaces``
     guard makes subsequent calls for the same workspace a cheap set-lookup.
     """
-    current_graph = sindit_kg_connector.get_graph_uri()
+    workspace_kg = sindit_kg_connector.for_graph(
+        workspace_uri or sindit_kg_connector.get_graph_uri()
+    )
+    current_graph = workspace_kg.get_graph_uri()
     with _lock:
         if not force and current_graph in _initialized_workspaces:
             return
 
     try:
-        nodes = sindit_kg_connector.get_all_dataspace_nodes(skip=0, limit=1000) or []
+        nodes = workspace_kg.get_all_dataspace_nodes(skip=0, limit=1000) or []
     except Exception as e:  # noqa: BLE001
         logger.error("Failed to load dataspace nodes for current graph: %s", e)
         nodes = []
