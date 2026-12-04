@@ -15,9 +15,11 @@ from unittest.mock import MagicMock
 import pytest
 from passlib.context import CryptContext
 
+from hvac.exceptions import InvalidPath
 from sindit.authentication.in_memory import (
     SECRET_KEY_VAULT_PATH,
     InMemoryAuthService,
+    SigningKeyError,
 )
 from sindit.common.vault.vault import FsVault
 
@@ -117,19 +119,45 @@ def test_missing_or_empty_stored_key_is_replaced(auth_env, stored):
     assert len(service.SECRET_KEY) >= 32
 
 
-def test_unreadable_vault_generates_a_key_and_logs_no_secret(auth_env, caplog):
-    caplog.set_level(logging.DEBUG, logger="sindit")
+def test_missing_path_in_hashicorp_vault_generates_and_stores_a_key(auth_env):
     vault = MagicMock()
-    # Missing paths in HashiCorp Vault raise instead of returning None.
-    vault.resolveSecret.side_effect = RuntimeError("detail that must not be logged")
+    # HashiCorp Vault raises for a path that does not exist.
+    vault.resolveSecret.side_effect = InvalidPath("no secret at this path")
     vault.storeSecret.return_value = True
 
     service = InMemoryAuthService(vault=vault)
 
     vault.storeSecret.assert_called_once()
-    leaks = _log_records_containing(caplog, service.SECRET_KEY)
+    _, value = vault.storeSecret.call_args.args
+    same = value == service.SECRET_KEY
+    assert same, "the stored key differs from the key in use"
+
+
+def test_vault_read_error_stops_startup_without_writing(auth_env, caplog):
+    caplog.set_level(logging.DEBUG, logger="sindit")
+    vault = MagicMock()
+    vault.resolveSecret.side_effect = TimeoutError("detail that must not be logged")
+
+    with pytest.raises(SigningKeyError) as raised:
+        InMemoryAuthService(vault=vault)
+
+    vault.storeSecret.assert_not_called()
+    message = str(raised.value)
+    assert "TimeoutError" in message
+    detail_shown = "detail that must not be logged" in message + caplog.text
+    assert not detail_shown, "the vault error message was shown"
+    assert raised.value.__cause__ is None
+
+
+def test_key_that_cannot_be_stored_stops_startup(auth_env, caplog):
+    caplog.set_level(logging.DEBUG, logger="sindit")
+    vault = MagicMock()
+    vault.resolveSecret.return_value = None
+    vault.storeSecret.return_value = False
+
+    with pytest.raises(SigningKeyError):
+        InMemoryAuthService(vault=vault)
+
+    _, value = vault.storeSecret.call_args.args
+    leaks = _log_records_containing(caplog, value)
     assert leaks == 0, "the generated signing key appeared in the log"
-    detail_logged = "detail that must not be logged" in caplog.text
-    assert not detail_logged, "the vault error message was logged"
-    error_type_logged = "RuntimeError" in caplog.text
-    assert error_type_logged, "the vault error type was not logged"

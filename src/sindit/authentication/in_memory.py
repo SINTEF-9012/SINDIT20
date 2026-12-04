@@ -11,6 +11,7 @@ import jwt
 import os
 from passlib.context import CryptContext
 from jwt.exceptions import InvalidTokenError
+from hvac.exceptions import InvalidPath
 from fastapi import HTTPException, status
 import json
 
@@ -19,21 +20,36 @@ import json
 SECRET_KEY_VAULT_PATH = "SECRET_KEY"
 
 
+class SigningKeyError(RuntimeError):
+    """The token signing key could not be read from or stored in the vault."""
+
+
+def _read_stored_signing_key(vault: Vault) -> str | None:
+    """Return the stored key, or None if the vault confirms there is none.
+
+    Any other read error stops startup: generating a key then could overwrite
+    a valid stored key and invalidate every issued token.
+    """
+    try:
+        return vault.resolveSecret(SECRET_KEY_VAULT_PATH)
+    except InvalidPath:
+        # HashiCorp Vault raises this for a path that does not exist.
+        return None
+    except Exception as e:  # noqa: BLE001 - vault implementations raise various
+        # Only the error type: the message is not ours to log.
+        raise SigningKeyError(
+            "Could not read the token signing key from the vault "
+            f"({type(e).__name__}). Set SECRET_KEY or make the vault readable."
+        ) from None
+
+
 def load_or_create_signing_key(vault: Vault) -> str:
     """Return the signing key stored in *vault*, or generate and store one.
 
     Used when ``SECRET_KEY`` is not set, so that tokens stay valid across
     restarts. The key itself is never logged.
     """
-    try:
-        stored_key = vault.resolveSecret(SECRET_KEY_VAULT_PATH)
-    except Exception as e:  # noqa: BLE001 - vault implementations raise various
-        # Only the error type: the message is not ours to log.
-        logger.info(
-            "No token signing key could be read from the vault (%s)",
-            type(e).__name__,
-        )
-        stored_key = None
+    stored_key = _read_stored_signing_key(vault)
     if stored_key:
         logger.info(
             "SECRET_KEY not set; using the token signing key stored in the vault, "
@@ -44,16 +60,16 @@ def load_or_create_signing_key(vault: Vault) -> str:
 
     key = base64.urlsafe_b64encode(os.urandom(32)).decode("utf-8")
     if vault.storeSecret(SECRET_KEY_VAULT_PATH, key) is False:
-        logger.warning(
-            "SECRET_KEY not set; generated a token signing key but could not store "
-            "it in the vault, so tokens will not survive a restart"
+        # Tokens signed with an unsaved key would stop working after a restart.
+        raise SigningKeyError(
+            "Could not store the generated token signing key in the vault. "
+            "Set SECRET_KEY or make the vault writable."
         )
-    else:
-        logger.warning(
-            "SECRET_KEY not set; generated a token signing key and stored it in "
-            "the vault, path: %s. Set SECRET_KEY to manage the key yourself",
-            SECRET_KEY_VAULT_PATH,
-        )
+    logger.warning(
+        "SECRET_KEY not set; generated a token signing key and stored it in "
+        "the vault, path: %s. Set SECRET_KEY to manage the key yourself",
+        SECRET_KEY_VAULT_PATH,
+    )
     return key
 
 
