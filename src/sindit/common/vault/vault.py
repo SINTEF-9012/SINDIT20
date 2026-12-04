@@ -1,11 +1,13 @@
+import io
 import os
 import threading
 import unicodedata
 from urllib.parse import unquote
 
 import hvac
-from jproperties import Properties
+from jproperties import Properties, PropertyError
 from sindit.util.log import logger
+from sindit.util.private_file import read_private_file, write_private_file
 
 
 class InvalidSecretPath(ValueError):
@@ -72,6 +74,23 @@ def check_vault_owner(username) -> str:
     return username
 
 
+class VaultFileError(RuntimeError):
+    """A file vault exists but cannot be read or parsed.
+
+    Raised when the vault is opened, instead of starting with an empty vault
+    whose next save would overwrite every stored secret (BE-28). The message
+    names the file and the kind of error, never its content."""
+
+    def __init__(self, path: str, error: BaseException):
+        where = getattr(error, "line_number", None)
+        detail = type(error).__name__ + (f" at line {where}" if where else "")
+        super().__init__(
+            f"The vault file {path} cannot be read ({detail}). It was left "
+            "unchanged: repair it or restore it from a backup, then restart."
+        )
+        self.path = path
+
+
 class Vault:
     """
     Interface for a vault service
@@ -119,22 +138,47 @@ class FsVault(Vault):
     HashiCorp Vault. Reading and deleting look the key up literally, so
     secrets stored before the path rules stay reachable; keys are never
     turned into file paths.
+
+    The file is replaced atomically on every change and is readable by its
+    owner only (mode 0600); a wider mode is tightened when the file is
+    opened. A file that cannot be read or parsed raises
+    :class:`VaultFileError` instead of being treated as empty. A change
+    that cannot be saved is undone in memory as well.
     """
 
     def __init__(self, vaultPath):
         self.vaultPath = vaultPath
         configs = Properties()
         try:
-            with open(vaultPath, "rb") as f:
-                configs.load(f, "utf-8")
+            content = read_private_file(vaultPath)
         except FileNotFoundError:
-            with open(vaultPath, "wb") as f:
-                pass  # Create an empty file
+            write_private_file(vaultPath, b"")  # Create an empty file
+            content = b""
+        except OSError as exc:
+            raise VaultFileError(vaultPath, exc) from None
+        try:
+            configs.load(content, "utf-8")
+        except (UnicodeError, PropertyError, EOFError, ValueError) as exc:
+            raise VaultFileError(vaultPath, exc) from None
         self.configs = configs
         # Routes read and change the vault from different threads (the
         # listing route runs in FastAPI's thread pool): one lock for all.
         self._lock = threading.Lock()
         logger.info(f"Loaded vault from {vaultPath}")
+
+    def _save(self) -> None:
+        """Write the vault file atomically, owner-only (BE-28, BE-30)."""
+        out = io.BytesIO()
+        self.configs.store(out, encoding="utf-8")
+        write_private_file(self.vaultPath, out.getvalue())
+
+    def _restore(self, secretPath, previous) -> None:
+        """Undo a change that could not be saved."""
+        if previous is None:
+            if secretPath in self.configs:
+                del self.configs[secretPath]
+        else:
+            self.configs[secretPath] = (previous.data, previous.meta)
 
     def resolveSecret(self, secretPath) -> str:
         with self._lock:
@@ -144,16 +188,24 @@ class FsVault(Vault):
     def storeSecret(self, secretPath, secretValue) -> bool:
         check_secret_path(secretPath)
         with self._lock:
+            previous = self.configs.get(secretPath)
             self.configs[secretPath] = secretValue
-            with open(self.vaultPath, "wb") as f:
-                self.configs.store(f, encoding="utf-8")
+            try:
+                self._save()
+            except BaseException:
+                self._restore(secretPath, previous)
+                raise
         return True
 
     def deleteSecret(self, secretPath) -> bool:
         with self._lock:
+            previous = self.configs[secretPath]
             del self.configs[secretPath]
-            with open(self.vaultPath, "wb") as f:
-                self.configs.store(f, encoding="utf-8")
+            try:
+                self._save()
+            except BaseException:
+                self._restore(secretPath, previous)
+                raise
         return True
 
     def listSecretPaths(self):

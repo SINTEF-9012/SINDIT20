@@ -29,6 +29,14 @@ The GraphDB instance will be available at: `localhost:7200`
 
 The FastAPI documentation will be exposed at: `http://0.0.0.0:9017`
 
+### Vault and workspace files
+With the file vault (`USE_HASHICORP_VAULT` off), secrets are stored in `FSVAULT_PATH` (global) and `<name>_<username><suffix>` next to it (per user); each user's workspaces are stored in `WORKSPACE_PATH`. With Docker Compose these are in `./data_sindit` (`vault.properties`, `vault_<username>.properties`, `workspace.json`).
+
+- The backend writes them atomically: the new content goes to a temporary file `.<file name>.<random>.tmp` in the same folder, which is flushed to disk and renamed over the file, so a crash or a full disk leaves the old or the new content, never a torn file. The folder must be writable by the backend. If a file is a symbolic link, the file it points to is replaced and the link is kept. A file mounted on its own into a container (instead of its folder) cannot be renamed over; it is then overwritten in place, with a warning, and is not protected against torn writes: mount the folder.
+- New files are created readable and writable by their owner only (mode 0600), and the Docker entrypoint creates `/app/data` with mode 0700 when it does not exist yet. A file that is readable or writable by others is restricted to its owner when the backend reads it (the global vault and the workspace file at startup, a user's vault when it is first used) and on every write. A file the backend does not own is left as it is, with a warning in the log.
+- A file that cannot be read or parsed stops the backend with an error naming the file ("The workspace registry … cannot be used", "The vault file … cannot be read"), instead of being treated as empty, which used to drop every user's workspaces on the next save. The file is left unchanged: repair it or restore it from a backup, then restart. An empty `workspace.json` counts as broken; a missing one is created as `{}`.
+- **Upgrading a deployment:** the folder (`./data_sindit` on the host with Docker Compose, which Docker creates, not SINDIT) keeps its permissions. Restrict it and its files once: `chmod 700 data_sindit && chmod 600 data_sindit/*.properties data_sindit/*.json`, as the user who owns them (with Docker this is usually root: use `sudo`). After the backend was killed while writing, a left-over `.*.tmp` file in that folder can hold secrets (mode 0600); delete it.
+
 ## Run backend locally
 Desription of how to start the backend locally outside docker.
 The backend consists of a GraphDB database and a FastAPI server.
