@@ -32,7 +32,11 @@ from sindit.ai_inference.ai_inference_property_invoker import (
 from sindit.ai_inference.ai_model_invoker import AIModelInvoker
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.initialize_kg_connectors import sindit_kg_connector
-from sindit.initialize_vault import get_vault_for_username
+from sindit.initialize_vault import (
+    UnresolvedSecret,
+    require_vault_owner,
+    resolve_user_secret,
+)
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.util.log import logger
@@ -102,7 +106,11 @@ def update_deployment_invoker(
 
     Returns ``None`` silently when ``node.endpointUrl`` is not set — safe to
     call unconditionally after saving any ``AIModelDeployment``.
+
+    ``username`` is the node's owner, whose vault holds ``apiKeyPath``; it is
+    required (``VaultOwnerRequired`` otherwise).
     """
+    require_vault_owner(username)
     if not node.endpointUrl:
         return None
 
@@ -122,18 +130,16 @@ def _update_deployment_invoker_sync(
     if node_uri in ai_model_invokers and not replace:
         return ai_model_invokers[node_uri]
 
-    # Resolve API key from vault (secret never stored/logged)
-    api_key: str | None = None
-    if node.apiKeyPath:
-        try:
-            vault = get_vault_for_username(username)
-            api_key = vault.resolveSecret(str(node.apiKeyPath))
-        except Exception as exc:
-            logger.warning(
-                "update_deployment_invoker: could not resolve apiKeyPath for %s: %s",
-                node_uri,
-                exc,
-            )
+    # Resolve the API key in the owner's vault only, never the global one
+    # (BE-06); secret never stored/logged. A path that is set but not in that
+    # vault creates no invoker, so the endpoint is not called without its key.
+    try:
+        api_key = resolve_user_secret(username, node.apiKeyPath)
+    except UnresolvedSecret as exc:
+        logger.warning(
+            "update_deployment_invoker: no invoker for %s: %s", node_uri, exc
+        )
+        return None
 
     # Determine update_interval: prefer node value, fall back to 60 s
     update_interval = 60
@@ -238,7 +244,12 @@ def update_inference_property_node(
     replace: bool = True,
     username: str | None = None,
 ) -> AIInferencePropertyInvoker | None:
-    """Create or refresh an ``AIInferencePropertyInvoker`` for the given node."""
+    """Create or refresh an ``AIInferencePropertyInvoker`` for the given node.
+
+    ``username`` is the node's owner; it is required (``VaultOwnerRequired``
+    otherwise), since the deployment it uses may be built here.
+    """
+    require_vault_owner(username)
     node_uri = str(node.uri)
 
     if node_uri in ai_inference_properties and not replace:

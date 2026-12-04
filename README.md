@@ -120,6 +120,11 @@ Tokens are signed with `SECRET_KEY` from the environment. Without it, the backen
 
 ---
 
+### Secret paths of connections, dataspaces and AI deployments
+`passwordPath` and `tokenPath` (connections), `authenticationKeyPath` and `sinditCallbackKeyPath` (dataspaces) and `apiKeyPath` (AI deployments) name secrets in the owner's own vault (`/vault`). They are looked up there only, never in the global vault, which holds server secrets such as the token signing key. If a path is set but not in the owner's vault, the connector is not started (the dataspace test reports "connector not started"). A secret that only exists in the global vault (for example, stored before per-user vaults) must be stored again by its owner through `/vault`.
+
+---
+
 ### Streaming property paths
 A streaming (MQTT) property's `streamingPath` says which value of a JSON message the property reads. It is a lookup path, never code:
 

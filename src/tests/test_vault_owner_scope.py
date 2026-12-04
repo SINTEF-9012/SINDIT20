@@ -1,0 +1,252 @@
+"""Connection and AI deployment rebuilds read secrets from the owner's vault
+only (BE-06).
+
+Before this fix a rebuild without a username resolved the node's secret paths
+in the global vault, which holds server secrets such as the token signing key,
+and a path missing from the owner's vault started the connector without its
+secret. Dataspace rebuilds are tested over HTTP in test_dataspace_endpoints.py.
+
+The modules are imported against a stand-in ``sindit.initialize_kg_connectors``
+(as in test_metamodel_auth.py), so no GraphDB is needed; the vaults are
+temporary files. Connector and invoker classes are replaced by recorders, so
+no external service is contacted.
+"""
+
+import importlib
+import secrets
+import sys
+import types
+from unittest import mock
+
+import pytest
+
+from sindit.connectors.connector_factory import connector_factory
+from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
+from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
+
+GLOBAL_ONLY_PATH = "SECRET_KEY"
+OWN_PATH = "connection/password"
+EX = "http://example.org/test#"
+
+_FRESH = (
+    "sindit.initialize_kg_connectors",
+    "sindit.initialize_vault",
+    "sindit.connectors.setup_connectors",
+    "sindit.ai_inference.setup_ai_inference",
+)
+
+
+class Recorder:
+    """Stands in for a connector or invoker: records what it was built with
+    and whether it was started (which would contact the external service)."""
+
+    built: list = []
+    started: list = []
+
+    def __init__(self, **kwargs):
+        Recorder.built.append(kwargs)
+        self.uri = kwargs.get("uri")
+        self.is_connected = False
+        self._observers = {}
+
+    def start(self, **_):
+        Recorder.started.append(self.uri)
+
+    def stop(self, **_):
+        pass
+
+    def attach(self, _):
+        pass
+
+
+@pytest.fixture(scope="module")
+def modules(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("vault_owner_scope")
+    stand_in = types.ModuleType("sindit.initialize_kg_connectors")
+    stand_in.sindit_kg_connector = mock.MagicMock()
+    saved = {name: sys.modules.pop(name) for name in _FRESH if name in sys.modules}
+    missing = object()
+    saved_attrs = {}
+    for name in _FRESH:
+        parent, child = name.rsplit(".", 1)
+        saved_attrs[name] = getattr(importlib.import_module(parent), child, missing)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("USE_HASHICORP_VAULT", "False")
+        mp.setenv("FSVAULT_PATH", str(tmp / "vault.properties"))
+        sys.modules["sindit.initialize_kg_connectors"] = stand_in
+        try:
+            import sindit.ai_inference.setup_ai_inference as setup_ai
+            import sindit.connectors.setup_connectors as setup_connectors
+            import sindit.initialize_vault as vault
+
+            mp.setattr(
+                connector_factory, "create", lambda key, **kw: Recorder(key=key, **kw)
+            )
+            mp.setattr(setup_ai, "AIModelInvoker", Recorder)
+            yield types.SimpleNamespace(
+                vault=vault, connectors=setup_connectors, ai=setup_ai
+            )
+        finally:
+            for name in _FRESH:
+                sys.modules.pop(name, None)
+            sys.modules.update(saved)
+            for name, value in saved_attrs.items():
+                parent, child = name.rsplit(".", 1)
+                if value is missing:
+                    if hasattr(sys.modules[parent], child):
+                        delattr(sys.modules[parent], child)
+                else:
+                    setattr(sys.modules[parent], child, value)
+
+
+@pytest.fixture
+def env(modules):
+    """A server secret in the global vault only, and empty registries."""
+
+    def reset():
+        Recorder.built.clear()
+        Recorder.started.clear()
+        modules.connectors.connections.clear()
+        modules.connectors.properties.clear()
+        modules.ai.ai_model_invokers.clear()
+        modules.ai.ai_inference_properties.clear()
+
+    reset()
+    modules.server_secret = secrets.token_hex(16)
+    modules.vault.secret_vault.storeSecret(GLOBAL_ONLY_PATH, modules.server_secret)
+    assert (
+        modules.vault.vault_service.get_vault("alice").resolveSecret(GLOBAL_ONLY_PATH)
+        is None
+    )
+    yield modules
+    modules.vault.secret_vault.deleteSecret(GLOBAL_ONLY_PATH)
+    reset()
+
+
+def _connection(**paths):
+    return Connection(
+        uri=EX + "connection",
+        type="mqtt",
+        host="broker.invalid",
+        port=1883,
+        username="service-user",
+        **paths,
+    )
+
+
+def _deployment(api_key_path):
+    return AIModelDeployment(
+        uri=EX + "deployment",
+        endpointUrl="http://model.invalid/predict",
+        apiKeyPath=api_key_path,
+    )
+
+
+# ------------------------------------------------------------ connections
+
+
+@pytest.mark.parametrize("field", ["passwordPath", "tokenPath"])
+def test_connection_with_a_global_vault_path_is_not_started(env, field):
+    node = _connection(**{field: GLOBAL_ONLY_PATH})
+
+    result = env.connectors.update_connection_node(node, username="alice")
+
+    assert result is None
+    assert Recorder.built == [] and Recorder.started == []
+    assert str(node.uri) not in env.connectors.connections
+
+
+@pytest.mark.parametrize("username", [None, "", "  "])
+def test_connection_rebuild_without_username_raises(env, username):
+    node = _connection(passwordPath=GLOBAL_ONLY_PATH)
+
+    with pytest.raises(env.vault.VaultOwnerRequired):
+        env.connectors.update_connection_node(node, username=username)
+    with pytest.raises(env.vault.VaultOwnerRequired):
+        env.connectors.create_connector(node, username=username)
+    prop = AbstractAssetProperty(uri=EX + "property", propertyConnection=node)
+    for async_start in (False, True):
+        with pytest.raises(env.vault.VaultOwnerRequired):
+            env.connectors.update_property_node(
+                prop, async_start=async_start, username=username
+            )
+
+    assert Recorder.built == [] and Recorder.started == []
+
+
+def test_connection_uses_the_owners_secret(env):
+    own = secrets.token_hex(16)
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, own)
+    try:
+        env.connectors.update_connection_node(
+            _connection(passwordPath=OWN_PATH), username="alice"
+        )
+    finally:
+        alice.deleteSecret(OWN_PATH)
+
+    (built,) = Recorder.built
+    assert built["password"] == own and built["token"] is None
+    assert Recorder.started == [EX + "connection"]
+
+
+def test_connection_without_secret_paths_still_starts(env):
+    env.connectors.update_connection_node(_connection(), username="alice")
+
+    (built,) = Recorder.built
+    assert built["password"] is None and built["token"] is None
+    assert Recorder.started == [EX + "connection"]
+
+
+# --------------------------------------------------------- AI deployments
+
+
+def test_deployment_with_a_global_vault_path_is_not_started(env):
+    result = env.ai.update_deployment_invoker(
+        _deployment(GLOBAL_ONLY_PATH), username="alice"
+    )
+
+    assert result is None
+    assert Recorder.built == [] and Recorder.started == []
+    assert env.ai.ai_model_invokers == {}
+
+
+@pytest.mark.parametrize("username", [None, "", "  "])
+def test_deployment_rebuild_without_username_raises(env, username):
+    with pytest.raises(env.vault.VaultOwnerRequired):
+        env.ai.update_deployment_invoker(
+            _deployment(GLOBAL_ONLY_PATH), username=username
+        )
+    with pytest.raises(env.vault.VaultOwnerRequired):
+        env.ai.update_deployment_invoker(
+            _deployment(GLOBAL_ONLY_PATH), async_start=True, username=username
+        )
+
+    assert Recorder.built == [] and Recorder.started == []
+
+
+def test_deployment_uses_the_owners_key(env):
+    own = secrets.token_hex(16)
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, own)
+    try:
+        env.ai.update_deployment_invoker(_deployment(OWN_PATH), username="alice")
+    finally:
+        alice.deleteSecret(OWN_PATH)
+
+    (built,) = Recorder.built
+    assert built["api_key"] == own
+    assert Recorder.started == [EX + "deployment"]
+
+
+# ------------------------------------------------------------------ vault
+
+
+def test_resolve_user_secret_never_reads_the_global_vault(env):
+    with pytest.raises(env.vault.UnresolvedSecret) as raised:
+        env.vault.resolve_user_secret("alice", GLOBAL_ONLY_PATH)
+    assert env.server_secret not in str(raised.value)
+    with pytest.raises(env.vault.VaultOwnerRequired):
+        env.vault.resolve_user_secret(None, GLOBAL_ONLY_PATH)
+    assert env.vault.resolve_user_secret("alice", None) is None

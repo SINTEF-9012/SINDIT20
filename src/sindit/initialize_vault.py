@@ -33,11 +33,59 @@ else:
     vault_service: VaultService = HashiCorpVaultService(hashicorp_url, hashicorp_token)
 
 
+class VaultOwnerRequired(ValueError):
+    """A user's secret was looked up without naming the user.
+
+    Raised instead of falling back to the global vault (``secret_vault``),
+    which holds server secrets such as the token signing key (BE-06).
+    """
+
+
+class UnresolvedSecret(LookupError):
+    """A secret path set on a user's node has no value in that user's vault,
+    or the vault could not be read."""
+
+
 def get_vault_for_username(username: str | None) -> Vault:
-    """Return the vault scoped to *username*, or the global vault as fallback."""
-    if username:
-        return vault_service.get_vault(username)
-    return secret_vault
+    """Return the vault of *username*.
+
+    There is no fallback: without a username this raises
+    :class:`VaultOwnerRequired`. ``secret_vault`` is for server secrets only
+    and must never resolve a path that a user supplied.
+    """
+    return vault_service.get_vault(require_vault_owner(username))
+
+
+def require_vault_owner(username: str | None) -> str:
+    """Return *username*, or raise :class:`VaultOwnerRequired` if it is
+    missing or blank. Call it before anything is built for a user's node."""
+    if not username or not str(username).strip():
+        raise VaultOwnerRequired("A user's vault was requested without a username")
+    return username
+
+
+def resolve_user_secret(username: str | None, path: str | None) -> str | None:
+    """Resolve *path* in the vault of *username* only.
+
+    Returns ``None`` if no path is given. Raises :class:`VaultOwnerRequired`
+    without a username, and :class:`UnresolvedSecret` if the path is set but
+    the user's vault has no value for it or cannot be read, so that callers
+    fail instead of connecting without the secret. The error names neither
+    the value nor the vault's own error text.
+    """
+    vault = get_vault_for_username(username)
+    if not path or not str(path).strip():
+        return None
+    try:
+        value = vault.resolveSecret(str(path))
+    except Exception as e:  # noqa: BLE001 - vault backends raise various errors
+        raise UnresolvedSecret(
+            f"Secret path {str(path)!r} could not be read from the user's vault "
+            f"({type(e).__name__})"
+        ) from None
+    if value is None:
+        raise UnresolvedSecret(f"Secret path {str(path)!r} is not in the user's vault")
+    return value
 
 
 def get_username_from_graph_uri(graph_uri: str | None) -> str | None:

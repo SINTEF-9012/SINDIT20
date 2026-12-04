@@ -14,7 +14,11 @@ import threading
 
 from sindit.dataspace.connector_dataspace import DataspaceConnector
 from sindit.initialize_kg_connectors import sindit_kg_connector
-from sindit.initialize_vault import get_vault_for_username
+from sindit.initialize_vault import (
+    UnresolvedSecret,
+    require_vault_owner,
+    resolve_user_secret,
+)
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.util.log import logger
 
@@ -41,17 +45,6 @@ _lock = threading.Lock()
 # --------------------------------------------------------------------- helpers
 
 
-def _resolve_secret(path: str | None, username: str | None = None) -> str | None:
-    if not path:
-        return None
-    try:
-        vault = get_vault_for_username(username)
-        return vault.resolveSecret(path)
-    except Exception as e:  # noqa: BLE001 - vault impls raise various
-        logger.warning("Failed to resolve vault secret '%s': %s", path, e)
-        return None
-
-
 def _build_connector_from_node(
     node: DataspaceManagement, username: str | None = None
 ) -> DataspaceConnector | None:
@@ -60,7 +53,13 @@ def _build_connector_from_node(
     All connection parameters live on the ``DataspaceManagement`` node itself
     so the same SINDIT instance can talk to multiple dataspaces with
     different EDC endpoints, service users and SINDIT base URLs.
+
+    Key paths are resolved in the vault of ``username`` (the node's owner)
+    only, never in the global vault (BE-06). A key path that is set but not
+    in that vault builds nothing (``None``), so the EDC is not contacted
+    without its key; a missing ``username`` raises ``VaultOwnerRequired``.
     """
+    require_vault_owner(username)
     if node is None or not getattr(node, "endpoint", None):
         return None
 
@@ -74,14 +73,20 @@ def _build_connector_from_node(
         )
         return None
 
-    auth_key = _resolve_secret(getattr(node, "authenticationKeyPath", None), username)
+    try:
+        auth_key = resolve_user_secret(
+            username, getattr(node, "authenticationKeyPath", None)
+        )
+        callback_key = resolve_user_secret(
+            username, getattr(node, "sinditCallbackKeyPath", None)
+        )
+    except UnresolvedSecret as e:
+        logger.error("Dataspace %s not started: %s", node.uri, e)
+        return None
     workspace_uri = (
         str(node.sinditWorkspaceUri)
         if getattr(node, "sinditWorkspaceUri", None)
         else None
-    )
-    callback_key = _resolve_secret(
-        getattr(node, "sinditCallbackKeyPath", None), username
     )
 
     if not workspace_uri:
@@ -111,7 +116,13 @@ def _build_connector_from_node(
 def update_dataspace_node(
     node: DataspaceManagement, replace: bool = True, username: str | None = None
 ) -> DataspaceConnector | None:
-    """Create / refresh the connector for ``node`` and run an initial sync."""
+    """Create / refresh the connector for ``node`` and run an initial sync.
+
+    ``username`` is the node's owner, whose vault holds its key paths; it is
+    required (``VaultOwnerRequired`` otherwise), even when an existing
+    connector would be returned.
+    """
+    require_vault_owner(username)
     if node is None:
         return None
     node_uri = str(node.uri)
@@ -206,7 +217,11 @@ def load_dataspaces_for_current_graph(
 
     Safe to call on every authenticated request — the ``_initialized_workspaces``
     guard makes subsequent calls for the same workspace a cheap set-lookup.
+
+    ``username`` is the workspace's owner, whose vault holds the nodes' key
+    paths; it is required (``VaultOwnerRequired`` otherwise).
     """
+    require_vault_owner(username)
     workspace_kg = sindit_kg_connector.for_graph(
         workspace_uri or sindit_kg_connector.get_graph_uri()
     )

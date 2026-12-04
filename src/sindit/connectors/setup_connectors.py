@@ -7,7 +7,7 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.initialize_kg_connectors import sindit_kg_connector
-from sindit.initialize_vault import get_vault_for_username
+from sindit.initialize_vault import require_vault_owner, resolve_user_secret
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.util.log import logger
@@ -54,7 +54,12 @@ def update_property_node(
 
     Returns:
         The property instance
+
+    Raises:
+        VaultOwnerRequired: if ``username`` (the node's owner, whose vault
+            holds its connection's secrets) is missing.
     """
+    require_vault_owner(username)
     if async_start:
         return _update_property_async(node, replace, username)
     else:
@@ -234,18 +239,11 @@ def create_connector(node: Connection, username: str | None = None) -> Connector
 
     if node is not None:
         node_uri = str(node.uri)
-        _vault = get_vault_for_username(username)
-        try:
-            password = _vault.resolveSecret(node.passwordPath)
-        except Exception:
-            # logger.debug(f"Error getting password for {node_uri}: {e}")
-            pass
-
-        try:
-            token = _vault.resolveSecret(node.tokenPath)
-        except Exception:
-            # logger.debug(f"Error getting token for {node_uri}: {e}")
-            pass
+        # Only the owner's vault, never the global one (BE-06). A path that is
+        # set but not in that vault raises UnresolvedSecret, so the connector
+        # is not created and does not connect without its secret.
+        password = resolve_user_secret(username, node.passwordPath)
+        token = resolve_user_secret(username, node.tokenPath)
 
         connector = connector_factory.create(
             key=str(node.type).lower(),
@@ -295,8 +293,15 @@ def update_connection_node(
         async_start: If True, start the connector in a background thread
 
     Returns:
-        The connector instance (may not be started yet if async_start=True)
+        The connector instance (may not be started yet if async_start=True),
+        or None if it could not be created (for example, a secret path that is
+        not in the owner's vault)
+
+    Raises:
+        VaultOwnerRequired: if ``username`` (the node's owner, whose vault
+            holds its secrets) is missing.
     """
+    require_vault_owner(username)
     try:
         node_uri = str(node.uri)
 
