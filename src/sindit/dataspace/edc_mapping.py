@@ -90,6 +90,28 @@ def asset_belongs_to(
     return True
 
 
+# Data-address fields that carry the callback key (``authCode``) or name its
+# header (``authKey``). The EDC needs them; API responses must not show them.
+CALLBACK_KEY_FIELDS = ("authCode", "authKey")
+
+
+def redact_asset_secrets(asset: Any) -> Any:
+    """Return a copy of an EDC asset record without the callback-key fields
+    of its data address (compact or expanded JSON-LD keys)."""
+    if not isinstance(asset, dict):
+        return asset
+    redacted = dict(asset)
+    for slot in ("dataAddress", f"{EDC_NS}dataAddress"):
+        data_address = redacted.get(slot)
+        if isinstance(data_address, dict):
+            hidden = set(CALLBACK_KEY_FIELDS)
+            hidden.update(f"{EDC_NS}{field}" for field in CALLBACK_KEY_FIELDS)
+            redacted[slot] = {
+                key: value for key, value in data_address.items() if key not in hidden
+            }
+    return redacted
+
+
 def build_http_asset(
     node: Any,
     sindit_api_base_url: str,

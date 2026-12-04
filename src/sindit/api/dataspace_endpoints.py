@@ -6,7 +6,8 @@ from pydantic import BaseModel
 from sindit.api.api import app
 from sindit.api.authentication_endpoints import User, get_current_active_user
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
-from sindit.dataspace.edc_mapping import asset_belongs_to
+from sindit.dataspace.connector_dataspace import _extract_node_uris
+from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
@@ -19,6 +20,16 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.util.log import logger
 
+# Depth at which the callback serves a published node (the node and its direct
+# triples). Fixed: a ``depth`` query parameter is ignored (BE-05).
+CALLBACK_NODE_DEPTH = 1
+
+
+def _caller_workspace_uri(current_user: User) -> str:
+    """Graph URI of the caller's current workspace, as the login dependency
+    sets it on the KG connector."""
+    return str(workspaceService.get_current_workspace(current_user).uri).strip()
+
 
 def _load_dataspaces(current_user: User = Depends(get_current_active_user)) -> User:
     """Dependency: ensures dataspace connectors are loaded for the current graph."""
@@ -30,7 +41,12 @@ class DataspacePublishRequest(BaseModel):
     node_uris: List[str]
 
 
-def _get_dataspace_node_or_404(uri: str) -> DataspaceManagement:
+def _get_dataspace_node_or_404(uri: str, current_user: User) -> DataspaceManagement:
+    """Load the caller's DataspaceManagement node.
+
+    Its ``sinditWorkspaceUri`` is set to the caller's workspace, the graph it
+    was read from: nodes saved before BE-04 may name another workspace.
+    """
     # ``DataspaceManagement`` is not part of ``NodeURIClassMapping``
     # (which is what ``load_node_by_uri`` uses by default), so we go through
     # the dedicated dataspace loader that wires the right ``uri_class_mapping``.
@@ -45,6 +61,7 @@ def _get_dataspace_node_or_404(uri: str) -> DataspaceManagement:
         raise HTTPException(
             status_code=404, detail=f"DataspaceManagement node {uri} not found"
         )
+    node.sinditWorkspaceUri = _caller_workspace_uri(current_user)
     return node
 
 
@@ -92,10 +109,10 @@ async def create_dataspace_management(
     - ``dataspaceAssets``: managed via ``POST /dataspace/publish`` and
       ``DELETE /dataspace/publish``.
 
-    **``sinditWorkspaceUri``** is optional. If omitted or null, it is
-    automatically set to the calling user's current workspace URI
-    (e.g. ``http://sindit.sintef.no/2.0#admin/default``). Supply an explicit
-    value to bind the dataspace to a different workspace.
+    - ``sinditWorkspaceUri``: always the calling user's current workspace
+      URI (e.g. ``http://sindit.sintef.no/2.0#admin/default``), the workspace
+      the node is saved in. The field is still accepted for compatibility,
+      but a client value is ignored.
 
     The EDC connector is started immediately after the node is saved and
     ``isActive`` is updated to reflect whether the EDC Management API is
@@ -119,11 +136,17 @@ async def create_dataspace_management(
         else:
             payload.isActive = None
             payload.dataspaceAssets = None
-        # Workspace URI: use client-supplied value or fall back to caller's workspace.
-        if not payload.sinditWorkspaceUri:
-            payload.sinditWorkspaceUri = str(
-                workspaceService.get_current_workspace(current_user).uri
+        # Workspace URI: always the caller's own workspace (BE-04).
+        workspace_uri = _caller_workspace_uri(current_user)
+        if payload.sinditWorkspaceUri and (
+            str(payload.sinditWorkspaceUri).strip() != workspace_uri
+        ):
+            logger.info(
+                "Ignoring client sinditWorkspaceUri for dataspace %s; "
+                "using the caller's workspace",
+                payload.uri,
             )
+        payload.sinditWorkspaceUri = workspace_uri
         result = sindit_kg_connector.save_node(payload)
         if result:
             # Always (re)start the connector; isActive is a system-maintained
@@ -152,7 +175,7 @@ async def delete_dataspace_management(
     EDC errors during step 1 are logged and ignored so the user can always
     remove a stale dataspace, even if its EDC is unreachable.
     """
-    ds_node = _get_dataspace_node_or_404(uri)
+    ds_node = _get_dataspace_node_or_404(uri, current_user)
     node_uri = str(ds_node.uri)
 
     # 1) Best-effort: drop every asset/contract we ever published to this EDC.
@@ -176,8 +199,7 @@ async def delete_dataspace_management(
             logger.warning("Catalog cleanup for dataspace %s failed: %s", node_uri, e)
 
     # 2) Stop the in-process connector and remove it from the registry.
-    workspace_uri = str(workspaceService.get_current_workspace(current_user).uri)
-    remove_dataspace_node(node_uri, workspace_uri=workspace_uri)
+    remove_dataspace_node(node_uri, workspace_uri=str(ds_node.sinditWorkspaceUri))
 
     # 3) Delete the KG node.
     try:
@@ -194,7 +216,7 @@ async def test_dataspace_connection(
     current_user: User = Depends(_load_dataspaces),
 ) -> dict:
     """Health-check the EDC Management API and persist the result onto isActive."""
-    node = _get_dataspace_node_or_404(uri)
+    node = _get_dataspace_node_or_404(uri, current_user)
     try:
         connector = dataspace_connectors.get(str(node.uri))
         if connector is None:
@@ -224,7 +246,7 @@ async def publish_nodes_to_dataspace(
     already publishes everything in ``dataspaceAssets``; we avoid
     re-publishing in that case to keep the response time predictable.
     """
-    ds_node = _get_dataspace_node_or_404(uri)
+    ds_node = _get_dataspace_node_or_404(uri, current_user)
     try:
         existing = list(ds_node.dataspaceAssets or [])
         existing_uris = {
@@ -237,7 +259,7 @@ async def publish_nodes_to_dataspace(
         ds_node.dataspaceAssets = existing
         sindit_kg_connector.save_node(ds_node)
 
-        _key = _connector_key(sindit_kg_connector.get_graph_uri(), str(ds_node.uri))
+        _key = _connector_key(str(ds_node.sinditWorkspaceUri), str(ds_node.uri))
         connector = dataspace_connectors.get(_key)
         connector_was_built_now = False
         if connector is None:
@@ -273,7 +295,7 @@ async def unpublish_nodes_from_dataspace(
     current_user: User = Depends(_load_dataspaces),
 ) -> dict:
     """Remove nodes from ``dataspaceAssets`` and unpublish from EDC."""
-    ds_node = _get_dataspace_node_or_404(uri)
+    ds_node = _get_dataspace_node_or_404(uri, current_user)
     try:
         remove_set = {str(u) for u in payload.node_uris}
         ds_node.dataspaceAssets = [
@@ -283,7 +305,7 @@ async def unpublish_nodes_from_dataspace(
         ]
         sindit_kg_connector.save_node(ds_node)
 
-        _key = _connector_key(sindit_kg_connector.get_graph_uri(), str(ds_node.uri))
+        _key = _connector_key(str(ds_node.sinditWorkspaceUri), str(ds_node.uri))
         connector = dataspace_connectors.get(_key)
         unpublished: list[str] = []
         if connector is not None:
@@ -302,9 +324,9 @@ async def sync_dataspace(
     current_user: User = Depends(_load_dataspaces),
 ) -> dict:
     """Reconcile the EDC catalog with this dataspace's ``dataspaceAssets``."""
-    ds_node = _get_dataspace_node_or_404(uri)
+    ds_node = _get_dataspace_node_or_404(uri, current_user)
     try:
-        _key = _connector_key(sindit_kg_connector.get_graph_uri(), str(ds_node.uri))
+        _key = _connector_key(str(ds_node.sinditWorkspaceUri), str(ds_node.uri))
         connector = dataspace_connectors.get(_key)
         if connector is None:
             connector = update_dataspace_node(ds_node, replace=False)
@@ -328,10 +350,11 @@ async def get_dataspace_catalog(
     """Return the assets this dataspace node has registered in the EDC.
 
     Assets published by other SINDIT dataspace nodes sharing the same EDC are
-    left out.
+    left out. The callback key in each asset's data address (``authCode``,
+    ``authKey``) is removed: only the EDC data plane needs it.
     """
-    ds_node = _get_dataspace_node_or_404(uri)
-    _key = _connector_key(sindit_kg_connector.get_graph_uri(), str(ds_node.uri))
+    ds_node = _get_dataspace_node_or_404(uri, current_user)
+    _key = _connector_key(str(ds_node.sinditWorkspaceUri), str(ds_node.uri))
     connector = dataspace_connectors.get(_key)
     if connector is None:
         connector = update_dataspace_node(ds_node, replace=False)
@@ -340,7 +363,7 @@ async def get_dataspace_catalog(
     try:
         assets = connector.client.list_assets()
         return [
-            a
+            redact_asset_secrets(a)
             for a in assets
             if asset_belongs_to(a, connector.uri, connector.sindit_workspace_uri)
         ]
@@ -353,7 +376,6 @@ async def get_dataspace_catalog(
 async def dataspace_node_callback(
     dataspace_uri: str,
     node_uri: str,
-    depth: int = 1,
     workspace_uri: str | None = None,
     x_api_key: str = Header(None, alias="X-Api-Key"),
 ) -> Any:
@@ -363,6 +385,13 @@ async def dataspace_node_callback(
     SINDIT-published asset. Authentication is via a static ``X-Api-Key``
     header whose value is stored in the SINDIT vault at the path given by
     ``sinditCallbackKeyPath`` on the :class:`DataspaceManagement` node.
+
+    Only nodes in the dataspace's published list (``dataspaceAssets``) are
+    served, at a fixed depth (``CALLBACK_NODE_DEPTH``); any other node, and a
+    node after it is unpublished, gets 404. A ``depth`` query parameter (which
+    published assets still send) is ignored. The node is read from the
+    dataspace's own workspace without changing the graph that user requests
+    use.
 
     ``workspace_uri`` is required for reliable multi-workspace disambiguation:
     X-Api-Key is user-defined and therefore not guaranteed to be unique across
@@ -397,13 +426,30 @@ async def dataspace_node_callback(
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid or missing X-Api-Key")
 
-    sindit_kg_connector.set_graph_uri(connector.sindit_workspace_uri)
+    not_found = HTTPException(status_code=404, detail=f"Node {node_uri!r} not found")
+    workspace_kg = sindit_kg_connector.for_graph(connector.sindit_workspace_uri)
+    if node_uri not in _published_node_uris(workspace_kg, connector.uri):
+        raise not_found
     try:
-        node = sindit_kg_connector.load_node_by_uri(node_uri, depth=depth)
+        node = workspace_kg.load_node_by_uri(node_uri, depth=CALLBACK_NODE_DEPTH)
     except Exception as e:
         logger.error("Failed to load node %s for dataspace callback: %s", node_uri, e)
         raise HTTPException(status_code=500, detail=str(e))
 
     if node is None:
-        raise HTTPException(status_code=404, detail=f"Node {node_uri!r} not found")
+        raise not_found
     return node
+
+
+def _published_node_uris(workspace_kg, dataspace_uri: str) -> set[str]:
+    """URIs in the dataspace's published list, read from its workspace now
+    (not cached), so unpublishing takes effect at once. Empty if the
+    dataspace node cannot be read."""
+    try:
+        ds_node = workspace_kg.get_dataspace_node_by_uri(dataspace_uri)
+    except Exception as e:  # noqa: BLE001 - a missing node raises too
+        logger.warning("Cannot read the published list of %s: %s", dataspace_uri, e)
+        return set()
+    if not isinstance(ds_node, DataspaceManagement):
+        return set()
+    return set(_extract_node_uris(ds_node.dataspaceAssets))

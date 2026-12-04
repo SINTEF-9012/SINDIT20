@@ -212,6 +212,9 @@ def load_dataspaces_for_current_graph(
         nodes = []
 
     for node in nodes:
+        # The workspace is the graph the node is stored in, whatever the node
+        # says: nodes saved before BE-04 may name another user's workspace.
+        node.sinditWorkspaceUri = current_graph
         try:
             update_dataspace_node(node, replace=True, username=username)
         except Exception as e:  # noqa: BLE001

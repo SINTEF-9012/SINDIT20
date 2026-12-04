@@ -42,9 +42,10 @@ class DataspaceManagement(RDFModel):
     sinditApiBaseUrl: Literal | str = None
     # Named-graph URI of the workspace whose KG nodes are published to this
     # dataspace (e.g. ``http://sindit.sintef.no/2.0#admin/default``).
-    # **Optional on POST /dataspace/management**: if omitted or null, the
-    # server automatically fills it from the calling user's current workspace.
-    # Persisted in the KG so it survives SINDIT restarts.
+    # Set by the server: POST /dataspace/management always stores the calling
+    # user's current workspace and ignores a client value (BE-04); the field
+    # stays in the model for compatibility. Persisted in the KG so it survives
+    # SINDIT restarts; connector rebuilds use the graph the node is stored in.
     sinditWorkspaceUri: Literal | str = None
     # Vault path holding the static API key the EDC data plane must send as
     # ``X-Api-Key`` when calling back to ``GET /dataspace/node``.
