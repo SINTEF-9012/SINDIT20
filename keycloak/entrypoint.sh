@@ -113,7 +113,7 @@ wait_for() {
     while true; do
         left=$(time_left)
         if [ "$left" -gt 0 ] && timeout -k 1 "$left" "$@" 2>/dev/null \
-            && [ "$SECONDS" -le "$DEADLINE" ]; then
+            && [ "$SECONDS" -lt "$DEADLINE" ]; then
             return 0
         fi
         check_children

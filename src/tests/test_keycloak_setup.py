@@ -336,10 +336,12 @@ def _docker_compose_config(env_file, tmp_path):
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("Docker CLI not installed")
+    # Variables the compose file reads come from env_file only.
     env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith(("KC_", "KEYCLOAK_"))
+        and key not in ("STARTUP_TIMEOUT", "STOP_GRACE")
     }
     try:
         result = subprocess.run(
@@ -463,6 +465,10 @@ while end is None or time.monotonic() < end:
 """
 
 
+# The environment variables the Keycloak stand-in records.
+RECORDED = ("KC_PROXY_HEADERS", "KC_PROXY_TRUSTED_ADDRESSES")
+
+
 def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -552,8 +558,11 @@ def stand_in(tmp_path):
         _stub(bin_dir / "chown", chown_body)
         _stub(
             kc_bin / "kc.sh",
-            f'echo $$ > "{state}/keycloak.pid"\nenv > "{state}/keycloak.env"\n'
-            + keycloak_body,
+            f'echo $$ > "{state}/keycloak.pid"\n'
+            # Only the variables under test, never the whole environment.
+            f'for name in {" ".join(RECORDED)}; do\n'
+            f'    [ -n "${{!name+set}}" ] && echo "$name=${{!name}}"\n'
+            f'done > "{state}/keycloak.env"\n' + keycloak_body,
         )
         env = {
             key: value
@@ -751,11 +760,13 @@ def test_compose_stop_period_is_longer_than_the_grace(tmp_path):
         tmp_path,
         KC_BOOTSTRAP_ADMIN_PASSWORD="set-in-test",
         KEYCLOAK_CLIENT_SECRET="set-in-test",
+        STOP_GRACE="17",
     )
     result = _docker_compose_config(env_file, tmp_path)
     succeeded = result.returncode == 0
     assert succeeded, "docker compose config failed"
     service = json.loads(result.stdout)["services"]["keycloak"]
+    assert service["environment"]["STOP_GRACE"] == "17", "STOP_GRACE not passed"
     grace = int(service["environment"]["STOP_GRACE"])
     period = service["stop_grace_period"]
     seconds = int(period[:-1]) if period.endswith("s") else None
