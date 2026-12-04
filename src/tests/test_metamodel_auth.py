@@ -10,6 +10,7 @@ service with a temporary user file and workspace file. The API modules are
 imported fresh for this test module and removed again afterwards.
 """
 
+import importlib
 import json
 import secrets
 import sys
@@ -68,6 +69,12 @@ def api(tmp_path_factory):
     stand_in = types.ModuleType("sindit.initialize_kg_connectors")
     stand_in.sindit_kg_connector = SINDITKGConnector(kg_service)
     saved = {name: sys.modules.pop(name) for name in _FRESH if name in sys.modules}
+    missing = object()
+    saved_attrs = {}
+    for name in _FRESH:
+        parent, child = name.rsplit(".", 1)
+        package = importlib.import_module(parent)
+        saved_attrs[name] = getattr(package, child, missing)
 
     with pytest.MonkeyPatch.context() as mp:
         # Query files are read relative to the package directory.
@@ -94,6 +101,14 @@ def api(tmp_path_factory):
             for name in _FRESH:
                 sys.modules.pop(name, None)
             sys.modules.update(saved)
+            # Imports also bind each module on its parent package; undo that too.
+            for name, value in saved_attrs.items():
+                parent, child = name.rsplit(".", 1)
+                if value is missing:
+                    if hasattr(sys.modules[parent], child):
+                        delattr(sys.modules[parent], child)
+                else:
+                    setattr(sys.modules[parent], child, value)
 
 
 @pytest.fixture(scope="module")
@@ -157,9 +172,11 @@ def test_login_does_not_change_the_graph_metamodel_queries_read(api, token):
     connector.get_all_units()
     before = sent[-3:]
 
+    count = len(sent)
     for path, params in ROUTES[:3]:
-        api.client.get(path, params=params, headers=_auth(token))
-    after = sent[-3:]
+        response = api.client.get(path, params=params, headers=_auth(token))
+        assert response.status_code == 200, path
+    after = sent[count:]
 
     workspace = connector.get_graph_uri()
     assert workspace != str(KG_NS.DefaultGraph)  # the dependency did run

@@ -90,7 +90,7 @@ python run_sindit.py
 ## Using the API
 
 ### Authentication
-The API requires a valid authentication token for most endpoints. Follow these steps to authenticate and use the API:
+The API requires a valid authentication token for most endpoints, including `/metamodel/*` (unit search and data types). When upgrading a deployment to a backend that requires the token on `/metamodel/*`, deploy the frontend that calls these routes through its proxy first; an older frontend calls them without a token and its unit search fails with 401. Follow these steps to authenticate and use the API:
 
 1. **Generate a Token**:
    - Use the `/token` endpoint to generate an access token.
