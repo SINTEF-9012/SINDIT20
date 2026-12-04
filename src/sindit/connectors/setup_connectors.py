@@ -7,7 +7,11 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.initialize_kg_connectors import sindit_kg_connector
-from sindit.initialize_vault import require_vault_owner, resolve_user_secret
+from sindit.initialize_vault import (
+    UnresolvedSecret,
+    require_vault_owner,
+    resolve_user_secret,
+)
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.util.log import logger
@@ -339,6 +343,13 @@ def update_connection_node(
                 _start_connector_sync(connector, node)
 
             return connector
+    except UnresolvedSecret as e:
+        # Nothing was built and nothing written: a connector this would
+        # replace keeps running (decision 21), and the node is not saved
+        # through the shared KG connector, whose graph may have changed
+        # since the node was loaded.
+        logger.error(f"Connection {node.uri} not created: {e}")
+        return None
     except Exception as e:
         logger.error(f"Error updating connection node {node.uri}: {e}")
 
@@ -448,14 +459,26 @@ def initialize_connections_and_properties(
         async_start: If True, start connections and properties asynchronously
         username: The username to scope vault lookups
     """
+    require_vault_owner(username)
     # First initialize all connections
+    not_built = set()
     for node in _iter_nodes_by_class(Connection.CLASS_URI, batch_size):
-        update_connection_node(
+        connector = update_connection_node(
             node, replace=replace, async_start=async_start, username=username
         )
+        if connector is None:
+            not_built.add(str(node.uri))
 
-    # Then initialize all properties
+    # Then initialize all properties, except those of connections that were
+    # not built now: replacing such a property would detach it from the
+    # connector still running, and detaching an S3 property deletes its object.
     for node in _iter_nodes_by_class(AbstractAssetProperty.CLASS_URI, batch_size):
+        connection = getattr(node, "propertyConnection", None)
+        if connection is not None and str(connection.uri) in not_built:
+            logger.info(
+                f"Property {node.uri} not refreshed: its connection was not built"
+            )
+            continue
         update_property_node(
             node, replace=replace, async_start=async_start, username=username
         )

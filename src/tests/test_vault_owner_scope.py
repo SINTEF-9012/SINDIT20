@@ -21,6 +21,7 @@ from unittest import mock
 
 import pytest
 
+from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.connectors.connector_factory import connector_factory
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
@@ -254,6 +255,71 @@ def test_failed_connection_replacement_leaves_the_old_one_running(env):
     assert old._observers == {prop.uri: prop} and prop.connector is old
     assert prop.cleaned == 0
     assert len(Recorder.built) == 1
+
+
+def _refresh_nodes(env, monkeypatch, connection, prop_node):
+    """Make the bulk refresh see ``connection`` and ``prop_node``."""
+
+    def nodes(class_uri, batch_size=50):
+        if class_uri == Connection.CLASS_URI:
+            return iter([connection])
+        return iter([prop_node])
+
+    monkeypatch.setattr(env.connectors, "_iter_nodes_by_class", nodes)
+
+
+def test_bulk_refresh_keeps_properties_of_a_connection_not_rebuilt(env, monkeypatch):
+    """The property pass of a refresh must not replace (detach and clean up)
+    the property of a connection whose rebuild failed: it is still attached
+    to the running connector, and cleaning up an S3 property deletes its
+    object."""
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    node = _connection(passwordPath=OWN_PATH)
+    old = env.connectors.update_connection_node(node, username="alice")
+    prop = PropertyDouble(EX + "property")
+    old.attach(prop)
+    env.connectors.properties[prop.uri] = prop
+    alice.deleteSecret(OWN_PATH)
+    prop_node = AbstractAssetProperty(
+        uri=prop.uri, propertyConnection=URIRefNode(uri=str(node.uri))
+    )
+    _refresh_nodes(env, monkeypatch, node, prop_node)
+
+    env.connectors.initialize_connections_and_properties(replace=True, username="alice")
+
+    assert env.connectors.connections[str(node.uri)] is old
+    assert env.connectors.properties[prop.uri] is prop
+    assert prop.connector is old and prop.cleaned == 0
+
+
+def test_bulk_refresh_still_refreshes_properties_of_rebuilt_connections(
+    env, monkeypatch
+):
+    refreshed = []
+    monkeypatch.setattr(
+        env.connectors,
+        "update_property_node",
+        lambda node, **kw: refreshed.append(str(node.uri)),
+    )
+    node = _connection()
+    prop_node = AbstractAssetProperty(
+        uri=EX + "property", propertyConnection=URIRefNode(uri=str(node.uri))
+    )
+    _refresh_nodes(env, monkeypatch, node, prop_node)
+
+    env.connectors.initialize_connections_and_properties(replace=True, username="alice")
+
+    assert refreshed == [EX + "property"]
+
+
+def test_missing_secret_writes_nothing_to_the_knowledge_graph(env):
+    """No save through the shared KG connector, whose graph another request
+    may have switched since the node was loaded."""
+    env.connectors.update_connection_node(
+        _connection(passwordPath=GLOBAL_ONLY_PATH), username="alice"
+    )
+    assert env.kg.method_calls == []
 
 
 # --------------------------------------------------------- AI deployments
