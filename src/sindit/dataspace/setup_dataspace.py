@@ -110,6 +110,20 @@ def _build_connector_from_node(
     )
 
 
+def _mark_inactive(node_uri: str, workspace_uri: str | None) -> None:
+    """Persist ``isActive = False`` on the dataspace node in its workspace."""
+    if not workspace_uri:
+        return
+    try:
+        workspace_kg = sindit_kg_connector.for_graph(workspace_uri)
+        stored = workspace_kg.get_dataspace_node_by_uri(node_uri)
+        if isinstance(stored, DataspaceManagement):
+            stored.isActive = False
+            workspace_kg.save_node(stored)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Failed to mark dataspace %s inactive: %s", node_uri, e)
+
+
 # --------------------------------------------------------------------- update
 
 
@@ -150,6 +164,9 @@ def update_dataspace_node(
         # actual reachability of the EDC determines the persisted status.
         connector = _build_connector_from_node(node, username=username)
         if connector is None:
+            # Nothing runs for this dataspace now (the one it replaced was
+            # stopped above without a status update): record it as inactive.
+            _mark_inactive(node_uri, workspace_uri)
             return None
 
         try:

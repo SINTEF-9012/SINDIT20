@@ -132,13 +132,21 @@ def _update_deployment_invoker_sync(
 
     # Resolve the API key in the owner's vault only, never the global one
     # (BE-06); secret never stored/logged. A path that is set but not in that
-    # vault creates no invoker, so the endpoint is not called without its key.
+    # vault creates no invoker, so the endpoint is not called without its key;
+    # an invoker this replaces is stopped, so it does not keep polling with the
+    # previous key, and the deployment is marked inactive.
     try:
         api_key = resolve_user_secret(username, node.apiKeyPath)
     except UnresolvedSecret as exc:
         logger.warning(
             "update_deployment_invoker: no invoker for %s: %s", node_uri, exc
         )
+        remove_deployment_invoker(node_uri)
+        try:
+            node.isActive = False
+            sindit_kg_connector.save_node(node)
+        except Exception:
+            pass
         return None
 
     # Determine update_interval: prefer node value, fall back to 60 s

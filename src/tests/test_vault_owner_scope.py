@@ -15,6 +15,7 @@ no external service is contacted.
 import importlib
 import secrets
 import sys
+import threading
 import types
 from unittest import mock
 
@@ -42,21 +43,27 @@ class Recorder:
 
     built: list = []
     started: list = []
+    stopped: list = []
 
     def __init__(self, **kwargs):
         Recorder.built.append(kwargs)
         self.uri = kwargs.get("uri")
         self.is_connected = False
         self._observers = {}
+        self.observers_lock = threading.Lock()
 
     def start(self, **_):
         Recorder.started.append(self.uri)
 
     def stop(self, **_):
+        Recorder.stopped.append(self.uri)
+
+    def cleanup(self):
         pass
 
-    def attach(self, _):
-        pass
+    def attach(self, observer):
+        self._observers[observer.uri] = observer
+        observer.connector = self
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +92,10 @@ def modules(tmp_path_factory):
             )
             mp.setattr(setup_ai, "AIModelInvoker", Recorder)
             yield types.SimpleNamespace(
-                vault=vault, connectors=setup_connectors, ai=setup_ai
+                vault=vault,
+                connectors=setup_connectors,
+                ai=setup_ai,
+                kg=stand_in.sindit_kg_connector,
             )
         finally:
             for name in _FRESH:
@@ -107,6 +117,8 @@ def env(modules):
     def reset():
         Recorder.built.clear()
         Recorder.started.clear()
+        Recorder.stopped.clear()
+        modules.kg.reset_mock()
         modules.connectors.connections.clear()
         modules.connectors.properties.clear()
         modules.ai.ai_model_invokers.clear()
@@ -199,6 +211,30 @@ def test_connection_without_secret_paths_still_starts(env):
     assert Recorder.started == [EX + "connection"]
 
 
+def _saved_with(env, field):
+    """Values of ``field`` on the nodes saved to the knowledge graph."""
+    return [getattr(c.args[0], field) for c in env.kg.save_node.call_args_list]
+
+
+def test_failed_connection_replacement_stops_the_old_connector(env):
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    node = _connection(passwordPath=OWN_PATH)
+    old = env.connectors.update_connection_node(node, username="alice")
+    prop = types.SimpleNamespace(uri=EX + "property", connector=None)
+    old.attach(prop)
+    alice.deleteSecret(OWN_PATH)
+
+    result = env.connectors.update_connection_node(node, username="alice")
+
+    assert result is None
+    assert str(node.uri) not in env.connectors.connections
+    assert Recorder.stopped[-1] == str(node.uri)
+    assert prop.connector is None
+    assert _saved_with(env, "isConnected")[-1] is False
+    assert len(Recorder.built) == 1
+
+
 # --------------------------------------------------------- AI deployments
 
 
@@ -240,6 +276,26 @@ def test_deployment_uses_the_owners_key(env):
     assert Recorder.started == [EX + "deployment"]
 
 
+def test_failed_deployment_replacement_stops_the_old_invoker(env):
+    alice = env.vault.vault_service.get_vault("alice")
+    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
+    node = _deployment(OWN_PATH)
+    old = env.ai.update_deployment_invoker(node, username="alice")
+    prop = types.SimpleNamespace(uri=EX + "inference", connector=None)
+    old.attach(prop)
+    env.ai.ai_inference_properties[prop.uri] = prop
+    alice.deleteSecret(OWN_PATH)
+
+    result = env.ai.update_deployment_invoker(node, username="alice")
+
+    assert result is None
+    assert env.ai.ai_model_invokers == {}
+    assert env.ai.ai_inference_properties == {}
+    assert Recorder.stopped[-1] == str(node.uri)
+    assert _saved_with(env, "isActive")[-1] is False
+    assert len(Recorder.built) == 1
+
+
 # ------------------------------------------------------------------ vault
 
 
@@ -250,3 +306,28 @@ def test_resolve_user_secret_never_reads_the_global_vault(env):
     with pytest.raises(env.vault.VaultOwnerRequired):
         env.vault.resolve_user_secret(None, GLOBAL_ONLY_PATH)
     assert env.vault.resolve_user_secret("alice", None) is None
+
+
+def test_resolve_user_secret_fails_closed(env, monkeypatch):
+    alice = env.vault.vault_service.get_vault("alice")
+    # A whitespace path is a path, not "no path".
+    with pytest.raises(env.vault.UnresolvedSecret):
+        env.vault.resolve_user_secret("alice", "   ")
+    # An empty stored value is no secret.
+    alice.storeSecret(OWN_PATH, "")
+    try:
+        with pytest.raises(env.vault.UnresolvedSecret):
+            env.vault.resolve_user_secret("alice", OWN_PATH)
+    finally:
+        alice.deleteSecret(OWN_PATH)
+
+    def unreadable(username):
+        raise PermissionError(f"/private/vault_{username}.properties")
+
+    monkeypatch.setattr(env.vault.vault_service, "get_vault", unreadable)
+    with pytest.raises(env.vault.UnresolvedSecret) as raised:
+        env.vault.resolve_user_secret("alice", OWN_PATH)
+    assert "/private" not in str(raised.value)
+    # Without a path no vault is opened.
+    assert env.vault.resolve_user_secret("alice", None) is None
+    assert env.vault.resolve_user_secret("alice", "") is None

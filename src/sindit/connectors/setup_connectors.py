@@ -340,6 +340,18 @@ def update_connection_node(
     except Exception as e:
         logger.error(f"Error updating connection node {node.uri}: {e}")
 
+        # A failed replacement (for example, a secret path that is not in the
+        # owner's vault) must not leave the old connector running with its
+        # previous secret while the graph says it is disconnected.
+        if replace and node is not None and str(node.uri) in connections:
+            try:
+                remove_connection_node(node)
+            except Exception as stop_error:
+                logger.warning(
+                    f"Error stopping connection {node.uri} after a failed "
+                    f"update: {stop_error}"
+                )
+
         # Change the isConnected property to False
         if node is not None:
             node.isConnected = False

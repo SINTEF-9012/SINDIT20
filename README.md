@@ -121,7 +121,10 @@ Tokens are signed with `SECRET_KEY` from the environment. Without it, the backen
 ---
 
 ### Secret paths of connections, dataspaces and AI deployments
-`passwordPath` and `tokenPath` (connections), `authenticationKeyPath` and `sinditCallbackKeyPath` (dataspaces) and `apiKeyPath` (AI deployments) name secrets in the owner's own vault (`/vault`). They are looked up there only, never in the global vault, which holds server secrets such as the token signing key. If a path is set but not in the owner's vault, the connector is not started (the dataspace test reports "connector not started"). A secret that only exists in the global vault (for example, stored before per-user vaults) must be stored again by its owner through `/vault`.
+`passwordPath` and `tokenPath` (connections), `authenticationKeyPath` and `sinditCallbackKeyPath` (dataspaces) and `apiKeyPath` (AI deployments) name secrets in the owner's own vault (`/vault`). They are looked up there only, never in the global vault, which holds server secrets such as the token signing key. If a path is set but not in the owner's vault (or its value is empty), the connector is not started and a connector it replaces is stopped (the dataspace test reports "connector not started"). A secret that only exists in the global vault (for example, stored before per-user vaults) must be stored again by its owner through `/vault`; never copy the server's `SECRET_KEY` into a user's vault.
+
+- With HashiCorp Vault (`USE_HASHICORP_VAULT`), the owner's secrets are the paths under the owner's prefix, and a path with `..` segments can still leave that prefix until B1.6b of the 2026-12 fix plan is merged. Do not rely on the owner-only lookup with HashiCorp Vault before then.
+- **Upgrading a deployment with in-memory authentication and no `SECRET_KEY` set:** before this change, a user could make a dataspace connection test, publish, sync or catalog request send the signing key stored in the global vault to a server of their choice. If users who should not see that key could create dataspaces, replace the key when upgrading: delete the `SECRET_KEY` entry from the global vault (or set a new `SECRET_KEY`) on every replica. Existing tokens become invalid and users log in again.
 
 ---
 

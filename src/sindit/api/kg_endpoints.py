@@ -262,9 +262,13 @@ async def create_connection(
         if result:
             # Start connection asynchronously
             # (task tracking handled in setup_connectors)
-            update_connection_node(
+            connector = update_connection_node(
                 node, replace=True, async_start=True, username=current_user.username
             )
+            if connector is None:
+                # Not created (for example, a secret path that is not in the
+                # owner's vault): nothing is starting.
+                return {"result": result}
             return {"result": result, "status": "connection_starting"}
         return {"result": result}
     except Exception as e:

@@ -67,17 +67,19 @@ def require_vault_owner(username: str | None) -> str:
 def resolve_user_secret(username: str | None, path: str | None) -> str | None:
     """Resolve *path* in the vault of *username* only.
 
-    Returns ``None`` if no path is given. Raises :class:`VaultOwnerRequired`
-    without a username, and :class:`UnresolvedSecret` if the path is set but
-    the user's vault has no value for it or cannot be read, so that callers
-    fail instead of connecting without the secret. The error names neither
-    the value nor the vault's own error text.
+    Raises :class:`VaultOwnerRequired` without a username. Returns ``None``
+    if no path is set (``None`` or empty), without opening a vault. Any other
+    path, whitespace included, is looked up literally; if the user's vault
+    cannot be opened or read, has no value for it, or holds an empty value,
+    this raises :class:`UnresolvedSecret`, so that callers fail instead of
+    connecting without the secret. The error names the path and the error
+    type, never the value or the vault's own error text.
     """
-    vault = get_vault_for_username(username)
-    if not path or not str(path).strip():
+    owner = require_vault_owner(username)
+    if path is None or str(path) == "":
         return None
     try:
-        value = vault.resolveSecret(str(path))
+        value = vault_service.get_vault(owner).resolveSecret(str(path))
     except Exception as e:  # noqa: BLE001 - vault backends raise various errors
         raise UnresolvedSecret(
             f"Secret path {str(path)!r} could not be read from the user's vault "
@@ -85,6 +87,10 @@ def resolve_user_secret(username: str | None, path: str | None) -> str | None:
         ) from None
     if value is None:
         raise UnresolvedSecret(f"Secret path {str(path)!r} is not in the user's vault")
+    if str(value) == "":
+        raise UnresolvedSecret(
+            f"Secret path {str(path)!r} is empty in the user's vault"
+        )
     return value
 
 

@@ -53,6 +53,8 @@ _FRESH = (
     "sindit.api.api",
     "sindit.api.authentication_endpoints",
     "sindit.api.dataspace_endpoints",
+    "sindit.api.kg_endpoints",
+    "sindit.connectors.setup_connectors",
     "sindit.dataspace.setup_dataspace",
     "sindit.initialize_authentication",
     "sindit.initialize_kg_connectors",
@@ -156,6 +158,8 @@ def api(tmp_path_factory):
             from sindit.api.api import app
             import sindit.api.authentication_endpoints as auth_endpoints
             import sindit.api.dataspace_endpoints as ds_endpoints
+            import sindit.api.kg_endpoints  # noqa: F401 - POST /kg/connection
+            import sindit.connectors.setup_connectors as setup_connectors
             import sindit.dataspace.setup_dataspace as setup_dataspace
             from sindit.initialize_authentication import workspaceService
             import sindit.initialize_vault as initialize_vault
@@ -182,6 +186,7 @@ def api(tmp_path_factory):
                 auth_endpoints=auth_endpoints,
                 ds_endpoints=ds_endpoints,
                 setup_dataspace=setup_dataspace,
+                setup_connectors=setup_connectors,
                 client=client,
                 kg=stand_in.sindit_kg_connector,
                 kg_service=stand_in.sindit_kg_connector._SINDITKGConnector__kg_service,
@@ -698,3 +703,53 @@ def test_rebuild_without_username_raises(fresh, server_secret, username):
 
     assert FakeEDC.keys == []
     assert FakeEDC.health_checks == []
+
+
+def test_a_healthy_dataspace_becomes_inactive_when_its_key_is_gone(fresh):
+    api = fresh
+    dataspace_uri = EX + "was-healthy"
+    alice = api.user_vault("alice")
+    alice.storeSecret(MANAGEMENT_KEY_PATH, secrets.token_hex(16))
+    _create_dataspace(
+        api, "alice", dataspace_uri, authenticationKeyPath=MANAGEMENT_KEY_PATH
+    )
+    kg = _in_graph(api, api.workspaces["alice"])
+    assert str(kg.get_dataspace_node_by_uri(dataspace_uri).isActive) == "True"
+
+    alice.deleteSecret(MANAGEMENT_KEY_PATH)
+    _create_dataspace(
+        api, "alice", dataspace_uri, authenticationKeyPath=MANAGEMENT_KEY_PATH
+    )
+
+    assert str(kg.get_dataspace_node_by_uri(dataspace_uri).isActive) == "False"
+    assert not any(k.endswith(f"::{dataspace_uri}") for k in api.registry)
+    response = api.client.post(
+        "/dataspace/test_connection",
+        params={"uri": dataspace_uri},
+        headers=_auth(api, "alice"),
+    )
+    assert response.json() == {"healthy": False, "reason": "connector not started"}
+
+
+def test_connection_route_does_not_report_starting_without_its_secret(
+    fresh, server_secret
+):
+    api = fresh
+    uri = EX + "connection"
+    try:
+        response = api.client.post(
+            "/kg/connection",
+            json={
+                "uri": uri,
+                "type": "mqtt",
+                "host": "broker.invalid",
+                "port": 1883,
+                "passwordPath": GLOBAL_ONLY_PATH,
+            },
+            headers=_auth(api, "alice"),
+        )
+    finally:
+        api.setup_connectors.connections.pop(uri, None)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"result": True}
+    assert uri not in api.setup_connectors.connections
