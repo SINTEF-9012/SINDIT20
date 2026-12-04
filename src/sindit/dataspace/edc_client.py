@@ -20,10 +20,10 @@ from sindit.util.log import logger
 
 
 def _status(response: requests.Response) -> str:
-    """Status code and reason of an EDC response, never its body: EDC error
-    bodies can echo asset data addresses, which hold the callback key."""
-    reason = getattr(response, "reason", None) or ""
-    return f"{response.status_code} {reason}".strip()
+    """The numeric status of an EDC response, nothing the server wrote: error
+    bodies (and, through proxies, reason phrases) can echo asset data
+    addresses, which hold the callback key."""
+    return f"HTTP {response.status_code}"
 
 
 class EDCManagementClientError(Exception):

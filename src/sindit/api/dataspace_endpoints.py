@@ -8,7 +8,11 @@ from sindit.api.api import app
 from sindit.api.authentication_endpoints import User, get_current_active_user
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.dataspace.connector_dataspace import _extract_node_uris
-from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
+from sindit.dataspace.edc_mapping import (
+    asset_belongs_to,
+    redact_asset_secrets,
+    sindit_uri_to_edc_asset_id,
+)
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
@@ -185,7 +189,10 @@ async def delete_dataspace_management(
     The deletion is done in three steps so resources don't dangle:
 
     1. Best-effort: clean up every SINDIT-published asset and contract
-       definition currently registered in the corresponding EDC.
+       definition currently registered in the corresponding EDC that this
+       dataspace node published. Asset ids derive from the node URI alone,
+       so another workspace's dataspace on the same EDC may own the offer
+       for the same URI; such offers are left alone.
     2. Stop and forget the in-process ``DataspaceConnector``.
     3. Delete the ``DataspaceManagement`` node from the knowledge graph.
 
@@ -199,9 +206,14 @@ async def delete_dataspace_management(
     connector = dataspace_connectors.get(_connector_key(ws.uri, node_uri))
     if connector is not None:
         try:
+            owned = {
+                a.get("@id")
+                for a in connector.client.list_assets()
+                if asset_belongs_to(a, connector.uri, connector.sindit_workspace_uri)
+            }
             for item in ds_node.dataspaceAssets or []:
                 item_uri = str(getattr(item, "uri", item))
-                if not item_uri:
+                if not item_uri or sindit_uri_to_edc_asset_id(item_uri) not in owned:
                     continue
                 try:
                     connector.unpublish_node(item_uri)
@@ -393,13 +405,12 @@ async def get_dataspace_catalog(
 async def dataspace_node_callback(
     dataspace_uri: str,
     node_uri: str,
-    workspace_uri: str | None = None,
-    depth: int
-    | None = Query(
-        None,
+    depth: int = Query(
+        1,
         deprecated=True,
         description="Ignored: published nodes are served at a fixed depth.",
     ),
+    workspace_uri: str | None = None,
     x_api_key: str = Header(None, alias="X-Api-Key"),
 ) -> Any:
     """Dedicated callback endpoint for the EDC data plane.
