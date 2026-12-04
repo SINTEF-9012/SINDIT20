@@ -27,7 +27,7 @@ TEMP_PREFIX = ".sindit-"
 TEMP_SUFFIX = ".tmp"
 
 # Errors of a folder fsync that mean "not supported here", not a failure.
-_FSYNC_UNSUPPORTED = {errno.EINVAL, errno.EBADF, errno.EROFS, errno.ENOTSUP}
+_FSYNC_UNSUPPORTED = {errno.EINVAL, errno.EBADF, errno.ENOTSUP}
 _FSYNC_UNSUPPORTED.add(getattr(errno, "EOPNOTSUPP", errno.ENOTSUP))
 
 _POSIX_MODES = os.name == "posix"
@@ -89,15 +89,23 @@ def _fsync_folder(folder: str, target: str) -> None:
         os.fsync(fd)
     except OSError as exc:
         if exc.errno not in _FSYNC_UNSUPPORTED:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            _close_quietly(fd)
             raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
+    except BaseException:
+        _close_quietly(fd)
+        raise
     try:
         os.close(fd)
     except OSError as exc:
         raise NotDurableError(exc.errno, "Folder sync failed", target) from exc
+
+
+def _close_quietly(fd: int) -> None:
+    """Close *fd* while another error is being raised."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def _check_existing(target: str, fd: int) -> None:
@@ -121,7 +129,7 @@ def _check_existing(target: str, fd: int) -> None:
         return
     try:
         os.fchown(fd, existing.st_uid, existing.st_gid)
-    except OSError as exc:
+    except PermissionError as exc:
         raise PermissionError(
             exc.errno,
             "The file's owner or group cannot be kept; make the backend's user "

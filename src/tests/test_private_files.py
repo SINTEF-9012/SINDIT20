@@ -204,13 +204,16 @@ def fail_on_folders(error_number):
 
 
 @posix_only
-def test_a_failed_folder_sync_is_reported_and_kept_in_memory(tmp_path, registry_path):
+@pytest.mark.parametrize("error_number", [errno.EIO, errno.EROFS])
+def test_a_failed_folder_sync_is_reported_and_kept_in_memory(
+    tmp_path, registry_path, error_number
+):
     """After the rename the file holds the new content; a folder sync that
     fails with a storage error is reported, and memory keeps the change."""
     vault_path = tmp_path / "vault.properties"
     vault = FsVault(str(vault_path))
     service = WorkspaceService()
-    with mock.patch.object(os, "fsync", fail_on_folders(errno.EIO)):
+    with mock.patch.object(os, "fsync", fail_on_folders(error_number)):
         with pytest.raises(private_file.NotDurableError):
             vault.storeSecret("conn/pass", "new")
         with pytest.raises(private_file.NotDurableError):
@@ -251,7 +254,47 @@ def test_a_folder_that_cannot_be_opened_or_closed_is_reported(tmp_path, failing)
 
 
 @posix_only
-@pytest.mark.parametrize("error_number", [errno.EINVAL, errno.ENOTSUP])
+def test_an_interrupted_folder_sync_closes_the_folder(tmp_path):
+    path = tmp_path / "vault.properties"
+    vault = FsVault(str(path))
+    real_fsync, real_close = os.fsync, os.close
+    closed = []
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise KeyboardInterrupt
+        return real_fsync(fd)
+
+    def close(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            closed.append(fd)
+        return real_close(fd)
+
+    with mock.patch.object(os, "fsync", fsync), mock.patch.object(os, "close", close):
+        with pytest.raises(KeyboardInterrupt):
+            vault.storeSecret("conn/pass", "new")
+    assert len(closed) == 1
+
+
+def test_a_storage_error_of_fchown_is_not_a_permission_error(tmp_path):
+    path = tmp_path / "vault.properties"
+    vault = FsVault(str(path))
+    vault.storeSecret("old", "kept")
+    before = path.read_bytes()
+    eio = fail(OSError(errno.EIO, "I/O error"))
+    with mock.patch.object(os, "stat", owned_by(path, 1)), mock.patch.object(
+        os, "fchown", eio, create=True
+    ):
+        with pytest.raises(OSError) as raised:
+            vault.storeSecret("new", "lost")
+    assert not isinstance(raised.value, PermissionError)
+    assert raised.value.errno == errno.EIO
+    assert path.read_bytes() == before
+    assert leftovers(tmp_path) == []
+
+
+@posix_only
+@pytest.mark.parametrize("error_number", [errno.EINVAL, errno.EBADF, errno.ENOTSUP])
 def test_an_unsupported_folder_sync_is_skipped(tmp_path, error_number):
     path = tmp_path / "vault.properties"
     with mock.patch.object(os, "fsync", fail_on_folders(error_number)):
@@ -335,7 +378,7 @@ def test_a_file_of_another_user_is_not_taken_over(tmp_path):
     assert leftovers(tmp_path) == []
 
 
-@not_root
+@posix_only
 def test_a_file_whose_group_cannot_be_kept_is_not_replaced(tmp_path):
     """The backend owns the file but is not in its group: refused, so the
     file keeps its bytes and group."""
