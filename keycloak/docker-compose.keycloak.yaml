@@ -1,4 +1,5 @@
-# Local development compose for the all-in-one Keycloak + PostgreSQL image.
+# Compose for the all-in-one Keycloak + PostgreSQL image (local development and
+# production behind a reverse proxy, see README.md).
 # Both services run inside a single container; PostgreSQL data is persisted in a volume.
 #
 # Build & start: docker compose --env-file .env -f docker-compose.keycloak.yaml up -d --build
@@ -12,13 +13,20 @@ services:
       KC_DB_USERNAME: ${KC_DB_USERNAME:?KC_DB_USERNAME is required}
       KC_DB_PASSWORD: ${KC_DB_PASSWORD:?KC_DB_PASSWORD is required}
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?KC_BOOTSTRAP_ADMIN_USERNAME is required}
-      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?KC_BOOTSTRAP_ADMIN_PASSWORD is required}
-      KC_HOSTNAME_STRICT: "false"
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?KC_BOOTSTRAP_ADMIN_PASSWORD is required, set a strong password in .env}
+      # Public URL of Keycloak. With it set, Keycloak builds every URL from it
+      # (hostname strict) instead of trusting the request's Host header.
+      KC_HOSTNAME: ${KC_HOSTNAME:?KC_HOSTNAME is required, the public URL of Keycloak}
+      # Secret of the confidential sindit client, filled into the realm import
+      # on the first start; the backend uses the same value.
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?KEYCLOAK_CLIENT_SECRET is required, see README.md}
+      STARTUP_TIMEOUT: ${STARTUP_TIMEOUT:-300}
     volumes:
       - data_postgres:/var/lib/postgresql/data
     ports:
       - "${KC_HTTP_BIND:-0.0.0.0}:${KC_HTTP_HOST_PORT:-8081}:8080"
-      - "9000:9000"
+      # Management interface (health, metrics): this host only.
+      - "127.0.0.1:9000:9000"
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000"]
       interval: 5s

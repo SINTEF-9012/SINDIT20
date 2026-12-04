@@ -351,7 +351,6 @@ _PASSWORD_LITERALS = [
 ]
 _SKIPPED_FILES = (
     "src/sindit/environment_and_configuration/user.json",
-    "keycloak/import/sindit-realm.json",  # B1.7b
     "uv.lock",
 )
 

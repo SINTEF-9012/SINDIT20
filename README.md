@@ -40,7 +40,7 @@ The image contains no accounts and no development files: the Docker entrypoint c
 ### Keycloak with Docker Compose
 With `USE_KEYCLOAK=True` in `docker_environment_backend.env`:
 
-- **Client secret:** Compose passes `KEYCLOAK_CLIENT_SECRET` from the shell, or from a `.env` file next to `docker-compose.yaml` (git-ignored, and kept out of the image's build context), for example `KEYCLOAK_CLIENT_SECRET=<the sindit client's secret from Keycloak>`. `docker_environment_backend.env` holds no client secret. Do not reuse the value in `dev_environment_backend.env`, which is for local development only.
+- **Client secret:** Compose passes `KEYCLOAK_CLIENT_SECRET` from the shell, or from a `.env` file next to `docker-compose.yaml` (git-ignored, and kept out of the image's build context), for example `KEYCLOAK_CLIENT_SECRET=<the sindit client's secret from Keycloak>`: the value of `KEYCLOAK_CLIENT_SECRET` in `keycloak/.env`, which Keycloak imported into the realm on its first start (see `keycloak/README.md`, *Realm import*). Neither `docker_environment_backend.env` nor `dev_environment_backend.env` holds a client secret; for a local run outside Docker, set it in your copy of `dev_environment_backend.env` without committing it.
 - **Server URL:** `KEYCLOAK_SERVER_URL` is the URL the backend container uses to reach Keycloak (`localhost` would be the backend container itself). The default, `http://host.docker.internal:8081`, reaches a Keycloak started with `keycloak/docker-compose.keycloak.yaml` on the same host with its default port and `KC_HTTP_BIND=0.0.0.0`. If Keycloak is bound to `127.0.0.1` or runs elsewhere, set its public URL instead.
 
 ### Vault and workspace files
