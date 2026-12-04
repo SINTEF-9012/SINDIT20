@@ -9,9 +9,12 @@ only a key with exactly that text.
 """
 
 import json
+import typing
 import unicodedata
 
 from pydantic import BaseModel
+
+from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel
 
 # A list index longer than this can't address a real message and could make
 # int() raise on very long digit strings.
@@ -39,43 +42,61 @@ def validate_streaming_path(path) -> None:
         raise InvalidStreamingPath("streamingPath must not contain empty segments")
 
 
-def _is_node(value) -> bool:
-    """A KG node in a request body: a model, or a dict that names its uri.
+def _has_model(annotation) -> bool:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return True
+    return any(_has_model(arg) for arg in typing.get_args(annotation))
 
-    Other dicts are opaque values (for example a JSON propertyValue stored as an
-    RDF literal) and are never searched for streaming paths.
+
+def _subclasses(cls):
+    for sub in cls.__subclasses__():
+        yield sub
+        yield from _subclasses(sub)
+
+
+def _node_fields() -> set:
+    """Names of fields that hold KG nodes (or lists of them), by schema.
+
+    Taken from the RDF models' type annotations: a field whose type includes a
+    pydantic model (e.g. ``assetProperties``) holds nodes; literal, string and
+    dict fields (e.g. ``propertyValue``) hold opaque values.
     """
-    return isinstance(value, BaseModel) or (isinstance(value, dict) and "uri" in value)
+    return {
+        name
+        for cls in _subclasses(RDFModel)
+        for name, field in cls.model_fields.items()
+        if _has_model(field.annotation)
+    }
 
 
 def check_streaming_paths(node) -> None:
     """Validate every streamingPath in a request body, including nested nodes.
 
-    ``node`` is a pydantic model or a plain dict (the generic update endpoint,
-    whose top-level dict is always a node). Only node fields are checked, and
-    only node-valued fields (or lists of nodes) are followed. A missing or
-    ``None`` streamingPath is allowed. Raises InvalidStreamingPath.
+    ``node`` is a pydantic model or the plain dict of the generic update
+    endpoint (whose top level is a node). Only node-valued fields, by schema,
+    are followed, whatever their content looks like; opaque values are never
+    searched. A missing or ``None`` streamingPath is allowed. Raises
+    InvalidStreamingPath.
     """
+    node_fields = _node_fields()
     seen = set()
-
-    def fields(value):
-        if isinstance(value, BaseModel):
-            return [(n, getattr(value, n, None)) for n in type(value).model_fields]
-        return list(value.items())
 
     def visit(value):
         if id(value) in seen:
             return
         seen.add(id(value))
-        for key, child in fields(value):
+        if isinstance(value, BaseModel):
+            items = [(n, getattr(value, n, None)) for n in type(value).model_fields]
+        else:
+            items = list(value.items())
+        for key, child in items:
             if key == "streamingPath":
                 if child is not None:
                     validate_streaming_path(child)
-            elif _is_node(child):
-                visit(child)
-            elif isinstance(child, (list, tuple)):
-                for item in child:
-                    if _is_node(item):
+            elif key in node_fields:
+                children = child if isinstance(child, (list, tuple)) else [child]
+                for item in children:
+                    if isinstance(item, (BaseModel, dict)):
                         visit(item)
 
     if isinstance(node, (BaseModel, dict)):

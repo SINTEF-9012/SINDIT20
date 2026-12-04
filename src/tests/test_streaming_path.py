@@ -23,7 +23,11 @@ from sindit.connectors.streaming_path import (
     extract_by_path,
     validate_streaming_path,
 )
-from sindit.knowledge_graph.graph_model import AbstractAsset, StreamingProperty
+from sindit.knowledge_graph.graph_model import (
+    AbstractAsset,
+    AbstractAssetProperty,
+    StreamingProperty,
+)
 
 MESSAGE = {
     "temperature": 21.5,
@@ -164,15 +168,31 @@ def test_body_check_accepts_valid_missing_and_null_paths(body):
     check_streaming_paths(body)
 
 
-def test_body_check_ignores_opaque_json_values():
+OPAQUE = {"uri": "urn:sample", "streamingPath": 5}  # JSON value, not a node
+
+
+def test_body_check_ignores_opaque_json_values_in_generic_updates():
     body = {
         "uri": "http://x/asset",
-        "assetProperties": [
-            {"uri": "http://x/p", "propertyValue": {"streamingPath": 5}},
-        ],
+        "assetProperties": [{"uri": "http://x/p", "propertyValue": OPAQUE}],
         "propertyValue": {"streamingPath": ["not", "a", "node"]},
     }
     check_streaming_paths(body)
+
+
+def test_body_check_ignores_opaque_json_values_in_typed_models():
+    asset = AbstractAsset(
+        uri="http://x/asset",
+        assetProperties=[AbstractAssetProperty(uri="http://x/p", propertyValue=OPAQUE)],
+    )
+    check_streaming_paths(asset)
+
+
+def test_body_check_follows_nested_nodes_without_uri():
+    # A nested property may be sent without a uri (it becomes a blank node).
+    body = {"uri": "http://x/asset", "assetProperties": [{"streamingPath": "a//b"}]}
+    with pytest.raises(InvalidStreamingPath):
+        check_streaming_paths(body)
 
 
 def test_body_check_still_rejects_invalid_nested_node_next_to_opaque_value():
