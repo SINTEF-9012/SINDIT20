@@ -201,6 +201,12 @@ The create endpoints (`POST /kg/sindit_kg`, `/kg/asset`, `/kg/connection`, `/kg/
 
 `POST /kg/node` changes only the keys given. When it changes the stored value of a setting of a connection or a property (for example an MQTT topic or streaming path, an S3 bucket or key, a host), the running connector or property is rebuilt from the stored node, as if the node had been saved with its create endpoint; a connection's properties move to the new connector. Sending unchanged settings, or changing only the label, descriptions, name, semantic ID or unit, restarts nothing. When an S3 property's bucket, key or connection changes, its old URL is removed until a URL for the new object is ready (the old object is kept). An MQTT property without a topic receives nothing until a topic is set. Only the node named by `uri` is refreshed, not nodes nested in the body; AI deployments and inference properties keep their invokers (save them with their own endpoints).
 
+### Deleting nodes and relationships
+`DELETE /kg/node` deletes a node with the references to it and its relationships, stops its connector or property and removes it from the caller's dataspaces that publish it. `DELETE /kg/relationship` deletes relationships only: a URI the workspace has no node for answers 404, a node that is not a relationship 422 (delete it with `DELETE /kg/node`).
+
+### Property value types
+A value a connector or model writes to a property is converted to the property's `propertyDataType`, when it is one of the XSD types `string`, `integer`, `int`, `float`, `double`, `boolean`, `dateTime` or `dateTimeStamp` (the full URI, matched exactly). Booleans are read from `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off` in any case; an integer type takes whole numbers only (`12`, `12.0`). A value that does not convert, or has another data type or none, is stored as text. A JSON value is stored as JSON text: an object's members are converted one by one, lists and nested objects are kept as JSON.
+
 ### Streaming property paths
 A streaming (MQTT) property's `streamingPath` says which value of a JSON message the property reads. It is a lookup path, never code:
 

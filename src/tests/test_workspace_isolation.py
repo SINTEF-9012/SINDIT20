@@ -3464,3 +3464,70 @@ def test_of_two_concurrent_creates_of_one_uri_only_one_succeeds(fresh):
     assert released == [True]
     assert sorted(statuses) == [200, 409]
     assert str(_node(api, "alice", NEW).label) == "first"
+
+
+# Node update and delete details (B3.9).
+
+
+def test_the_relationship_delete_refuses_other_nodes(seeded):
+    """BE-34: ``DELETE /kg/relationship`` deleted any node it was given (with
+    its references and relationships), without the connector and dataspace
+    cleanup of ``DELETE /kg/node``. Now another class answers 422 and nothing
+    is deleted."""
+    api = seeded
+    before = _triples(api, "alice", NODE)
+
+    response = api.client.delete(
+        "/kg/relationship",
+        params={"relationship_uri": NODE},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 422, response.text
+    assert _triples(api, "alice", NODE) == before
+    assert _in_workspace(api, "alice", RELATIONSHIP)
+
+
+def test_the_relationship_delete_answers_404_for_an_unknown_uri(seeded):
+    api = seeded
+
+    response = api.client.delete(
+        "/kg/relationship",
+        params={"relationship_uri": NEW},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 404, response.text
+
+
+def test_a_relationship_is_deleted_with_the_references_to_it(seeded):
+    api = seeded
+    graph = api.kg_service.dataset.graph(URIRef(api.workspaces["alice"]))
+    graph.add((URIRef(NODE), RDFS.seeAlso, URIRef(RELATIONSHIP)))
+
+    response = api.client.delete(
+        "/kg/relationship",
+        params={"relationship_uri": RELATIONSHIP},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 200, response.text
+    assert not _in_workspace(api, "alice", RELATIONSHIP)
+    assert (URIRef(NODE), RDFS.seeAlso, URIRef(RELATIONSHIP)) not in graph
+    assert _in_workspace(api, "alice", NODE)
+    assert _in_workspace(api, "bob", RELATIONSHIP)
+
+
+def test_a_collection_without_properties_is_created(fresh):
+    """BE-58: without ``collectionProperties`` the collection was saved and
+    the answer was 500."""
+    api = fresh
+
+    response = api.client.post(
+        "/kg/property_collection",
+        json={"uri": NEW, "label": "empty"},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 200, response.text
+    assert isinstance(_node(api, "alice", NEW), PropertyCollection)

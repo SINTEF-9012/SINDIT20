@@ -584,7 +584,8 @@ def create_property_collection(
         if result:
             # Update all collection properties asynchronously
             # (task tracking handled in setup_connectors)
-            for prop in node.collectionProperties:
+            # A collection may be created without properties (BE-58).
+            for prop in node.collectionProperties or []:
                 if isinstance(prop, AbstractAssetProperty):
                     update_property_node(
                         prop,

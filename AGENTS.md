@@ -113,7 +113,8 @@ The `RDFModel` base class combines Pydantic validation with RDF serialization:
 - Provides `rdf()` method for turtle serialization
 - `deserialize()` for loading from RDF graphs
 - Handles circular references and nested objects
-- Maps Python types to XSD datatypes
+- Maps Python types to XSD datatypes; `reverse_to_type()` converts a value to an XSD datatype matched by exact URI (or a Python type), keeps dicts and lists as they are and falls back to text (BE-56)
+- Every subclass maps `label` to `rdfs:label` when it is defined (`__pydantic_init_subclass__`), so `update_node` sees it before any instance exists (BE-59)
 
 ### 2. Domain Models (`knowledge_graph/graph_model.py`)
 Core entities representing digital twin concepts:
@@ -176,6 +177,7 @@ All endpoints require OAuth2 authentication token.
 - `POST /kg/asset`, `/kg/connection`, `/kg/timeseries_property`, etc. - Create entities. They only create (X-01, decision 3): a URI with any triple in the workspace, also of a node sent in full inside the body (not a `{"uri"}` reference), answers 409 and nothing is saved or started, unless `overwrite=true` (query) replaces it. `SINDITKGConnector.check_new` and `save_node(node, overwrite=False)` raise `NodeExists` (`replaceable` false for a node of another class); check and write run under the workspace write lock (one backend process per repository); `api/create_only.py` has the parameter and the 409. Same for `POST /dataspace/management`; the AI create routes and `POST /kg/relationship` still replace.
 - `POST /kg/node` - Update a node (PATCH-style). If it changes the stored value of a setting of a connection or property (any key but `label`, descriptions, `propertyName`, `propertySemanticID`, `propertyUnit`, values, status: `_DESCRIPTIVE_KEYS` in `kg_endpoints.py`; `update_node(changed_keys=...)` reports what changed), the node's runtime is rebuilt from the stored node in the caller's workspace, as its create endpoint does (BE-18); a changed S3 object reference clears the old URL in the same graph update (`clear_when_changed`). Nested nodes in the body and AI nodes are not refreshed. An MQTT property without a topic gets no runtime; a topic filter no attached property uses any more is unsubscribed
 - `DELETE /kg/node` - Delete by URI
+- `DELETE /kg/relationship` - Deletes relationships only: 404 for a URI without a class, 422 for a node of another class (`SINDITKGConnector.stored_classes`); a relationship has no runtime and is never published, so it has no cleanup besides its triples (BE-34)
 - `GET /kg/stream` - A stream of JSON chunks (not SSE), one per new value of a streaming, timeseries or AI inference property
 - `GET /kg/advanced_search_node` - Search with filters
 - The node routes (`/kg/node`, `/kg/nodes`, `/kg/nodes_by_type`, advanced search) answer with one union of every node class, `AnyNode` in `kg_endpoints.py`; a class added to `NodeURIClassMapping` goes there too

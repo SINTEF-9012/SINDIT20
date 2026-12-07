@@ -1,6 +1,7 @@
 from typing import List
 from fastapi import Body, HTTPException, Depends
 from pydantic import TypeAdapter
+from rdflib import URIRef
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
@@ -12,6 +13,7 @@ from sindit.api.workspace_writes import one_write_per_workspace
 
 from sindit.knowledge_graph.relationship_model import (
     RelationshipUnion,
+    RelationshipURIClassMapping,
 )
 
 from sindit.util.log import logger
@@ -102,8 +104,25 @@ def delete_relationship(
 ) -> dict:
     """
     Delete a relationship from the knowledge graph by its URI.
-    Bypasses node-class resolution that is not needed for relationships.
+
+    Only relationships are deleted here (BE-34): a URI with no class in the
+    workspace answers 404, a node of another class 422 (delete it with
+    `DELETE /kg/node`, which also stops its connectors and unpublishes it).
+    A relationship has no runtime and is not published, so deleting its
+    triples and the references to it is all there is to clean up.
     """
+    try:
+        classes = workspace.kg.stored_classes(relationship_uri)
+    except Exception as e:
+        logger.error(f"Error reading the class of {relationship_uri}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    if not classes:
+        raise HTTPException(status_code=404, detail="Relationship not found")
+    if any(URIRef(c) not in RelationshipURIClassMapping for c in classes):
+        raise HTTPException(
+            status_code=422,
+            detail="Not a relationship; delete other nodes with DELETE /kg/node",
+        )
     try:
         result = workspace.kg.delete_node(relationship_uri)
         return {"result": result}

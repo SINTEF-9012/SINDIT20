@@ -1068,6 +1068,14 @@ class SINDITKGConnector:
         df = pd.read_csv(StringIO(query_result), sep=",")
         return df["class"][0] if len(df) > 0 else None
 
+    def stored_classes(self, uri) -> set[str]:
+        """The classes (``rdf:type``) stored for ``uri`` in the graph."""
+        query = self._query(
+            get_class_uri_by_uri_query_file, node_uri=sparql_iri(str(uri))
+        )
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        return set(pd.read_csv(StringIO(query_result), sep=",")["class"])
+
     def _has_triples(self, uri) -> bool:
         query = self._query(node_has_triples_query_file, node_uri=sparql_iri(str(uri)))
         query_result = self.__kg_service.graph_query(query, "text/csv")

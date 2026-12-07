@@ -39,6 +39,59 @@ class URIRefNode(BaseModel):
         return f"uri: {self.uri}"
 
 
+_TRUE = {"true", "1", "yes", "on"}
+_FALSE = {"false", "0", "no", "off"}
+
+
+def _to_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE:
+            return True
+        if text in _FALSE:
+            return False
+        raise ValueError("not a boolean")
+    return bool(value)
+
+
+def _to_int(value: Any) -> int:
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            value = float(value)
+    if hasattr(value, "is_integer") and not value.is_integer():
+        raise ValueError("not an integer")  # never truncate a fraction
+    return int(value)
+
+
+def _to_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(value)
+
+
+# The XSD datatypes values are converted to, by exact URI (BE-56).
+_XSD_TYPES = {
+    str(XSD.string): str,
+    str(XSD.integer): int,
+    str(XSD.int): int,
+    str(XSD.float): float,
+    str(XSD.double): float,
+    str(XSD.boolean): bool,
+    str(XSD.dateTime): datetime,
+    str(XSD.dateTimeStamp): datetime,
+}
+_PARSERS = {
+    str: str,
+    int: _to_int,
+    float: float,
+    bool: _to_bool,
+    dict: json.loads,
+    datetime: _to_datetime,
+}
+
+
 class RDFModel(BaseModel):
     """RDF Model
     Limitations:
@@ -96,8 +149,14 @@ class RDFModel(BaseModel):
                 f"mapping in {self.__class__.__name__} class is not defined."
             )
 
-        if hasattr(self, "label"):
-            self.mapping["label"] = RDFS.label
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs):
+        """Every model maps ``label`` to rdfs:label from its definition on, not
+        only once an instance has been created (BE-59): ``update_node`` reads
+        the mapping without creating one first."""
+        super().__pydantic_init_subclass__(**kwargs)
+        if cls.mapping is not None:
+            cls.mapping.setdefault("label", RDFS.label)
 
     """ def assign_constructor_vars(self, local_vars: locals):
         for key, val in local_vars.items():
@@ -257,27 +316,26 @@ class RDFModel(BaseModel):
 
         return new_val
 
+    @staticmethod
     def reverse_to_type(value: Any, value_type_hint: Any) -> Any:
-        # Convert the value to the correct data type
-        # TODO: Should check for other xsd types
-        new_val = str(value)
+        """Convert ``value`` to the type ``value_type_hint`` names: an XSD
+        datatype URI, matched exactly, or a Python type (BE-56). JSON
+        structures (dict, list) are returned unchanged, so they are stored as
+        JSON. A value without a known type, or that does not convert (such as
+        2.5 for an integer), becomes its text."""
+        if isinstance(value, (dict, list, tuple)):
+            return value
+        if isinstance(value_type_hint, type):
+            target = value_type_hint
+        else:
+            target = _XSD_TYPES.get(str(value_type_hint))
+        parse = _PARSERS.get(target)
+        if parse is None:
+            return str(value)
         try:
-            if "str" in str(value_type_hint):
-                new_val = str(value)
-            elif "int" in str(value_type_hint):
-                new_val = int(value)
-            elif "float" in str(value_type_hint):
-                new_val = float(value)
-            elif "bool" in str(value_type_hint):
-                new_val = bool(value)
-            elif "dict" in str(value_type_hint):
-                new_val = json.loads(value)
-            elif "datetime" in str(value_type_hint):
-                new_val = datetime.fromisoformat(value)
-            # Add more type conversions if needed
-        except Exception:
-            new_val = str(value)
-        return new_val
+            return parse(value)
+        except (ValueError, TypeError, OverflowError):
+            return str(value)
 
     def _reverse_attr(value: Any, value_type_hint: Any) -> None:
         new_val = value

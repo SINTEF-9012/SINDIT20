@@ -1,5 +1,6 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
+import json
 import threading
 from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel, URIRefNode
 from sindit.util.log import logger
@@ -187,6 +188,9 @@ class Property(ABC):
                     node_value = {}
                     for key, item in value.items():
                         node_value[key] = RDFModel.reverse_to_type(item, data_type)
+                elif isinstance(value, (list, tuple)):
+                    # One JSON text, not Python's repr of the list (BE-56).
+                    node_value = json.dumps(value, default=str)
                 else:
                     node_value = RDFModel.reverse_to_type(value, data_type)
 
