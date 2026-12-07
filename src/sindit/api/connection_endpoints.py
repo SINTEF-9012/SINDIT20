@@ -6,7 +6,12 @@ from sindit.connectors.setup_connectors import (
 
 from sindit.util.log import logger
 from sindit.api.api import app
-from sindit.api.authentication_endpoints import User, get_current_active_user
+from sindit.api.authentication_endpoints import (
+    RequestWorkspace,
+    User,
+    get_current_active_user,
+    get_request_workspace,
+)
 from fastapi import Depends, BackgroundTasks, HTTPException
 import threading
 
@@ -42,7 +47,7 @@ _refresh_lock = threading.Lock()
 )
 async def refresh_connections_and_properties(
     replace: bool = False,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
@@ -70,7 +75,10 @@ async def refresh_connections_and_properties(
         try:
             logger.info(f"Starting connections/properties refresh (replace={replace})")
             initialize_connections_and_properties(
-                replace=replace, async_start=True, username=current_user.username
+                replace=replace,
+                async_start=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
             logger.info("Connections and properties refresh completed")
         except Exception as e:
@@ -149,7 +157,7 @@ async def get_refresh_status(
 async def refresh_connection_by_uri(
     connection_uri: str,
     replace: bool = False,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
@@ -186,7 +194,8 @@ async def refresh_connection_by_uri(
                 connection_uri,
                 replace=replace,
                 async_start=True,
-                username=current_user.username,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
             logger.info(f"Connection {connection_uri} refresh completed")
         except Exception as e:
@@ -239,7 +248,7 @@ async def refresh_connection_by_uri(
 async def refresh_property_by_uri(
     property_uri: str,
     replace: bool = False,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
@@ -276,7 +285,8 @@ async def refresh_property_by_uri(
                 property_uri,
                 replace=replace,
                 async_start=True,
-                username=current_user.username,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
             logger.info(f"Property {property_uri} refresh completed")
         except Exception as e:

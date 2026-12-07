@@ -8,6 +8,7 @@ from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import 
 from sindit.knowledge_graph.graph_model import (
     GRAPH_MODEL,
     KG_NS,
+    Connection,
     NodeURIClassMapping,
 )
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
@@ -21,10 +22,11 @@ from sindit.knowledge_graph.sparql_values import (
     sparql_int,
     sparql_iri,
     sparql_literal,
+    sparql_term,
     sparql_triples,
     sparql_value,
 )
-from rdflib import RDF, XSD, BNode, Graph, URIRef
+from rdflib import RDF, XSD, BNode, Graph, Literal, URIRef
 
 # from initialize_connectors import update_connection_node, update_propery_node
 
@@ -38,6 +40,9 @@ insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
 delete_blank_objects_query_file = "knowledge_graph/queries/delete_blank_objects.sparql"
 update_if_matches_query_file = "knowledge_graph/queries/update_if_matches.sparql"
+set_connection_status_query_file = (
+    "knowledge_graph/queries/set_connection_status.sparql"
+)
 get_uris_by_class_uri_query_file = (
     "knowledge_graph/queries/get_uris_by_class_uri.sparql"
 )
@@ -818,6 +823,28 @@ class SINDITKGConnector:
         result = self.__kg_service.graph_update(query)
         if not result.ok:
             raise Exception(f"Failed to update the node. Reason: {result.content}")
+        return True
+
+    def set_connection_status(self, connection_uri: str, is_connected: bool):
+        """Set the stored ``isConnected`` of the connection
+        ``connection_uri`` in this graph, replacing every stored value.
+
+        One SPARQL update: no other value of the node is read or written, and
+        nothing is written unless the connection is stored in this graph when
+        the update runs."""
+        query = self._query(
+            set_connection_status_query_file,
+            node_uri=sparql_iri(str(connection_uri)),
+            status_predicate=sparql_iri(str(Connection.mapping["isConnected"])),
+            status=sparql_term(Literal(bool(is_connected))),
+            rdf_type=sparql_iri(str(RDF.type)),
+            connection_class=sparql_iri(str(Connection.CLASS_URI)),
+        )
+        result = self.__kg_service.graph_update(query)
+        if not result.ok:
+            raise Exception(
+                f"Failed to set the connection status. Reason: {result.content}"
+            )
         return True
 
     def save_node(

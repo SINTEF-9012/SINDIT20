@@ -542,3 +542,84 @@ def test_a_legacy_connection_start_failing_after_a_graph_change(elsewhere):
     alice_connection = _node(api, "alice", CONNECTION)
     assert str(alice_connection.host) == "broker.invalid"
     assert alice_connection.isConnected is False
+
+
+def test_a_refresh_keeps_the_callers_workspace_when_the_graph_moves(
+    elsewhere, monkeypatch
+):
+    """Alice's refresh reads her connection and builds its runtime through
+    her request's workspace. Another request moving the shared connector to
+    Bob's graph while the secrets are resolved (between reading the node and
+    building the runtime) changes nothing: the runtime and its failed start
+    stay in Alice's workspace, and Bob's connection with the same URI is
+    untouched."""
+    api = elsewhere
+    _in_graph(api, "bob").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
+    )
+    select = SINDITKGConnector.set_graph_uri  # the fixture holds the shared one
+    select(api.kg, api.workspaces["alice"])
+    resolve = api.connectors.resolve_user_secret
+
+    def resolve_while_bob_selects(username, path):
+        select(api.kg, api.workspaces["bob"])
+        return resolve(username, path)
+
+    monkeypatch.setattr(
+        api.connectors, "resolve_user_secret", resolve_while_bob_selects
+    )
+    FakeMQTTClient.unreachable = True
+
+    response = api.client.post("/connections/refresh", headers=_auth(api, "alice"))
+    assert response.status_code == 200, response.text
+    api.pool.drain()
+
+    runtime = api.connectors.connections[CONNECTION]
+    assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
+    bob_connection = _node(api, "bob", CONNECTION)
+    assert str(bob_connection.host) == "bob.invalid"
+    assert bob_connection.isConnected is None
+    assert _node(api, "alice", CONNECTION).isConnected is False
+
+
+def _statuses(api, user):
+    graph = api.kg_service.dataset.graph(URIRef(api.workspaces[user]))
+    predicate = Connection.mapping["isConnected"]
+    return [o.toPython() for o in graph.objects(URIRef(CONNECTION), predicate)]
+
+
+def test_a_failed_start_sets_the_status_in_one_update(fresh, monkeypatch):
+    """The status is replaced by a single update that reads nothing first,
+    so a status saved concurrently cannot be left next to it; nothing is
+    written for a connection that is not stored in the graph."""
+    api = fresh
+    alice_kg = _in_graph(api, "alice")
+    runtime = types.SimpleNamespace(
+        uri=CONNECTION, kg_connector=alice_kg, is_connected=True
+    )
+    api.connectors._mark_start_failed(runtime)
+    assert not _in_workspace(api, "alice", CONNECTION)
+
+    alice_kg.save_node(
+        Connection(
+            uri=CONNECTION,
+            type="mqtt",
+            host="broker.invalid",
+            port=1883,
+            isConnected=True,
+        )
+    )
+    reads = []
+    query = api.kg_service.graph_query
+    monkeypatch.setattr(
+        api.kg_service,
+        "graph_query",
+        lambda q, accept: reads.append(q) or query(q, accept),
+    )
+
+    api.connectors._mark_start_failed(runtime)
+
+    assert reads == []
+    assert _statuses(api, "alice") == [False]
+    assert runtime.is_connected is False
+    assert str(_node(api, "alice", CONNECTION).host) == "broker.invalid"

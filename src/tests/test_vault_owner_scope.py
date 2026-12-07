@@ -259,7 +259,7 @@ def test_failed_connection_replacement_leaves_the_old_one_running(env):
 def _refresh_nodes(env, monkeypatch, connection, prop_node):
     """Make the bulk refresh see ``connection`` and ``prop_node``."""
 
-    def nodes(class_uri, batch_size=50):
+    def nodes(class_uri, batch_size=50, kg=None):
         if class_uri == Connection.CLASS_URI:
             return iter([connection])
         return iter([prop_node])

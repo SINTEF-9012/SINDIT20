@@ -250,7 +250,7 @@ async def create_asset(
 @app.post("/kg/connection", tags=["Knowledge Graph"])
 async def create_connection(
     node: Connection,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a connection node to the knowledge graph.
@@ -267,12 +267,16 @@ async def create_connection(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # Start connection asynchronously
             # (task tracking handled in setup_connectors)
             connector = update_connection_node(
-                node, replace=True, async_start=True, username=current_user.username
+                node,
+                replace=True,
+                async_start=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
             if connector is None:
                 # Not created (for example, a secret path that is not in the
@@ -289,7 +293,7 @@ async def create_connection(
 @app.post("/kg/asset_property", tags=["Knowledge Graph"])
 async def create_asset_property(
     node: AbstractAssetProperty,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save an abstract asset property node to the knowledge graph.
@@ -302,11 +306,15 @@ async def create_asset_property(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
-                node, replace=True, async_start=True, username=current_user.username
+                node,
+                replace=True,
+                async_start=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
         return {"result": result}
     except Exception as e:
@@ -318,7 +326,7 @@ async def create_asset_property(
 @app.post("/kg/database_property", tags=["Knowledge Graph"])
 async def create_database_property(
     node: DatabaseProperty,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a database property node to the knowledge graph.
@@ -331,11 +339,15 @@ async def create_database_property(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
-                node, replace=True, async_start=True, username=current_user.username
+                node,
+                replace=True,
+                async_start=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
         return {"result": result}
     except Exception as e:
@@ -393,7 +405,7 @@ async def create_streaming_property(
 @app.post("/kg/timeseries_property", tags=["Knowledge Graph"])
 async def create_timeseries_property(
     node: TimeseriesProperty,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a timeseries property node to the knowledge graph.
@@ -406,11 +418,15 @@ async def create_timeseries_property(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
-                node, replace=True, async_start=True, username=current_user.username
+                node,
+                replace=True,
+                async_start=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
         return {"result": result}
     except Exception as e:
@@ -422,7 +438,7 @@ async def create_timeseries_property(
 @app.post("/kg/file", tags=["Knowledge Graph"], deprecated=True)
 async def create_file(
     node: File,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a file node to the knowledge graph.
@@ -438,11 +454,15 @@ async def create_file(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
-                node, replace=True, async_start=True, username=current_user.username
+                node,
+                replace=True,
+                async_start=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
         return {"result": result}
     except Exception as e:
@@ -454,7 +474,7 @@ async def create_file(
 @app.post("/kg/s3_object", tags=["Knowledge Graph"])
 async def create_s3_object(
     node: S3ObjectProperty,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create new or add existing S3 object node to the knowledge graph.
@@ -468,11 +488,15 @@ async def create_s3_object(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
-                node, replace=True, async_start=True, username=current_user.username
+                node,
+                replace=True,
+                async_start=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
         return {"result": result}
     except Exception as e:
@@ -483,7 +507,7 @@ async def create_s3_object(
 @app.post("/kg/property_collection", tags=["Knowledge Graph"])
 async def create_property_collection(
     node: PropertyCollection,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a property collection node to the knowledge graph.
@@ -496,7 +520,7 @@ async def create_property_collection(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # Update all collection properties asynchronously
             # (task tracking handled in setup_connectors)
@@ -506,7 +530,8 @@ async def create_property_collection(
                         prop,
                         replace=True,
                         async_start=True,
-                        username=current_user.username,
+                        username=workspace.user.username,
+                        kg_connector=workspace.kg,
                     )
         return {"result": result}
     except Exception as e:

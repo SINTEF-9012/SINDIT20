@@ -1,0 +1,19 @@
+# Set a stored connection's status in one update: every stored value is
+# replaced, and nothing is written unless the connection is stored in this
+# graph when the update runs.
+DELETE {
+  GRAPH [graph_uri] {
+    [node_uri] [status_predicate] ?old .
+  }
+}
+INSERT {
+  GRAPH [graph_uri] {
+    [node_uri] [status_predicate] [status] .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    [node_uri] [rdf_type] [connection_class] .
+    OPTIONAL { [node_uri] [status_predicate] ?old . }
+  }
+}
