@@ -66,6 +66,17 @@ def _kg(kg_connector: SINDITKGConnector | None) -> SINDITKGConnector:
     return kg_connector if kg_connector is not None else sindit_kg_connector
 
 
+def _foreign(runtime, kg: SINDITKGConnector) -> bool:
+    """``runtime`` (an invoker found by URI) belongs to another workspace
+    than ``kg``. The registries are keyed by URI only until B2.2 (BE-12), so
+    the same URI in two workspaces finds one invoker: it is then neither
+    used, replaced nor given the other workspace's observers, so no model
+    gets another workspace's data and no prediction lands in another
+    workspace (BE-01)."""
+    own = getattr(runtime, "kg_connector", None)
+    return own is None or own.get_graph_uri() != kg.get_graph_uri()
+
+
 def _iter_nodes_by_class(
     class_uri: str,
     batch_size: int = 50,
@@ -142,8 +153,16 @@ def _update_deployment_invoker_sync(
     kg = _kg(kg_connector)
     node_uri = str(node.uri)
 
-    if node_uri in ai_model_invokers and not replace:
-        return ai_model_invokers[node_uri]
+    existing = ai_model_invokers.get(node_uri)
+    if existing is not None and _foreign(existing, kg):
+        logger.warning(
+            "update_deployment_invoker: %s runs for another workspace; "
+            "left unchanged",
+            node_uri,
+        )
+        return None
+    if existing is not None and not replace:
+        return existing
 
     # Resolve the API key in the owner's vault only, never the global one
     # (BE-06); secret never stored/logged. A path that is set but not in that
@@ -184,9 +203,11 @@ def _update_deployment_invoker_sync(
         update_interval=update_interval,
     )
 
-    # Re-attach property invokers that were on the old invoker
+    # Re-attach property invokers that were on the old invoker (of this
+    # workspace, see ``_foreign``)
     for prop_invoker in old_observers.values():
-        invoker.attach(prop_invoker)
+        if not _foreign(prop_invoker, kg):
+            invoker.attach(prop_invoker)
 
     ai_model_invokers[node_uri] = invoker
 
@@ -274,8 +295,16 @@ def update_inference_property_node(
     kg = _kg(kg_connector)
     node_uri = str(node.uri)
 
-    if node_uri in ai_inference_properties and not replace:
-        return ai_inference_properties[node_uri]
+    existing = ai_inference_properties.get(node_uri)
+    if existing is not None and _foreign(existing, kg):
+        logger.warning(
+            "update_inference_property_node: %s runs for another workspace; "
+            "left unchanged",
+            node_uri,
+        )
+        return None
+    if existing is not None and not replace:
+        return existing
 
     # Resolve the referenced deployment
     deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
@@ -302,7 +331,7 @@ def update_inference_property_node(
         )
 
     invoker = ai_model_invokers.get(deployment_uri)
-    if invoker is None:
+    if invoker is None or _foreign(invoker, kg):
         logger.warning(
             "update_inference_property_node: no active invoker for deployment %s",
             deployment_uri,
@@ -399,12 +428,10 @@ def invoke_and_update(
     if not isinstance(node, AIInferenceProperty):
         raise ValueError(f"No AIInferenceProperty found at URI: {property_uri}")
 
-    # Ensure property invoker exists
-    prop_invoker = ai_inference_properties.get(property_uri)
-    if prop_invoker is None:
-        prop_invoker = update_inference_property_node(
-            node, replace=False, username=username, kg_connector=kg
-        )
+    # Ensure property invoker exists (``None`` for one of another workspace)
+    prop_invoker = update_inference_property_node(
+        node, replace=False, username=username, kg_connector=kg
+    )
     if prop_invoker is None:
         raise RuntimeError(
             f"Could not create a property invoker for {property_uri}. "
@@ -414,7 +441,7 @@ def invoke_and_update(
     # Resolve the deployment invoker
     deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
     invoker = ai_model_invokers.get(deployment_uri)  # type: ignore[arg-type]
-    if invoker is None:
+    if invoker is None or _foreign(invoker, kg):
         raise RuntimeError(f"No active AIModelInvoker for deployment {deployment_uri}")
 
     # Run inference synchronously

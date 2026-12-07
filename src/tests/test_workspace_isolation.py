@@ -867,18 +867,9 @@ def test_the_stream_generator_keeps_its_workspace(pinned):
     assert json.loads(asyncio.run(first()))["propertyDescription"] == "alice's"
 
 
-@pytest.mark.parametrize(
-    "path, params, called",
-    [
-        ("/ai_inference/invoke", {"property_uri": PREDICTION}, "invoke_and_update"),
-        ("/ai_inference/refresh", {}, "initialize_ai_inference"),
-    ],
-)
-def test_ai_routes_pass_the_callers_workspace(
-    pinned, monkeypatch, path, params, called
-):
-    """The AI routes hand what they call (also in a background task) the
-    caller's workspace, not the shared connector."""
+def test_invoke_passes_the_callers_workspace(pinned, monkeypatch):
+    """``POST /ai_inference/invoke`` hands what it calls the caller's
+    workspace, not the shared connector."""
     api = pinned
     given = []
 
@@ -886,9 +877,13 @@ def test_ai_routes_pass_the_callers_workspace(
         given.append(kg_connector)
         return {}
 
-    monkeypatch.setattr(api.ai_endpoints, called, record)
+    monkeypatch.setattr(api.ai_endpoints, "invoke_and_update", record)
 
-    response = api.client.post(path, params=params, headers=_auth(api, "alice"))
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "alice"),
+    )
 
     assert response.status_code == 200, response.text
     assert len(given) == 1
@@ -896,42 +891,120 @@ def test_ai_routes_pass_the_callers_workspace(
     assert given[0].get_graph_uri() == api.workspaces["alice"]
 
 
-def test_an_ai_invoker_reads_and_writes_the_callers_workspace(pinned, monkeypatch):
-    """Alice's inference property uses her deployment (Bob's at the same URI
-    has no endpoint); the invokers built for it are bound to her workspace,
-    and the deployment's status lands there."""
-    api = pinned
-    setup_ai = sys.modules["sindit.ai_inference.setup_ai_inference"]
-    monkeypatch.setattr(setup_ai.AIModelInvoker, "_poll_loop", lambda self: None)
-    _in_graph(api, "alice").save_node(
-        AIModelDeployment(
-            uri=DEPLOYMENT,
-            deploymentDescription="alice's deployment",
-            endpointUrl="http://model.invalid/predict",
-        )
+def _deployment(user, endpoint):
+    return AIModelDeployment(
+        uri=DEPLOYMENT,
+        deploymentDescription=f"{user}'s deployment",
+        endpointUrl=endpoint,
     )
-    bob_before = _triples(api, "bob", DEPLOYMENT)
-    try:
-        response = api.client.post(
-            "/ai_inference/property",
-            json={
-                "uri": PREDICTION,
-                "label": "alice's prediction",
-                "inferenceDeployment": {"uri": DEPLOYMENT},
-            },
-            headers=_auth(api, "alice"),
-        )
 
-        assert response.status_code == 200, response.text
-        for runtime in (
-            setup_ai.ai_model_invokers[DEPLOYMENT],
-            setup_ai.ai_inference_properties[PREDICTION],
-        ):
-            assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
-        assert _node(api, "alice", DEPLOYMENT).isActive is True
-        assert _triples(api, "bob", DEPLOYMENT) == bob_before
-    finally:
-        for invoker in setup_ai.ai_model_invokers.values():
-            invoker.stop(no_update_connection_status=True)
-        setup_ai.ai_model_invokers.clear()
-        setup_ai.ai_inference_properties.clear()
+
+@pytest.fixture
+def ai(pinned, monkeypatch):
+    """Both workspaces have a deployment with an endpoint at the same URI;
+    invokers do not poll, and every model call is recorded (none is
+    answered)."""
+    api = pinned
+    api.setup_ai = sys.modules["sindit.ai_inference.setup_ai_inference"]
+    monkeypatch.setattr(api.setup_ai.AIModelInvoker, "_poll_loop", lambda self: None)
+    api.model_calls = []
+
+    def invoke(invoker, input_data):
+        api.model_calls.append(invoker.uri)
+        raise RuntimeError("no model in this test")
+
+    monkeypatch.setattr(api.setup_ai.AIModelInvoker, "invoke", invoke)
+    for user in USERS:
+        _in_graph(api, user).save_node(
+            _deployment(user, f"http://{user}-model.invalid/predict")
+        )
+    yield api
+    for invoker in api.setup_ai.ai_model_invokers.values():
+        invoker.stop(no_update_connection_status=True)
+    api.setup_ai.ai_model_invokers.clear()
+    api.setup_ai.ai_inference_properties.clear()
+
+
+def _post_prediction(api, user):
+    return api.client.post(
+        "/ai_inference/property",
+        json={
+            "uri": PREDICTION,
+            "label": f"{user}'s prediction",
+            "inferenceDeployment": {"uri": DEPLOYMENT},
+        },
+        headers=_auth(api, user),
+    )
+
+
+def test_an_ai_invoker_reads_and_writes_the_callers_workspace(ai):
+    """Alice's inference property uses her deployment; the invokers built for
+    it are bound to her workspace, and the deployment's status lands there."""
+    api = ai
+    bob_before = _triples(api, "bob", DEPLOYMENT)
+
+    response = _post_prediction(api, "alice")
+
+    assert response.status_code == 200, response.text
+    for runtime in (
+        api.setup_ai.ai_model_invokers[DEPLOYMENT],
+        api.setup_ai.ai_inference_properties[PREDICTION],
+    ):
+        assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
+    assert _node(api, "alice", DEPLOYMENT).isActive is True
+    assert _triples(api, "bob", DEPLOYMENT) == bob_before
+
+
+def test_another_workspaces_running_ai_invokers_are_left_alone(ai):
+    """Alice's invokers run; Bob saves and invokes nodes with the same URIs.
+    The registries are keyed by URI until B2.2, so Bob finds Alice's
+    invokers: they are not used for his invocation (no model call, nothing
+    written in either workspace), not replaced and keep their observers."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    deployment_invoker = api.setup_ai.ai_model_invokers[DEPLOYMENT]
+    property_invoker = api.setup_ai.ai_inference_properties[PREDICTION]
+    response = api.client.post(
+        "/ai_deployment/deployment",
+        json=_deployment("bob", "http://bob-model.invalid/predict").model_dump(
+            mode="json", exclude_none=True
+        ),
+        headers=_auth(api, "bob"),
+    )
+    assert response.status_code == 200, response.text
+    assert _post_prediction(api, "bob").status_code == 200
+    before = {user: _triples(api, user, PREDICTION) for user in USERS}
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "bob"),
+    )
+
+    assert response.status_code == 400, response.text
+    assert api.model_calls == []
+    assert {user: _triples(api, user, PREDICTION) for user in USERS} == before
+    assert api.setup_ai.ai_model_invokers[DEPLOYMENT] is deployment_invoker
+    assert api.setup_ai.ai_inference_properties[PREDICTION] is property_invoker
+    assert property_invoker.connector is deployment_invoker
+    assert deployment_invoker.thread is not None  # not stopped
+
+
+def test_a_queued_ai_refresh_starts_in_the_callers_workspace(ai, monkeypatch):
+    """``POST /ai_inference/refresh`` queues the deployment's start; when the
+    pool runs it later, the invoker is built from and writes its status to
+    the caller's workspace, whatever graph the shared connector is on."""
+    api = ai
+    pool = QueuedPool()
+    monkeypatch.setattr(api.setup_ai, "_pool", pool)
+    bob_before = _triples(api, "bob", DEPLOYMENT)
+
+    response = api.client.post("/ai_inference/refresh", headers=_auth(api, "alice"))
+    assert response.status_code == 200, response.text
+    assert DEPLOYMENT not in api.setup_ai.ai_model_invokers
+    assert len(pool.queued) == 1
+    pool.drain()
+
+    invoker = api.setup_ai.ai_model_invokers[DEPLOYMENT]
+    assert invoker.kg_connector.get_graph_uri() == api.workspaces["alice"]
+    assert _node(api, "alice", DEPLOYMENT).isActive is True
+    assert _triples(api, "bob", DEPLOYMENT) == bob_before
