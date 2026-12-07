@@ -32,7 +32,7 @@ class S3UploadPoller:
         if self._initialized:
             return
         self._initialized = True
-        self._properties = {}  # {uri: S3Property}
+        self._properties = {}  # {(workspace graph, uri): S3Property}
         self._thread = None
         self._stop_event = threading.Event()
         self._poll_interval = 10  # seconds
@@ -40,7 +40,7 @@ class S3UploadPoller:
     def register(self, property_obj):
         """Register a property for upload polling."""
         with self._lock:
-            self._properties[property_obj.uri] = property_obj
+            self._properties[_poll_key(property_obj)] = property_obj
             # A worker told to stop may still be finishing a check and would
             # then exit without seeing this property: start a new one.
             if (
@@ -57,8 +57,9 @@ class S3UploadPoller:
         under the same URI stays registered (BE-46).
         """
         with self._lock:
-            if self._properties.get(property_obj.uri) is property_obj:
-                del self._properties[property_obj.uri]
+            key = _poll_key(property_obj)
+            if self._properties.get(key) is property_obj:
+                del self._properties[key]
             # Stop the worker if no properties to monitor
             if not self._properties:
                 self._stop_event.set()
@@ -116,6 +117,13 @@ class S3UploadPoller:
                     self.unregister(prop)
             except Exception as e:
                 logger.error(f"Error checking upload for {prop.uri}: {e}")
+
+
+def _poll_key(property_obj) -> tuple:
+    """Properties with the same URI in two workspaces are polled apart
+    (BE-12)."""
+    kg = getattr(property_obj, "kg_connector", None)
+    return (kg.get_graph_uri() if kg is not None else None, property_obj.uri)
 
 
 # Global poller instance

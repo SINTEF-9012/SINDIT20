@@ -29,6 +29,7 @@ from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 GLOBAL_ONLY_PATH = "SECRET_KEY"
 OWN_PATH = "connection/password"
 EX = "http://example.org/test#"
+GRAPH = "http://example.org/workspaces/alice"
 
 _FRESH = (
     "sindit.initialize_kg_connectors",
@@ -125,10 +126,13 @@ def env(modules):
         Recorder.started.clear()
         Recorder.stopped.clear()
         modules.kg.reset_mock()
+        modules.kg.get_graph_uri.return_value = GRAPH
         modules.connectors.connections.clear()
         modules.connectors.properties.clear()
+        modules.connectors._orphaned_properties.clear()
         modules.ai.ai_model_invokers.clear()
         modules.ai.ai_inference_properties.clear()
+        modules.ai._orphaned_properties.clear()
 
     reset()
     modules.server_secret = secrets.token_hex(16)
@@ -174,7 +178,7 @@ def test_connection_with_a_global_vault_path_is_not_started(env, field):
 
     assert result is None
     assert Recorder.built == [] and Recorder.started == []
-    assert str(node.uri) not in env.connectors.connections
+    assert (GRAPH, str(node.uri)) not in env.connectors.connections
 
 
 @pytest.mark.parametrize("username", [None, "", "  "])
@@ -239,9 +243,9 @@ class PropertyDouble:
         self.cleaned += 1
 
 
-def test_failed_connection_replacement_leaves_the_old_one_running(env):
-    """Decision 21: the running connector keeps its earlier secret; teardown
-    moves to B2.2. Nothing is detached or cleaned up."""
+def _running_with_property(env):
+    """Alice's connection runs with her secret and has a property; then the
+    secret is deleted from her vault."""
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _connection(passwordPath=OWN_PATH)
@@ -250,19 +254,29 @@ def test_failed_connection_replacement_leaves_the_old_one_running(env):
     )
     prop = PropertyDouble(EX + "property")
     old.attach(prop)
-    env.connectors.properties[prop.uri] = prop
+    env.connectors.properties[(GRAPH, prop.uri)] = prop
     alice.deleteSecret(OWN_PATH)
-    stops_so_far = list(Recorder.stopped)
+    return node, old, prop
+
+
+def test_failed_connection_replacement_stops_the_old_one(env):
+    """B2.2 (decision 21): the running connector does not go on with the
+    secret it was built with; it is stopped and writes no status, and its
+    property is cleaned up (never deleting stored data) and kept as an
+    orphan until the connection is built again."""
+    node, old, prop = _running_with_property(env)
 
     result = env.connectors.update_connection_node(
         node, username="alice", kg_connector=env.kg
     )
 
     assert result is None
-    assert env.connectors.connections[str(node.uri)] is old
-    assert Recorder.stopped == stops_so_far
-    assert old._observers == {prop.uri: prop} and prop.connector is old
-    assert prop.cleaned == 0
+    assert (GRAPH, str(node.uri)) not in env.connectors.connections
+    assert Recorder.stopped[-1] == str(node.uri) and old.retired
+    assert old._observers == {} and prop.connector is None
+    assert prop.cleaned == 1
+    assert (GRAPH, prop.uri) not in env.connectors.properties
+    assert env.connectors._orphaned_properties == {(GRAPH, prop.uri): str(node.uri)}
     assert len(Recorder.built) == 1
 
 
@@ -277,20 +291,11 @@ def _refresh_nodes(env, monkeypatch, connection, prop_node):
     monkeypatch.setattr(env.connectors, "_iter_nodes_by_class", nodes)
 
 
-def test_bulk_refresh_keeps_properties_of_a_connection_not_rebuilt(env, monkeypatch):
-    """The property pass of a refresh must not replace (detach and clean up)
-    the property of a connection whose rebuild failed: it stays attached to
-    the running connector (decision 21)."""
-    alice = env.vault.vault_service.get_vault("alice")
-    alice.storeSecret(OWN_PATH, secrets.token_hex(16))
-    node = _connection(passwordPath=OWN_PATH)
-    old = env.connectors.update_connection_node(
-        node, username="alice", kg_connector=env.kg
-    )
-    prop = PropertyDouble(EX + "property")
-    old.attach(prop)
-    env.connectors.properties[prop.uri] = prop
-    alice.deleteSecret(OWN_PATH)
+def test_bulk_refresh_skips_properties_of_a_connection_not_rebuilt(env, monkeypatch):
+    """The property pass of a refresh does not try to rebuild the property
+    of a connection whose rebuild failed: it waits as an orphan of the
+    torn-down connection."""
+    node, old, prop = _running_with_property(env)
     prop_node = AbstractAssetProperty(
         uri=prop.uri, propertyConnection=URIRefNode(uri=str(node.uri))
     )
@@ -300,9 +305,11 @@ def test_bulk_refresh_keeps_properties_of_a_connection_not_rebuilt(env, monkeypa
         replace=True, username="alice", kg_connector=env.kg
     )
 
-    assert env.connectors.connections[str(node.uri)] is old
-    assert env.connectors.properties[prop.uri] is prop
-    assert prop.connector is old and prop.cleaned == 0
+    assert (GRAPH, str(node.uri)) not in env.connectors.connections
+    assert (GRAPH, prop.uri) not in env.connectors.properties
+    assert env.connectors._orphaned_properties == {(GRAPH, prop.uri): str(node.uri)}
+    assert prop.cleaned == 1
+    assert len(Recorder.built) == 1
 
 
 def test_bulk_refresh_still_refreshes_properties_of_rebuilt_connections(
@@ -327,15 +334,17 @@ def test_bulk_refresh_still_refreshes_properties_of_rebuilt_connections(
     assert refreshed == [EX + "property"]
 
 
-def test_missing_secret_writes_nothing_to_the_knowledge_graph(env):
-    """A connection not built for a missing secret writes nothing, not even
-    its status (decision 21)."""
+def test_missing_secret_writes_only_the_status(env):
+    """A connection not built for a missing secret is marked as not
+    connected through the connector bound to its workspace; nothing else is
+    written."""
     env.connectors.update_connection_node(
         _connection(passwordPath=GLOBAL_ONLY_PATH),
         username="alice",
         kg_connector=env.kg,
     )
-    assert env.kg.method_calls == []
+    env.kg.set_connection_status.assert_called_once_with(EX + "connection", False)
+    assert env.kg.save_node.call_count == 0
 
 
 # --------------------------------------------------------- AI deployments
@@ -384,16 +393,17 @@ def test_deployment_uses_the_owners_key(env):
     assert Recorder.started == [EX + "deployment"]
 
 
-def test_failed_deployment_replacement_leaves_the_old_one_running(env):
-    """Decision 21: the running invoker keeps its earlier key; teardown moves
-    to B2.2. Its property invokers stay attached and are not cleaned up."""
+def test_failed_deployment_replacement_stops_the_old_one(env):
+    """B2.2 (decision 21): the running invoker does not go on with the key
+    it was built with; it is stopped, the deployment is marked inactive in
+    its workspace, and its property invoker is kept as an orphan."""
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _deployment(OWN_PATH)
     old = env.ai.update_deployment_invoker(node, username="alice", kg_connector=env.kg)
     prop = PropertyDouble(EX + "inference")
     old.attach(prop)
-    env.ai.ai_inference_properties[prop.uri] = prop
+    env.ai.ai_inference_properties[(GRAPH, prop.uri)] = prop
     alice.deleteSecret(OWN_PATH)
 
     result = env.ai.update_deployment_invoker(
@@ -401,10 +411,13 @@ def test_failed_deployment_replacement_leaves_the_old_one_running(env):
     )
 
     assert result is None
-    assert env.ai.ai_model_invokers[str(node.uri)] is old
-    assert env.ai.ai_inference_properties == {prop.uri: prop}
-    assert prop.connector is old and prop.cleaned == 0
-    assert Recorder.stopped == []
+    assert env.ai.ai_model_invokers == {}
+    assert env.ai.ai_inference_properties == {}
+    assert env.ai._orphaned_properties == {(GRAPH, prop.uri): str(node.uri)}
+    assert prop.connector is None
+    assert Recorder.stopped == [str(node.uri)] and old.retired
+    assert node.isActive is False
+    env.kg.save_node.assert_called_once_with(node)
     assert len(Recorder.built) == 1
 
 

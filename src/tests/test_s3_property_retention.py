@@ -207,6 +207,19 @@ def api(tmp_path_factory):
                     setattr(sys.modules[parent], child, value)
 
 
+def _registered(registry, uri):
+    """The runtime registered for ``uri`` (registries are keyed by workspace
+    and URI; these tests use one workspace)."""
+    found = [runtime for (_, key), runtime in registry.items() if key == uri]
+    assert len(found) <= 1
+    return found[0] if found else None
+
+
+def _polled(poller):
+    """The poller's properties by URI (it keys them by workspace and URI)."""
+    return {uri: prop for (_, uri), prop in poller._properties.items()}
+
+
 def _s3_client(service, endpoint_url=None, **kwargs):
     assert service == "s3"
     return FakeS3Client(endpoint_url=endpoint_url)
@@ -222,6 +235,7 @@ def fresh(api):
             connector.stop(no_update_connection_status=True)
         api.connectors.connections.clear()
         api.connectors.properties.clear()
+        api.connectors._orphaned_properties.clear()
         api.poller._properties.clear()
         api.kg_service.reset()
         FakeS3Client.objects.clear()
@@ -244,7 +258,7 @@ def _post(api, path, body=None, **params):
 def _save_connection(api, uri, **fields):
     body = {"uri": uri, "type": "s3", "host": f"{uri[-1]}.s3.invalid", "port": 9000}
     _post(api, "/kg/connection", {**body, "username": "access-id", **fields})
-    connector = api.connectors.connections[uri]
+    connector = _registered(api.connectors.connections, uri)
     assert connector.client is not None  # started with the fake client
     return connector
 
@@ -262,7 +276,7 @@ def _property_body(connection_uri, description="first", key=KEY):
 
 def _save_property(api, connection_uri, description="first", key=KEY):
     _post(api, "/kg/s3_object", _property_body(connection_uri, description, key))
-    return api.connectors.properties[PROPERTY]
+    return _registered(api.connectors.properties, PROPERTY)
 
 
 def _delete(api, node_uri):
@@ -319,7 +333,7 @@ def test_refreshing_a_property_with_replace_keeps_the_object(stored):
     _post(api, "/property/refresh", property_uri=PROPERTY, replace="true")
 
     _object_kept()
-    new = api.connectors.properties[PROPERTY]
+    new = _registered(api.connectors.properties, PROPERTY)
     assert new is not api.prop and new.connector is api.connection_a
 
 
@@ -329,17 +343,17 @@ def test_bulk_refresh_with_replace_keeps_the_object(stored):
     _post(api, "/connections/refresh", replace="true")
 
     _object_kept()
-    new = api.connectors.properties[PROPERTY]
+    new = _registered(api.connectors.properties, PROPERTY)
     assert new is not api.prop
-    assert new.connector is api.connectors.connections[CONNECTION_A]
+    assert new.connector is _registered(api.connectors.connections, CONNECTION_A)
 
 
 def test_refreshing_after_a_connection_change_keeps_the_object(fresh):
     """!10 finding 17: the property moves from A to B in the knowledge graph
     while it is attached to A; A's rebuild then fails (its secret is gone, so
-    A keeps running, decision 21) and B's succeeds. The refresh detaches the
-    property from A and attaches it to B, as the knowledge graph says, without
-    deleting the object through A."""
+    A is stopped, B2.2) and B's succeeds. The property leaves A and is
+    attached to B, as the knowledge graph says, without deleting the object
+    through A."""
     api = fresh
     FakeS3Client.objects.add((BUCKET, KEY))
     api.vault.storeSecret(A_SECRET_PATH, secrets.token_hex(16))
@@ -354,11 +368,12 @@ def test_refreshing_after_a_connection_change_keeps_the_object(fresh):
     _post(api, "/connections/refresh", replace="true")
 
     _object_kept()
-    assert api.connectors.connections[CONNECTION_A] is connection_a  # not rebuilt
+    assert _registered(api.connectors.connections, CONNECTION_A) is None
+    assert connection_a.retired
     assert PROPERTY not in connection_a._observers
-    new = api.connectors.properties[PROPERTY]
+    new = _registered(api.connectors.properties, PROPERTY)
     assert new is not prop
-    assert new.connector is api.connectors.connections[CONNECTION_B]
+    assert new.connector is _registered(api.connectors.connections, CONNECTION_B)
 
 
 def test_deleting_the_property_node_keeps_the_object(stored):
@@ -369,7 +384,7 @@ def test_deleting_the_property_node_keeps_the_object(stored):
     _delete(api, PROPERTY)
 
     _object_kept()
-    assert PROPERTY not in api.connectors.properties
+    assert _registered(api.connectors.properties, PROPERTY) is None
     assert api.connection_a._observers == {}
 
 
@@ -380,14 +395,14 @@ def test_deleting_the_connection_then_the_property_stops_polling(fresh):
     api = fresh
     _save_connection(api, CONNECTION_A)
     _save_property(api, CONNECTION_A)
-    assert PROPERTY in api.poller._properties
+    assert PROPERTY in _polled(api.poller)
 
     _delete(api, CONNECTION_A)
-    assert api.poller._properties == {}
+    assert _polled(api.poller) == {}
 
     _delete(api, PROPERTY)
-    assert PROPERTY not in api.connectors.properties
-    assert api.poller._properties == {}
+    assert _registered(api.connectors.properties, PROPERTY) is None
+    assert _polled(api.poller) == {}
     assert FakeS3Client.deleted == []
 
 
@@ -413,19 +428,19 @@ def test_resaved_property_waiting_for_an_upload_stays_registered(fresh):
     _save_connection(api, CONNECTION_A)
     old = _save_property(api, CONNECTION_A)
     assert old.value.startswith("https://s3.invalid/put_object/")
-    assert api.poller._properties == {PROPERTY: old}
+    assert _polled(api.poller) == {PROPERTY: old}
 
     new = _save_property(api, CONNECTION_A, description="edited")
     del old
     gc.collect()
 
-    assert api.poller._properties == {PROPERTY: new}
+    assert _polled(api.poller) == {PROPERTY: new}
 
     FakeS3Client.objects.add((BUCKET, KEY))  # the user uploads the file
     api.poller._check_uploads()
 
     assert new.value.startswith("https://s3.invalid/get_object/")
-    assert api.poller._properties == {}
+    assert _polled(api.poller) == {}
 
 
 def test_unregistering_a_stale_instance_keeps_the_registered_one():
@@ -436,17 +451,47 @@ def test_unregistering_a_stale_instance_keeps_the_registered_one():
         poller.register(new)
     try:
         poller.unregister(old)
-        assert poller._properties.get(PROPERTY) is new
+        assert poller._properties.get((None, PROPERTY)) is new
 
         old.cleanup()
         del old
         gc.collect()
-        assert poller._properties.get(PROPERTY) is new
+        assert poller._properties.get((None, PROPERTY)) is new
 
         poller.unregister(new)
-        assert PROPERTY not in poller._properties
+        assert (None, PROPERTY) not in poller._properties
     finally:
-        poller._properties.pop(PROPERTY, None)
+        poller._properties.pop((None, PROPERTY), None)
+
+
+def test_the_same_property_uri_in_two_workspaces_is_polled_for_both():
+    """BE-12: Alice's and Bob's properties with the same URI both wait for an
+    upload; registering Bob's does not drop Alice's, and unregistering one
+    keeps the other."""
+    poller = property_s3.S3UploadPoller()
+    graphs = ("http://example.org/ws/alice", "http://example.org/ws/bob")
+    alice, bob = (
+        property_s3.S3Property(
+            uri=PROPERTY,
+            bucket=BUCKET,
+            key=KEY,
+            kg_connector=mock.Mock(**{"get_graph_uri.return_value": graph}),
+        )
+        for graph in graphs
+    )
+    with mock.patch.object(property_s3.S3UploadPoller, "_start_polling"):
+        poller.register(alice)
+        poller.register(bob)
+    try:
+        assert poller._properties == {
+            (graphs[0], PROPERTY): alice,
+            (graphs[1], PROPERTY): bob,
+        }
+        poller.unregister(alice)
+        assert poller._properties == {(graphs[1], PROPERTY): bob}
+    finally:
+        for graph in graphs:
+            poller._properties.pop((graph, PROPERTY), None)
 
 
 def test_a_check_finishing_after_a_resave_does_not_overwrite_the_new_url(fresh):
@@ -475,7 +520,7 @@ def test_a_check_finishing_after_a_resave_does_not_overwrite_the_new_url(fresh):
         node["propertyValue"] == f"https://s3.invalid/put_object/{BUCKET}/{OTHER_KEY}"
     )
     assert node["urlMode"] == "upload"
-    assert api.poller._properties == {PROPERTY: new}
+    assert _polled(api.poller) == {PROPERTY: new}
 
 
 @pytest.mark.parametrize("replacement_starts", [True, False])
@@ -497,7 +542,7 @@ def test_a_url_written_during_a_resave_lands_only_on_its_own_object(
         connection = EX + "connection-without-secret"
         body = {"uri": connection, "type": "s3", "host": "c.s3.invalid", "port": 9000}
         _post(api, "/kg/connection", {**body, "passwordPath": A_SECRET_PATH})
-        assert connection not in api.connectors.connections
+        assert _registered(api.connectors.connections, connection) is None
 
     poller_in_kg, resaved, release = (threading.Event() for _ in range(3))
     check = threading.Thread(target=api.poller._check_uploads)
@@ -550,17 +595,17 @@ def test_a_url_written_during_a_resave_lands_only_on_its_own_object(
     assert node["key"] == OTHER_KEY
     assert node["propertyConnection"]["uri"] == connection
     if replacement_starts:
-        new = api.connectors.properties[PROPERTY]
+        new = _registered(api.connectors.properties, PROPERTY)
         assert new.key == OTHER_KEY
         url = f"https://s3.invalid/put_object/{BUCKET}/{OTHER_KEY}"
         assert node["propertyValue"] == url
         assert node["urlMode"] == "upload"
-        assert api.poller._properties == {PROPERTY: new}
+        assert _polled(api.poller) == {PROPERTY: new}
     else:
-        assert PROPERTY not in api.connectors.properties
+        assert _registered(api.connectors.properties, PROPERTY) is None
         assert node.get("propertyValue") is None
         assert node.get("urlMode") is None
-        assert api.poller._properties == {}
+        assert _polled(api.poller) == {}
 
 
 @pytest.mark.parametrize("changed", [None, "bucket", "key", "connection"])

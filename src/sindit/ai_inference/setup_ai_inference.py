@@ -7,11 +7,11 @@ node directly carries its endpoint config).
 Runtime state
 -------------
 ``ai_model_invokers``
-    ``{ deployment_uri: AIModelInvoker }`` — one invoker per
-    ``AIModelDeployment`` node that has a non-null ``endpointUrl``.
+    ``{ (workspace graph, deployment_uri): AIModelInvoker }`` — one invoker
+    per ``AIModelDeployment`` node that has a non-null ``endpointUrl``.
 ``ai_inference_properties``
-    ``{ property_uri: AIInferencePropertyInvoker }`` — one invoker per
-    ``AIInferenceProperty`` node.
+    ``{ (workspace graph, property_uri): AIInferencePropertyInvoker }`` — one
+    invoker per ``AIInferenceProperty`` node.
 
 Startup ordering
 ----------------
@@ -39,40 +39,36 @@ from sindit.initialize_vault import (
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.util.runtime_registry import LatestOnly, registry_key
 from sindit.util.log import logger
 
 # ---------------------------------------------------------------------------
 # Runtime registries
 # ---------------------------------------------------------------------------
 
-ai_model_invokers: dict[str, AIModelInvoker] = {}
-ai_inference_properties: dict[str, AIInferencePropertyInvoker] = {}
+# Keyed by (workspace graph URI, node URI) (``registry_key``, BE-12): the same
+# URI in two workspaces has two independent invokers.
+ai_model_invokers: dict[tuple[str, str], AIModelInvoker] = {}
+ai_inference_properties: dict[tuple[str, str], AIInferencePropertyInvoker] = {}
+# Property invokers waiting for their deployment's invoker (stopped because
+# its endpoint was cleared or its replacement could not be built, or not
+# built yet): (workspace, property URI) -> deployment URI. They are attached
+# when that deployment's invoker is built in that workspace.
+_orphaned_properties: dict[tuple[str, str], str] = {}
 
 _pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="ai_inf_init")
-_running_tasks: set[str] = set()
-_tasks_lock = threading.Lock()
-# Held while an invoker is looked up and registered or replaced, so that two
-# workspaces starting the same URI at once cannot both find the slot empty or
-# replace each other's invoker (``_foreign``, until B2.2 keys the
-# registries by workspace). Re-entrant: a property start may start its
-# deployment.
+# Background deployment starts, one at a time per key; a newer start runs
+# after the one in progress, with its own node (BE-42).
+_starts = LatestOnly(lambda work: _pool.submit(work))
+# Held while an invoker is looked up and registered or replaced, so that a
+# check and the replacement that depends on it are one step. Re-entrant: a
+# property start may start its deployment.
 _registry_lock = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
-
-
-def _foreign(runtime, kg: SINDITKGConnector) -> bool:
-    """``runtime`` (an invoker found by URI) belongs to another workspace
-    than ``kg``. The registries are keyed by URI only until B2.2 (BE-12), so
-    the same URI in two workspaces finds one invoker: it is then neither
-    used, replaced nor given the other workspace's observers, so no model
-    gets another workspace's data and no prediction lands in another
-    workspace (BE-01)."""
-    own = getattr(runtime, "kg_connector", None)
-    return own is None or own.get_graph_uri() != kg.get_graph_uri()
 
 
 def _iter_nodes_by_class(class_uri: str, batch_size: int, kg: SINDITKGConnector):
@@ -107,6 +103,51 @@ def _deployment_uri_from_ref(ref) -> str | None:
     return str(ref)
 
 
+def _stop_quietly(invoker) -> None:
+    # Retired first: a replaced or removed invoker writes no status.
+    invoker.retired = True
+    try:
+        invoker.stop(no_update_connection_status=True)
+    except Exception as exc:
+        logger.debug("Could not stop AI invoker %s: %s", invoker.uri, exc)
+
+
+def _detach_property(prop_invoker) -> None:
+    connector = prop_invoker.connector
+    if connector is not None:
+        connector.detach(prop_invoker)
+    prop_invoker.connector = None
+
+
+def _tear_down_deployment(key: tuple[str, str]) -> None:
+    """Stop the invoker of deployment ``key`` (lock held) and keep its
+    property invokers as orphans, attached again when the deployment's
+    invoker is built again in that workspace (decision 21, B2.2; BE-39)."""
+    old = ai_model_invokers.pop(key, None)
+    if old is None:
+        return
+    for prop_invoker in list(old._observers.values()):
+        prop_key = (key[0], str(prop_invoker.uri))
+        _detach_property(prop_invoker)
+        if ai_inference_properties.get(prop_key) is prop_invoker:
+            del ai_inference_properties[prop_key]
+            _orphaned_properties[prop_key] = key[1]
+    _stop_quietly(old)
+    logger.info("AI invoker %s stopped", key[1])
+
+
+def _mark_inactive(node: AIModelDeployment, kg: SINDITKGConnector) -> None:
+    """Store ``isActive = False`` on the deployment, in its own workspace;
+    a failure is logged."""
+    try:
+        node.isActive = False
+        kg.save_node(node)
+    except Exception as exc:
+        logger.error(
+            "AI deployment %s: could not store isActive=False: %s", node.uri, exc
+        )
+
+
 # ---------------------------------------------------------------------------
 # Deployment invoker lifecycle
 # ---------------------------------------------------------------------------
@@ -122,19 +163,22 @@ def update_deployment_invoker(
 ) -> AIModelInvoker | None:
     """Create or refresh an ``AIModelInvoker`` for the given deployment node.
 
-    Returns ``None`` silently when ``node.endpointUrl`` is not set — safe to
-    call unconditionally after saving any ``AIModelDeployment``.
+    Without ``node.endpointUrl`` it builds nothing and stops the invoker this
+    workspace had for the node (BE-39); safe to call after saving any
+    ``AIModelDeployment``.
 
     ``username`` is the node's owner, whose vault holds ``apiKeyPath``; it is
     required (``VaultOwnerRequired`` otherwise). ``kg_connector`` is bound to
     the node's workspace; a new invoker reads and writes through it.
     """
     require_vault_owner(username)
-    if not node.endpointUrl:
-        return None
-
     if async_start:
-        _update_deployment_invoker_async(node, replace, username, kg_connector)
+        _starts.run(
+            registry_key(kg_connector, node.uri),
+            lambda: _update_deployment_invoker_sync(
+                node, replace, username, kg_connector
+            ),
+        )
         return None
     return _update_deployment_invoker_sync(node, replace, username, kg_connector)
 
@@ -157,29 +201,28 @@ def _update_deployment_invoker_locked(
 ) -> AIModelInvoker | None:
     kg = kg_connector
     node_uri = str(node.uri)
+    key = registry_key(kg, node_uri)
 
-    existing = ai_model_invokers.get(node_uri)
-    if existing is not None and _foreign(existing, kg):
-        logger.warning(
-            "update_deployment_invoker: %s runs for another workspace; "
-            "left unchanged",
-            node_uri,
-        )
+    if not node.endpointUrl:
+        _tear_down_deployment(key)
         return None
+
+    existing = ai_model_invokers.get(key)
     if existing is not None and not replace:
         return existing
 
     # Resolve the API key in the owner's vault only, never the global one
     # (BE-06); secret never stored/logged. A path that is set but not in that
-    # vault creates no invoker, so the endpoint is not called without its key.
-    # An invoker this would replace keeps running unchanged (with the key it
-    # was built with); its teardown waits for workspace isolation (B2.2).
+    # vault creates no invoker, so the endpoint is not called without its key,
+    # and the invoker this workspace had for the node stops (B2.2).
     try:
         api_key = resolve_user_secret(username, node.apiKeyPath)
     except UnresolvedSecret as exc:
         logger.warning(
             "update_deployment_invoker: no invoker for %s: %s", node_uri, exc
         )
+        _tear_down_deployment(key)
+        _mark_inactive(node, kg)
         return None
 
     # Determine update_interval: prefer node value, fall back to 60 s
@@ -187,16 +230,6 @@ def _update_deployment_invoker_locked(
     if node.updateInterval if hasattr(node, "updateInterval") else None:
         try:
             update_interval = int(node.updateInterval)  # type: ignore[arg-type]
-        except Exception:
-            pass
-
-    # Stop the old invoker and collect its attached property invokers
-    old_observers: dict = {}
-    if node_uri in ai_model_invokers:
-        old = ai_model_invokers[node_uri]
-        old_observers = dict(old._observers)
-        try:
-            old.stop(no_update_connection_status=True)
         except Exception:
             pass
 
@@ -208,13 +241,26 @@ def _update_deployment_invoker_locked(
         update_interval=update_interval,
     )
 
-    # Re-attach property invokers that were on the old invoker (of this
-    # workspace, see ``_foreign``)
-    for prop_invoker in old_observers.values():
-        if not _foreign(prop_invoker, kg):
+    # Stop the old invoker; its property invokers move to the new one.
+    old = ai_model_invokers.get(key)
+    if old is not None:
+        moved = list(old._observers.values())
+        old._observers.clear()
+        _stop_quietly(old)
+        for prop_invoker in moved:
             invoker.attach(prop_invoker)
+    ai_model_invokers[key] = invoker
 
-    ai_model_invokers[node_uri] = invoker
+    # Property invokers of an invoker stopped earlier in this workspace.
+    for prop_key, deployment_uri in list(_orphaned_properties.items()):
+        if prop_key[0] == key[0] and deployment_uri == node_uri:
+            del _orphaned_properties[prop_key]
+            if prop_key not in ai_inference_properties:
+                prop_invoker = AIInferencePropertyInvoker(
+                    uri=prop_key[1], kg_connector=kg
+                )
+                invoker.attach(prop_invoker)
+                ai_inference_properties[prop_key] = prop_invoker
 
     try:
         invoker.start()
@@ -224,58 +270,31 @@ def _update_deployment_invoker_locked(
             node_uri,
             exc,
         )
-        try:
-            node.isActive = False
-            kg.save_node(node)
-        except Exception:
-            pass
+        _mark_inactive(node, kg)
 
     return invoker
 
 
-def _update_deployment_invoker_async(
-    node: AIModelDeployment,
-    replace: bool,
-    username: str | None,
-    kg_connector: SINDITKGConnector,
-) -> None:
-    node_uri = str(node.uri)
-
-    with _tasks_lock:
-        if node_uri in _running_tasks:
-            logger.debug("update_deployment_invoker: already running for %s", node_uri)
-            return
-        _running_tasks.add(node_uri)
-
-    def _run():
-        try:
-            _update_deployment_invoker_sync(node, replace, username, kg_connector)
-        except Exception as exc:
-            logger.error(
-                "update_deployment_invoker (async): failed for %s: %s",
-                node_uri,
-                exc,
-            )
-        finally:
-            with _tasks_lock:
-                _running_tasks.discard(node_uri)
-
-    _pool.submit(_run)
-
-
-def remove_deployment_invoker(node_uri: str) -> bool:
-    """Stop and remove the ``AIModelInvoker`` for the given deployment URI."""
+def remove_deployment_invoker(
+    node_uri: str, *, kg_connector: SINDITKGConnector
+) -> bool:
+    """Stop and remove the ``AIModelInvoker`` of the given deployment in the
+    workspace ``kg_connector`` is bound to, with its property invokers."""
+    key = registry_key(kg_connector, node_uri)
     with _registry_lock:
-        if node_uri not in ai_model_invokers:
+        for prop_key, deployment_uri in list(_orphaned_properties.items()):
+            if prop_key[0] == key[0] and deployment_uri == key[1]:
+                del _orphaned_properties[prop_key]
+        invoker = ai_model_invokers.pop(key, None)
+        if invoker is None:
             return False
-        invoker = ai_model_invokers.pop(node_uri)
-        # Detach and clean up all attached property invokers
-        for prop_uri in list(invoker._observers.keys()):
-            ai_inference_properties.pop(prop_uri, None)
-    try:
-        invoker.stop()
-    except Exception:
-        pass
+        # Detach and forget all attached property invokers
+        for prop_invoker in list(invoker._observers.values()):
+            prop_key = (key[0], str(prop_invoker.uri))
+            if ai_inference_properties.get(prop_key) is prop_invoker:
+                del ai_inference_properties[prop_key]
+            _detach_property(prop_invoker)
+    _stop_quietly(invoker)
     return True
 
 
@@ -296,7 +315,9 @@ def update_inference_property_node(
     ``username`` is the node's owner; it is required (``VaultOwnerRequired``
     otherwise), since the deployment it uses may be built here.
     ``kg_connector`` is bound to the node's workspace: the deployment is read
-    from it and a new invoker reads and writes through it.
+    from it and a new invoker reads and writes through it. The invoker this
+    workspace had for the node is detached first, also when no new one can
+    be built (BE-39).
     """
     require_vault_owner(username)
     with _registry_lock:
@@ -311,17 +332,18 @@ def _update_inference_property_locked(
 ) -> AIInferencePropertyInvoker | None:
     kg = kg_connector
     node_uri = str(node.uri)
+    key = registry_key(kg, node_uri)
 
-    existing = ai_inference_properties.get(node_uri)
-    if existing is not None and _foreign(existing, kg):
-        logger.warning(
-            "update_inference_property_node: %s runs for another workspace; "
-            "left unchanged",
-            node_uri,
-        )
-        return None
-    if existing is not None and not replace:
+    existing = ai_inference_properties.get(key)
+    if existing is not None and not replace and existing.connector is not None:
         return existing
+
+    # Settled here: built, or waiting again below for the deployment it
+    # names now.
+    _orphaned_properties.pop(key, None)
+    if existing is not None:
+        del ai_inference_properties[key]
+        _detach_property(existing)
 
     # Resolve the referenced deployment
     deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
@@ -332,8 +354,9 @@ def _update_inference_property_locked(
         )
         return None
 
-    # Ensure a deployment invoker exists
-    if deployment_uri not in ai_model_invokers:
+    # Ensure a deployment invoker exists (of this workspace)
+    deployment_key = registry_key(kg, deployment_uri)
+    if deployment_key not in ai_model_invokers:
         deployment_node = kg.load_node_by_uri(deployment_uri)
         if not isinstance(deployment_node, AIModelDeployment):
             logger.warning(
@@ -342,42 +365,43 @@ def _update_inference_property_locked(
                 node_uri,
                 deployment_uri,
             )
+            _orphaned_properties[key] = deployment_uri
             return None
         update_deployment_invoker(
             deployment_node, replace=False, username=username, kg_connector=kg
         )
 
-    invoker = ai_model_invokers.get(deployment_uri)
-    if invoker is None or _foreign(invoker, kg):
+    invoker = ai_model_invokers.get(deployment_key)
+    if invoker is None:
         logger.warning(
             "update_inference_property_node: no active invoker for deployment %s",
             deployment_uri,
         )
+        # Attached when the deployment's invoker is built in this workspace.
+        _orphaned_properties[key] = deployment_uri
         return None
-
-    # Detach the old property invoker if present
-    if node_uri in ai_inference_properties:
-        old = ai_inference_properties[node_uri]
-        if old.connector is not None:
-            old.connector.detach(old)
 
     prop_invoker = AIInferencePropertyInvoker(
         uri=node_uri,
         kg_connector=kg,
     )
     invoker.attach(prop_invoker)
-    ai_inference_properties[node_uri] = prop_invoker
+    ai_inference_properties[key] = prop_invoker
     return prop_invoker
 
 
-def remove_inference_property_node(node_uri: str) -> bool:
-    """Detach and remove the property invoker for the given URI."""
+def remove_inference_property_node(
+    node_uri: str, *, kg_connector: SINDITKGConnector
+) -> bool:
+    """Detach and remove the property invoker for the given URI in the
+    workspace ``kg_connector`` is bound to."""
+    key = registry_key(kg_connector, node_uri)
     with _registry_lock:
-        if node_uri not in ai_inference_properties:
+        _orphaned_properties.pop(key, None)
+        prop_invoker = ai_inference_properties.pop(key, None)
+        if prop_invoker is None:
             return False
-        prop_invoker = ai_inference_properties.pop(node_uri)
-    if prop_invoker.connector is not None:
-        prop_invoker.connector.detach(prop_invoker)
+        _detach_property(prop_invoker)
     return True
 
 
@@ -396,22 +420,22 @@ def initialize_ai_inference(
 ) -> None:
     """Initialise all AI inference deployments and properties from the KG.
 
-    Deployments with a non-null ``endpointUrl`` are initialised first so
-    their invokers exist when inference-property invokers attach to them.
-    ``kg_connector`` is bound to the caller's workspace: the nodes are read
-    from it and the invokers built here read and write through it.
+    Deployments are initialised first so their invokers exist when
+    inference-property invokers attach to them; one without ``endpointUrl``
+    gets none, and the invoker it had stops (BE-39). ``kg_connector`` is
+    bound to the caller's workspace: the nodes are read from it and the
+    invokers built here read and write through it.
     """
     for node in _iter_nodes_by_class(
         str(AIModelDeployment.CLASS_URI), batch_size, kg_connector
     ):
-        if node.endpointUrl:
-            update_deployment_invoker(
-                node,
-                replace=replace,
-                async_start=async_start,
-                username=username,
-                kg_connector=kg_connector,
-            )
+        update_deployment_invoker(
+            node,
+            replace=replace,
+            async_start=async_start,
+            username=username,
+            kg_connector=kg_connector,
+        )
 
     for node in _iter_nodes_by_class(
         str(AIInferenceProperty.CLASS_URI), batch_size, kg_connector
@@ -448,7 +472,7 @@ def invoke_and_update(
     if not isinstance(node, AIInferenceProperty):
         raise ValueError(f"No AIInferenceProperty found at URI: {property_uri}")
 
-    # Ensure property invoker exists (``None`` for one of another workspace)
+    # Ensure property invoker exists (in this workspace)
     prop_invoker = update_inference_property_node(
         node, replace=False, username=username, kg_connector=kg
     )
@@ -458,10 +482,10 @@ def invoke_and_update(
             "Ensure the referenced AIModelDeployment has an endpointUrl."
         )
 
-    # Resolve the deployment invoker
-    deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
-    invoker = ai_model_invokers.get(deployment_uri)  # type: ignore[arg-type]
-    if invoker is None or _foreign(invoker, kg):
+    # The deployment invoker it is attached to (of this workspace)
+    invoker = prop_invoker.connector
+    if invoker is None:
+        deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
         raise RuntimeError(f"No active AIModelInvoker for deployment {deployment_uri}")
 
     # Run inference synchronously

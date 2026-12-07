@@ -13,6 +13,9 @@ class Connector:
     uri: str = None
     kg_connector: SINDITKGConnector = None
     is_connected: bool = False
+    # Set when the runtime registry replaces or removes this connector: it
+    # then writes no status (setup_connectors._retire).
+    retired: bool = False
 
     def __init__(self):
         self._observers = {}
@@ -45,7 +48,12 @@ class Connector:
 
         self.observers_lock.acquire()
         try:
-            if self._observers is not None and property.uri in self._observers:
+            # Only this object: a replacement attached under the same URI
+            # stays.
+            if (
+                self._observers is not None
+                and self._observers.get(property.uri) is property
+            ):
                 # Call cleanup on the property before detaching
                 property.cleanup()
                 del self._observers[property.uri]
@@ -93,7 +101,10 @@ class Connector:
     def update_connection_status(self, is_connected: bool) -> None:
         """
         Update the connection status of the connector in the knowledge graph.
+        A retired connector (replaced or removed) writes nothing.
         """
+        if self.retired:
+            return
         node = None
         try:
             node = self.kg_connector.load_node_by_uri(self.uri)

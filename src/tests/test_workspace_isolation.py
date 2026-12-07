@@ -68,6 +68,7 @@ from sindit.knowledge_graph.relationship_model import (
     ConnectedToRelationship,
 )
 from sindit.util.datetime_util import get_current_local_time
+from sindit.util.runtime_registry import LatestOnly
 
 PASSWORD = "only-for-this-test"
 USERS = ("alice", "bob")
@@ -276,6 +277,7 @@ def fresh(api):
             connector.stop(no_update_connection_status=True)
         api.connectors.connections.clear()
         api.connectors.properties.clear()
+        api.connectors._orphaned_properties.clear()
         api.kg_service.reset()
         FakeMQTTClient.unreachable = False
 
@@ -286,6 +288,11 @@ def fresh(api):
 
 def _auth(api, user):
     return {"Authorization": f"Bearer {api.tokens[user]}"}
+
+
+def _key(api, user, uri):
+    """The registry key of ``uri`` in ``user``'s workspace (B2.2)."""
+    return (api.workspaces[user], uri)
 
 
 def _in_graph(api, user):
@@ -601,8 +608,10 @@ def test_an_mqtt_write_lands_in_the_workspace_the_property_belongs_to(
     bob_switches()
 
     assert str(_node(api, "alice", PROPERTY).propertyDescription) == "alice's"
-    connector = api.connectors.connections[CONNECTION]
-    assert api.connectors.properties[PROPERTY].connector is connector
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    assert (
+        api.connectors.properties[_key(api, "alice", PROPERTY)].connector is connector
+    )
 
     connector._on_connect(connector.client, None, None, 0)
     _deliver(connector, {"temperature": 21.5})
@@ -636,21 +645,21 @@ def test_the_property_keeps_the_graph_it_was_created_for(elsewhere):
     _post_alices_property(api)
 
     for runtime in (
-        api.connectors.properties[PROPERTY],
-        api.connectors.connections[CONNECTION],
+        api.connectors.properties[_key(api, "alice", PROPERTY)],
+        api.connectors.connections[_key(api, "alice", CONNECTION)],
     ):
         assert runtime.kg_connector is not api.kg
         assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
 
 
-def test_a_failed_retry_keeps_both_workspaces_connections(elsewhere):
-    """Bob's refresh meets Alice's disconnected connector registered under
-    the same connection URI (the registry is keyed by URI until B2.2, BE-12)
-    and restarts it. The failed restart marks Alice's connection, the one
-    that tried, as not connected in her workspace; neither workspace's
-    settings are copied into the other's."""
+def test_a_refresh_builds_its_own_connector_for_the_same_uri(elsewhere):
+    """BE-12: Bob's refresh does not reuse Alice's disconnected connector
+    registered under the same connection URI; it builds his own from his
+    settings. His failed start marks only his connection; Alice's connector
+    and her property are left alone."""
     api = elsewhere
     _post_alices_property(api)
+    alice_runtime = api.connectors.connections[_key(api, "alice", CONNECTION)]
     _in_graph(api, "bob").save_node(
         Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
     )
@@ -660,14 +669,16 @@ def test_a_failed_retry_keeps_both_workspaces_connections(elsewhere):
     assert response.status_code == 200, response.text
     api.pool.drain()
 
-    alice_connection = _node(api, "alice", CONNECTION)
-    assert str(alice_connection.host) == "broker.invalid"
-    assert int(alice_connection.port) == 1883
-    assert alice_connection.isConnected is False
+    bob_runtime = api.connectors.connections[_key(api, "bob", CONNECTION)]
+    assert bob_runtime is not alice_runtime
+    assert (bob_runtime.host, bob_runtime.port) == ("bob.invalid", 1884)
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is alice_runtime
+    alice_property = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    assert alice_property.connector is alice_runtime
+    assert _node(api, "alice", CONNECTION).isConnected is None
     bob_connection = _node(api, "bob", CONNECTION)
     assert str(bob_connection.host) == "bob.invalid"
-    assert int(bob_connection.port) == 1884
-    assert bob_connection.isConnected is None
+    assert bob_connection.isConnected is False
 
 
 def test_a_queued_retry_failing_after_a_switch_keeps_both_connections(
@@ -763,7 +774,7 @@ def test_a_refresh_keeps_the_callers_workspace_while_another_user_switches(
     assert response.status_code == 200, response.text
     api.pool.drain()
 
-    runtime = api.connectors.connections[CONNECTION]
+    runtime = api.connectors.connections[_key(api, "alice", CONNECTION)]
     assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
     bob_connection = _node(api, "bob", CONNECTION)
     assert str(bob_connection.host) == "bob.invalid"
@@ -784,9 +795,14 @@ def test_a_failed_start_sets_the_status_in_one_update(fresh, monkeypatch):
     api = fresh
     alice_kg = _in_graph(api, "alice")
     runtime = types.SimpleNamespace(
-        uri=CONNECTION, kg_connector=alice_kg, is_connected=True
+        uri=CONNECTION,
+        kg_connector=alice_kg,
+        is_connected=True,
+        stop=lambda **kwargs: None,
     )
-    api.connectors._mark_start_failed(runtime)
+    key = _key(api, "alice", CONNECTION)
+    api.connectors.connections[key] = runtime
+    api.connectors._mark_start_failed(key, runtime)
     assert not _in_workspace(api, "alice", CONNECTION)
 
     alice_kg.save_node(
@@ -809,7 +825,7 @@ def test_a_failed_start_sets_the_status_in_one_update(fresh, monkeypatch):
         api.kg_service, "graph_update", lambda u: writes.append(u) or update(u)
     )
 
-    api.connectors._mark_start_failed(runtime)
+    api.connectors._mark_start_failed(key, runtime)
 
     assert reads == []
     assert len(writes) == 1
@@ -866,7 +882,7 @@ def test_a_connection_that_cannot_be_built_is_marked_in_its_own_workspace(
     assert _statuses(api, "alice") == [False]
     assert str(_node(api, "alice", CONNECTION).host) == "alice.invalid"
     assert _statuses(api, "bob") == [True]
-    assert CONNECTION not in api.connectors.connections
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
 
 
 def test_a_connection_whose_status_cannot_be_stored_either_is_an_error(
@@ -889,7 +905,7 @@ def test_a_connection_whose_status_cannot_be_stored_either_is_an_error(
     )
 
     assert response.status_code == 500, response.text
-    assert CONNECTION not in api.connectors.connections
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
 
 
 CONNECTION_TYPES = ("mqtt", "influxdb", "postgresql", "s3")
@@ -919,7 +935,7 @@ def test_a_connection_writes_its_status_to_its_workspace_after_a_switch(
         headers=_auth(api, "alice"),
     )
     assert response.status_code == 200, response.text
-    runtime = api.connectors.connections[CONNECTION]
+    runtime = api.connectors.connections[_key(api, "alice", CONNECTION)]
     # Connects to nothing in this test.
     runtime.start = runtime.stop = lambda **kwargs: None
     api.pool.drain()
@@ -993,7 +1009,7 @@ def test_a_property_writes_its_value_to_its_workspace_after_a_switch(
                 **fields,
             )
         )
-    api.connectors.connections[CONNECTION] = RunningConnection()
+    api.connectors.connections[_key(api, "alice", CONNECTION)] = RunningConnection()
     alice = _in_graph(api, "alice")
     prop = api.connectors.update_property_node(
         alice.load_node_by_uri(PROPERTY), username="alice", kg_connector=alice
@@ -1210,6 +1226,7 @@ def ai(seeded, monkeypatch):
         invoker.stop(no_update_connection_status=True)
     api.setup_ai.ai_model_invokers.clear()
     api.setup_ai.ai_inference_properties.clear()
+    api.setup_ai._orphaned_properties.clear()
 
 
 def _post_prediction(api, user):
@@ -1235,8 +1252,10 @@ def test_an_ai_invoker_reads_and_writes_the_callers_workspace(ai, bob_switches):
     response = _post_prediction(api, "alice")
 
     assert response.status_code == 200, response.text
-    deployment_invoker = api.setup_ai.ai_model_invokers[DEPLOYMENT]
-    property_invoker = api.setup_ai.ai_inference_properties[PREDICTION]
+    deployment_invoker = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    property_invoker = api.setup_ai.ai_inference_properties[
+        _key(api, "alice", PREDICTION)
+    ]
     for runtime in (deployment_invoker, property_invoker):
         assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
     assert _node(api, "alice", DEPLOYMENT).isActive is True
@@ -1252,15 +1271,16 @@ def test_an_ai_invoker_reads_and_writes_the_callers_workspace(ai, bob_switches):
     assert {uri: _triples(api, "bob", uri) for uri in bob_before} == bob_before
 
 
-def test_another_workspaces_running_ai_invokers_are_left_alone(ai):
-    """Alice's invokers run; Bob saves and invokes nodes with the same URIs.
-    The registries are keyed by URI until B2.2, so Bob finds Alice's
-    invokers: they are not used for his invocation (no model call, nothing
-    written in either workspace), not replaced and keep their observers."""
+def test_each_workspace_gets_its_own_ai_invokers(ai):
+    """BE-12: Alice's invokers run; Bob saves and invokes nodes with the same
+    URIs. He gets his own invokers, bound to his workspace, and his
+    invocation uses them; Alice's are not used, replaced or stopped."""
     api = ai
     assert _post_prediction(api, "alice").status_code == 200
-    deployment_invoker = api.setup_ai.ai_model_invokers[DEPLOYMENT]
-    property_invoker = api.setup_ai.ai_inference_properties[PREDICTION]
+    deployment_invoker = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    property_invoker = api.setup_ai.ai_inference_properties[
+        _key(api, "alice", PREDICTION)
+    ]
     response = api.client.post(
         "/ai_deployment/deployment",
         json=_deployment("bob", "http://bob-model.invalid/predict").model_dump(
@@ -1270,18 +1290,30 @@ def test_another_workspaces_running_ai_invokers_are_left_alone(ai):
     )
     assert response.status_code == 200, response.text
     assert _post_prediction(api, "bob").status_code == 200
-    before = {user: _triples(api, user, PREDICTION) for user in USERS}
+    used = []
+    bob_property = api.setup_ai.ai_inference_properties[_key(api, "bob", PREDICTION)]
+    bob_property.update_value = lambda invoker: used.append(invoker)
+
     response = api.client.post(
         "/ai_inference/invoke",
         params={"property_uri": PREDICTION},
         headers=_auth(api, "bob"),
     )
 
-    assert response.status_code == 400, response.text
-    assert api.model_calls == []
-    assert {user: _triples(api, user, PREDICTION) for user in USERS} == before
-    assert api.setup_ai.ai_model_invokers[DEPLOYMENT] is deployment_invoker
-    assert api.setup_ai.ai_inference_properties[PREDICTION] is property_invoker
+    assert response.status_code == 200, response.text
+    bob_deployment = api.setup_ai.ai_model_invokers[_key(api, "bob", DEPLOYMENT)]
+    assert used == [bob_deployment]
+    assert bob_deployment is not deployment_invoker
+    assert bob_deployment.kg_connector.get_graph_uri() == api.workspaces["bob"]
+    assert bob_property.connector is bob_deployment
+    assert (
+        api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+        is deployment_invoker
+    )
+    assert (
+        api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+        is property_invoker
+    )
     assert property_invoker.connector is deployment_invoker
     assert deployment_invoker.thread is not None  # not stopped
 
@@ -1297,22 +1329,22 @@ def test_a_queued_ai_refresh_starts_in_the_callers_workspace(ai, monkeypatch):
 
     response = api.client.post("/ai_inference/refresh", headers=_auth(api, "alice"))
     assert response.status_code == 200, response.text
-    assert DEPLOYMENT not in api.setup_ai.ai_model_invokers
+    assert _key(api, "alice", DEPLOYMENT) not in api.setup_ai.ai_model_invokers
     assert len(pool.queued) == 1
     pool.drain()
 
-    invoker = api.setup_ai.ai_model_invokers[DEPLOYMENT]
+    invoker = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
     assert invoker.kg_connector.get_graph_uri() == api.workspaces["alice"]
     assert _node(api, "alice", DEPLOYMENT).isActive is True
     assert _triples(api, "bob", DEPLOYMENT) == bob_before
 
 
-def test_overlapping_ai_starts_of_the_same_uri_keep_the_first(ai, monkeypatch):
+def test_overlapping_ai_starts_of_the_same_uri_each_get_their_own(ai, monkeypatch):
     """Alice and Bob start a deployment with the same URI at the same time:
     Bob's start begins while Alice's is between finding the slot empty and
     registering her invoker (her key lookup waits for his start, or for a
-    moment if his start cannot get that far). Alice's invoker is the one
-    registered and running; Bob's start gets none and stops nothing."""
+    moment if his start cannot get that far). Each gets an invoker of their
+    own workspace, and both keep running."""
     api = ai
     alice_inside = threading.Event()
     bob_started, bob_inside = threading.Event(), threading.Event()
@@ -1351,8 +1383,280 @@ def test_overlapping_ai_starts_of_the_same_uri_keep_the_first(ai, monkeypatch):
         thread.join(timeout=4 * MEET_TIMEOUT)
 
     assert not errors, errors
-    assert results["bob"] is None
-    running = api.setup_ai.ai_model_invokers[DEPLOYMENT]
-    assert running is results["alice"]
-    assert running.kg_connector.get_graph_uri() == api.workspaces["alice"]
-    assert running.thread is not None  # not stopped
+    for user in USERS:
+        running = api.setup_ai.ai_model_invokers[_key(api, user, DEPLOYMENT)]
+        assert running is results[user]
+        assert running.kg_connector.get_graph_uri() == api.workspaces[user]
+        assert running.thread is not None  # not stopped
+
+
+# Runtime registries keyed by workspace and URI (B2.2): BE-12, BE-39, BE-42,
+# and the teardown and recovery of a failed replacement (decision 21).
+
+
+def _post(api, user, path, body):
+    response = api.client.post(path, json=body, headers=_auth(api, user))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _delete(api, user, uri):
+    response = api.client.delete(
+        "/kg/node", params={"node_uri": uri}, headers=_auth(api, user)
+    )
+    assert response.status_code == 200, response.text
+
+
+def _mqtt_connection(host, **fields):
+    return {"uri": CONNECTION, "type": "mqtt", "host": host, "port": 1883, **fields}
+
+
+def test_the_same_connection_uri_in_two_workspaces_gets_two_connectors(fresh):
+    """BE-12: Bob's MQTT connection runs with his property. Alice saves a
+    connection with the same URI pointing at her broker, then deletes it.
+    Bob's property stays on his connector, which keeps running."""
+    api = fresh
+    _post(api, "bob", "/kg/connection", _mqtt_connection("bob.invalid"))
+    _post(api, "bob", "/kg/streaming_property", _streaming_property("bob's"))
+    bob_connector = api.connectors.connections[_key(api, "bob", CONNECTION)]
+    bob_property = api.connectors.properties[_key(api, "bob", PROPERTY)]
+    assert bob_property.connector is bob_connector
+
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+
+    alice_connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    assert alice_connector is not bob_connector
+    assert alice_connector.host == "alice.invalid"
+    assert alice_connector._observers == {}
+    assert api.connectors.connections[_key(api, "bob", CONNECTION)] is bob_connector
+    assert bob_connector._observers == {PROPERTY: bob_property}
+
+    _delete(api, "alice", CONNECTION)
+
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+    assert alice_connector.retired
+    assert api.connectors.connections[_key(api, "bob", CONNECTION)] is bob_connector
+    assert bob_property.connector is bob_connector
+    assert not bob_connector.retired
+
+
+def test_a_second_connection_save_wins(fresh, monkeypatch):
+    """BE-42: Alice saves her connection twice quickly, while the first
+    start still waits in the pool. The second configuration is the one that
+    starts; the first connector never does."""
+    api = fresh
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    started = []
+    monkeypatch.setattr(
+        connector_mqtt.MQTTConnector, "start", lambda self, **kw: started.append(self)
+    )
+    _post(api, "alice", "/kg/connection", _mqtt_connection("first.invalid"))
+    first = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    _post(api, "alice", "/kg/connection", _mqtt_connection("second.invalid"))
+    second = api.connectors.connections[_key(api, "alice", CONNECTION)]
+
+    pool.drain()
+
+    assert second is not first and second.host == "second.invalid"
+    assert started == [second]
+    assert first.retired
+
+
+def test_a_second_property_save_wins(fresh, monkeypatch):
+    """BE-42: Alice saves her streaming property twice quickly, with another
+    topic the second time, while the first update still waits in the pool.
+    The property built is the second one."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("first"))
+    second = {**_streaming_property("second"), "streamingTopic": "factory/other"}
+    _post(api, "alice", "/kg/streaming_property", second)
+
+    pool.drain()
+
+    prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    assert prop.topic == "factory/other"
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    assert connector._observers == {PROPERTY: prop}
+
+
+def test_a_connection_whose_secret_is_gone_stops_and_recovers(fresh):
+    """Decision 21, moved to B2.2: Alice's connection runs with a secret from
+    her vault. Once the secret is gone, saving the connection stops her
+    connector and marks it as not connected; her property waits. Bob's
+    connection with the same URI keeps running. When the secret is back,
+    saving the connection starts it again with her property attached."""
+    api = fresh
+    vault = sys.modules["sindit.initialize_vault"].vault_service.get_vault("alice")
+    path = "b22/connection-password"
+    vault.storeSecret(path, secrets.token_hex(16))
+    alice_body = _mqtt_connection("alice.invalid", username="sensor", passwordPath=path)
+    try:
+        _post(api, "bob", "/kg/connection", _mqtt_connection("bob.invalid"))
+        _post(api, "bob", "/kg/streaming_property", _streaming_property("bob's"))
+        _post(api, "alice", "/kg/connection", alice_body)
+        _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+        old = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        old_property = api.connectors.properties[_key(api, "alice", PROPERTY)]
+        bob_connector = api.connectors.connections[_key(api, "bob", CONNECTION)]
+        bob_property = api.connectors.properties[_key(api, "bob", PROPERTY)]
+        vault.deleteSecret(path)
+
+        assert "status" not in _post(api, "alice", "/kg/connection", alice_body)
+
+        assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+        assert old.retired and old._observers == {}
+        assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+        assert old_property.connector is None
+        assert _node(api, "alice", CONNECTION).isConnected is False
+        assert api.connectors.connections[_key(api, "bob", CONNECTION)] is bob_connector
+        assert bob_property.connector is bob_connector
+        assert not bob_connector.retired
+
+        vault.storeSecret(path, secrets.token_hex(16))
+        _post(api, "alice", "/kg/connection", alice_body)
+
+        new = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        new_property = api.connectors.properties[_key(api, "alice", PROPERTY)]
+        assert new is not old and new_property is not old_property
+        assert new._observers == {PROPERTY: new_property}
+        assert new_property.connector is new
+        assert TOPIC in new.client.subscribed
+    finally:
+        if vault.resolveSecret(path) is not None:
+            vault.deleteSecret(path)
+
+
+def _post_deployment(api, user, endpoint):
+    """Save ``user``'s deployment; without ``endpoint`` it has none."""
+    body = _deployment(user, endpoint or "http://unused.invalid").model_dump(
+        mode="json", exclude_none=True
+    )
+    if endpoint is None:
+        del body["endpointUrl"]
+    return _post(api, user, "/ai_deployment/deployment", body)
+
+
+def test_deleting_an_ai_property_stops_its_invoker(ai):
+    """BE-39: Alice deletes her inference property; its invoker is detached
+    from her deployment's, so it is no longer run. Bob's property with the
+    same URI keeps its invoker."""
+    api = ai
+    for user in USERS:
+        assert _post_prediction(api, user).status_code == 200
+    deployment = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    bob_prop = api.setup_ai.ai_inference_properties[_key(api, "bob", PREDICTION)]
+
+    _delete(api, "alice", PREDICTION)
+
+    assert _key(api, "alice", PREDICTION) not in api.setup_ai.ai_inference_properties
+    assert deployment._observers == {} and prop.connector is None
+    assert api.setup_ai.ai_inference_properties[_key(api, "bob", PREDICTION)] is (
+        bob_prop
+    )
+    assert bob_prop.connector is not None
+
+
+def test_deleting_a_deployment_stops_its_invoker(ai):
+    """BE-39: Alice deletes her deployment; its invoker stops and its
+    property invokers go. Bob's deployment with the same URI keeps running."""
+    api = ai
+    for user in USERS:
+        assert _post_prediction(api, user).status_code == 200
+    deployment = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    bob_deployment = api.setup_ai.ai_model_invokers[_key(api, "bob", DEPLOYMENT)]
+
+    _delete(api, "alice", DEPLOYMENT)
+
+    assert _key(api, "alice", DEPLOYMENT) not in api.setup_ai.ai_model_invokers
+    assert deployment.thread is None  # stopped
+    assert _key(api, "alice", PREDICTION) not in api.setup_ai.ai_inference_properties
+    assert api.setup_ai.ai_model_invokers[_key(api, "bob", DEPLOYMENT)] is (
+        bob_deployment
+    )
+    assert bob_deployment.thread is not None
+
+
+def test_clearing_the_endpoint_stops_the_invoker_until_it_is_set_again(ai):
+    """BE-39 and the recovery of !10 findings 10 and 14: Alice clears her
+    deployment's endpoint; its invoker stops and her property waits (an
+    invocation finds no invoker). When she sets an endpoint again, the new
+    invoker runs her property again, also on demand."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    old = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+
+    _post_deployment(api, "alice", None)
+
+    assert _key(api, "alice", DEPLOYMENT) not in api.setup_ai.ai_model_invokers
+    assert old.thread is None  # stopped
+    assert _key(api, "alice", PREDICTION) not in api.setup_ai.ai_inference_properties
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 400, response.text
+
+    _post_deployment(api, "alice", "http://alice-model.invalid/v2")
+
+    new = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    assert new is not old and prop.connector is new
+    used = []
+    prop.update_value = lambda invoker: used.append(invoker)
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+    assert used == [new]
+
+
+def test_a_second_ai_start_wins(ai, monkeypatch):
+    """BE-42: two background starts of Alice's deployment, the second with
+    another endpoint, while the first still waits in the pool: the invoker
+    built is the second one."""
+    api = ai
+    pool = QueuedPool()
+    monkeypatch.setattr(api.setup_ai, "_pool", pool)
+    alice = _in_graph(api, "alice")
+    for endpoint in ("http://first.invalid", "http://second.invalid"):
+        api.setup_ai.update_deployment_invoker(
+            _deployment("alice", endpoint),
+            async_start=True,
+            username="alice",
+            kg_connector=alice,
+        )
+
+    pool.drain()
+
+    invoker = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    assert invoker.deployment_node.endpointUrl == "http://second.invalid"
+
+
+def test_background_work_runs_the_newest_request_and_forgets_finished_keys():
+    """BE-42 (and !10 finding 16): requests made while work for the same key
+    waits are not dropped; the newest one runs after it. A failing run does
+    not stop the next. Nothing is kept for a key once its work is done."""
+    pool = QueuedPool()
+    runner = LatestOnly(pool.submit)
+    ran = []
+
+    def fails():
+        ran.append("fails")
+        raise RuntimeError("fails")
+
+    runner.run("key", fails)
+    runner.run("key", lambda: ran.append("older"))
+    runner.run("key", lambda: ran.append("newest"))
+    runner.run("other", lambda: ran.append("other"))
+    pool.drain()
+
+    assert ran == ["fails", "newest", "other"]
+    assert runner._waiting == {}

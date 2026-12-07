@@ -253,7 +253,8 @@ class AIModelInvoker(Connector):
 
     def _persist_is_active(self, is_active: bool) -> None:
         self.is_connected = is_active
-        if self.kg_connector is None:
+        # A retired invoker (replaced or removed) writes nothing.
+        if self.kg_connector is None or self.retired:
             return
         try:
             node = self.kg_connector.load_node_by_uri(self.uri)
