@@ -110,6 +110,19 @@ def forget_dataspace(workspace_uri: str, node_uri: str) -> None:
         _incomplete.discard(_connector_key(workspace_uri, str(node_uri)))
 
 
+def reconcile_dataspace(workspace_uri: str, node_uri: str) -> None:
+    """Have the next request of the workspace start the dataspace again if
+    it does not run, or start and sync it again if it does, so its EDC
+    offers follow its stored node: after a change whose outcome in the
+    knowledge graph or the EDC is not known (BE-20, BE-63)."""
+    key = _connector_key(workspace_uri, str(node_uri))
+    with _lock:
+        if key in dataspace_connectors:
+            _incomplete.add(key)
+        _initialized_workspaces.discard(workspace_uri)
+        _lazy_retry_at.pop(workspace_uri, None)
+
+
 def _record_started(workspace_uri: str, node_uri: str, gone: bool = False) -> None:
     """Record whether the dataspace runs (or is ``gone``) after a start."""
     key = _connector_key(workspace_uri, node_uri)
@@ -132,11 +145,17 @@ def dataspace_lock(workspace_uri: str, node_uri: str) -> threading.RLock:
 
 # --------------------------------------------------------------------- helpers
 
+# The callback URL a withdraw-only connector is built with when its node has
+# none; it never publishes, so it is never sent.
+WITHDRAW_ONLY_BASE_URL = "http://withdraw-only.invalid"
+
 
 def _build_connector_from_node(
     node: DataspaceManagement,
     username: str | None,
     kg_connector: SINDITKGConnector,
+    *,
+    withdraw_only: bool = False,
 ) -> DataspaceConnector | None:
     """Instantiate a :class:`DataspaceConnector` from the KG node alone.
 
@@ -150,6 +169,10 @@ def _build_connector_from_node(
     without its key; a missing ``username`` raises ``VaultOwnerRequired``.
     The connector reads and writes through ``kg_connector``, bound to the
     node's workspace.
+
+    ``withdraw_only`` builds a connector that only withdraws offers (a
+    deleted dataspace that does not run): it needs the management settings
+    and key only, not the callback URL and key, and must not publish.
     """
     require_vault_owner(username)
     if node is None or not getattr(node, "endpoint", None):
@@ -158,6 +181,10 @@ def _build_connector_from_node(
     sindit_api_base_url = (
         str(node.sinditApiBaseUrl) if getattr(node, "sinditApiBaseUrl", None) else None
     )
+    if withdraw_only:
+        # Used only in the data address of a publish, which this connector
+        # never makes.
+        sindit_api_base_url = sindit_api_base_url or WITHDRAW_ONLY_BASE_URL
     if not sindit_api_base_url:
         logger.error(
             "Dataspace %s is missing sinditApiBaseUrl; cannot build connector",
@@ -169,8 +196,12 @@ def _build_connector_from_node(
         auth_key = resolve_user_secret(
             username, getattr(node, "authenticationKeyPath", None)
         )
-        callback_key = resolve_user_secret(
-            username, getattr(node, "sinditCallbackKeyPath", None)
+        callback_key = (
+            None
+            if withdraw_only
+            else resolve_user_secret(
+                username, getattr(node, "sinditCallbackKeyPath", None)
+            )
         )
     except UnresolvedSecret as e:
         logger.error("Dataspace %s not started: %s", node.uri, e)
@@ -349,8 +380,9 @@ def take_down_dataspace(
     Only a registered connector is stopped; the workspace's other dataspaces
     are neither loaded nor synced. If none runs (never started, or not yet
     after a restart), the offers are withdrawn through a connector built from
-    the node and its owner's vault for this only: not started, not synced,
-    not registered. Only this dataspace node's offers in this workspace are
+    the node's management settings and its owner's vault for this only
+    (the callback key is not needed): not started, not synced, not
+    registered. Only this dataspace node's offers in this workspace are
     withdrawn, and contract agreements are kept
     (:meth:`DataspaceConnector.withdraw_offers`). Returns the listed URIs
     whose offers may still be in the EDC; the delete goes on regardless.
@@ -367,7 +399,9 @@ def take_down_dataspace(
         return []
     if connector is None:
         try:
-            connector = _build_connector_from_node(node, username, kg_connector)
+            connector = _build_connector_from_node(
+                node, username, kg_connector, withdraw_only=True
+            )
         except Exception as e:  # noqa: BLE001
             logger.error(
                 "Dataspace %s: no connector to withdraw offers: %s", node_uri, e

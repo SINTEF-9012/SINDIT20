@@ -22,6 +22,7 @@ from sindit.dataspace.setup_dataspace import (
     forget_dataspace,
     legacy_callback_candidates,
     load_dataspaces_for_current_graph,
+    reconcile_dataspace,
     start_all_dataspaces,
     take_down_dataspace,
     update_dataspace_node,
@@ -29,6 +30,7 @@ from sindit.dataspace.setup_dataspace import (
 from sindit.initialize_authentication import workspaceService
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
+from sindit.knowledge_graph.kg_connector import NodeNotFound
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
 from sindit.util.log import logger
 
@@ -259,9 +261,10 @@ def create_dataspace_management(
 
 
 @app.delete("/dataspace/management", tags=["Dataspace"])
+@one_write_per_workspace
 def delete_dataspace_management(
     uri: str,
-    ws: RequestWorkspace = Depends(get_request_workspace),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Delete a DataspaceManagement node.
 
@@ -275,7 +278,12 @@ def delete_dataspace_management(
     2. Delete the ``DataspaceManagement`` node from the knowledge graph.
 
     The workspace's other dataspaces are not loaded or synced by this route.
+    It runs after other writes in the workspace (a node delete that
+    unpublishes through this dataspace, say). If the node cannot be deleted,
+    the next request of the workspace starts the dataspace again, which
+    publishes its listed nodes again.
     """
+    ws = workspace
     # No lock is kept for unknown URIs.
     node_uri = str(_get_dataspace_node_or_404(uri, ws).uri)
 
@@ -291,6 +299,7 @@ def delete_dataspace_management(
             result = ws.kg.delete_node(node_uri)
         except Exception as e:
             logger.error(f"Error deleting dataspace node {node_uri}: {e}")
+            reconcile_dataspace(ws.uri, node_uri)
             raise HTTPException(status_code=500, detail=str(e))
         forget_dataspace(ws.uri, node_uri)
     return {"result": result}
@@ -337,10 +346,12 @@ def publish_nodes_to_dataspace(
 
     Every URI is checked first: it must be an absolute IRI of a node in the
     caller's workspace. The valid ones are published; only those whose
-    publish succeeded are added to ``dataspaceAssets`` (BE-63). The response
+    publish succeeded are added to ``dataspaceAssets`` (BE-63); the offer of
+    one that failed and was not listed before is withdrawn. The response
     lists the URIs ``requested``, those ``published``, and per URI that was
     not published the reason, in ``failed`` (``"invalid URI"``, ``"not
-    found"``, ``"dataspace not running"`` or ``"EDC publish failed"``).
+    found"``, ``"not publishable"`` for a node of a class that cannot be
+    loaded, ``"dataspace not running"`` or ``"EDC publish failed"``).
 
     Runs after other writes in the workspace, so a node deleted meanwhile is
     not added.
@@ -366,6 +377,7 @@ def publish_nodes_to_dataspace(
                         kg_connector=ws.kg,
                     )
 
+            listed = set(_extract_node_uris(ds_node.dataspaceAssets))
             published: list[str] = []
             for node_uri, node in nodes.items():
                 if connector is None:
@@ -378,10 +390,14 @@ def publish_nodes_to_dataspace(
                         "Dataspace %s: publishing %s failed: %s", uri, node_uri, e
                     )
                     failed[node_uri] = "EDC publish failed"
+                    if node_uri not in listed:
+                        # The asset may have been created without its
+                        # contract definition: not offered, and not listed.
+                        _withdraw(ws, uri, connector, [node_uri])
                     continue
                 published.append(node_uri)
 
-            _list_published(ws, ds_node, published, connector)
+            _list_published(ws, uri, published, connector)
             return {
                 "requested": payload.node_uris,
                 "published": published,
@@ -656,8 +672,13 @@ def _nodes_to_publish(ws: RequestWorkspace, node_uris: list[str]):
             continue
         try:
             node = ws.kg.load_node_by_uri(node_uri)
+        except NodeNotFound:
+            failed[node_uri] = "not found"
+            continue
         except _NODE_ABSENT_ERRORS:
-            node = None
+            # Stored, but of a class the node model cannot load.
+            failed[node_uri] = "not publishable"
+            continue
         if node is None:
             failed[node_uri] = "not found"
         else:
@@ -665,10 +686,21 @@ def _nodes_to_publish(ws: RequestWorkspace, node_uris: list[str]):
     return nodes, failed
 
 
-def _list_published(ws: RequestWorkspace, ds_node, published: list[str], connector):
-    """Add the URIs just ``published`` to the dataspace's published list. If
-    that cannot be saved, the offers of URIs that were not listed before are
-    withdrawn again (they would not be served) and the error is raised."""
+def _withdraw(ws: RequestWorkspace, dataspace_uri: str, connector, node_uris):
+    """Withdraw the offers of ``node_uris`` again; if that fails, have the
+    dataspace synced again (it removes offers of nodes it does not list)."""
+    if connector.withdraw_offers(node_uris):
+        reconcile_dataspace(ws.uri, dataspace_uri)
+
+
+def _list_published(ws: RequestWorkspace, dataspace_uri: str, published, connector):
+    """Add the URIs just ``published`` to the dataspace's published list, as
+    stored now (a connector started by this request may have written its
+    status). If saving raises, the stored list is read again: URIs it does
+    not list have their offers withdrawn (they would not be served) and the
+    error is raised; if it cannot be read, the dataspace is synced again
+    later."""
+    ds_node = _get_dataspace_node_or_404(dataspace_uri, ws)
     listed = list(ds_node.dataspaceAssets or [])
     listed_uris = set(_extract_node_uris(listed))
     added = [u for u in published if u not in listed_uris]
@@ -677,6 +709,22 @@ def _list_published(ws: RequestWorkspace, ds_node, published: list[str], connect
     ds_node.dataspaceAssets = listed + [URIRefNode(uri=u) for u in added]
     try:
         ws.kg.save_node(ds_node)
-    except Exception:
-        connector.withdraw_offers(added)
+    except Exception as e:
+        try:
+            stored = ws.kg.get_dataspace_node_by_uri(dataspace_uri)
+            now_listed = set(_extract_node_uris(stored.dataspaceAssets))
+        except Exception:  # noqa: BLE001
+            reconcile_dataspace(ws.uri, dataspace_uri)
+            raise e
+        if all(u in now_listed for u in added):
+            logger.warning(
+                "Dataspace %s: saving its published list raised, but it was "
+                "saved: %s",
+                dataspace_uri,
+                e,
+            )
+            return
+        _withdraw(
+            ws, dataspace_uri, connector, [u for u in added if u not in now_listed]
+        )
         raise
