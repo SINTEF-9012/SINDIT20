@@ -53,17 +53,22 @@ from fastapi.testclient import TestClient
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
 from passlib.context import CryptContext
-from rdflib import Dataset, URIRef
+from rdflib import RDFS, Dataset, URIRef
+from rdflib import Literal as RDFLiteral
 
 import sindit.connectors.connector_mqtt as connector_mqtt
 import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.graph_model import (
+    SINDITKG,
     AbstractAsset,
+    AbstractAssetProperty,
     Connection,
     DatabaseProperty,
+    File,
     NodeURIClassMapping,
+    PropertyCollection,
     S3ObjectProperty,
     StreamingProperty,
     TimeseriesProperty,
@@ -765,6 +770,7 @@ def test_a_saved_connection_start_failing_after_a_switch(elsewhere, bob_switches
     )
     response = api.client.post(
         "/kg/connection",
+        params={"overwrite": "true"},  # stored by ``elsewhere``
         json={
             "uri": CONNECTION,
             "type": "mqtt",
@@ -981,6 +987,7 @@ def test_a_connection_writes_its_status_to_its_workspace_after_a_switch(
     )
     response = api.client.post(
         "/kg/connection",
+        params={"overwrite": "true"},  # stored by ``elsewhere``
         json={
             "uri": CONNECTION,
             "type": kind,
@@ -1548,8 +1555,11 @@ def test_overlapping_ai_starts_of_the_same_uri_each_get_their_own(ai, monkeypatc
 # and the teardown and recovery of a failed replacement (decision 21).
 
 
-def _post(api, user, path, body):
-    response = api.client.post(path, json=body, headers=_auth(api, user))
+def _post(api, user, path, body, overwrite=False):
+    """POST ``body``; ``overwrite``: replace a node stored under its URI
+    (a create without it answers 409, X-01)."""
+    params = {"overwrite": "true"} if overwrite else {}
+    response = api.client.post(path, json=body, params=params, headers=_auth(api, user))
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -1607,7 +1617,13 @@ def test_a_second_connection_save_wins(fresh, monkeypatch):
     )
     _post(api, "alice", "/kg/connection", _mqtt_connection("first.invalid"))
     first = api.connectors.connections[_key(api, "alice", CONNECTION)]
-    _post(api, "alice", "/kg/connection", _mqtt_connection("second.invalid"))
+    _post(
+        api,
+        "alice",
+        "/kg/connection",
+        _mqtt_connection("second.invalid"),
+        overwrite=True,
+    )
     second = api.connectors.connections[_key(api, "alice", CONNECTION)]
 
     pool.drain()
@@ -1627,7 +1643,7 @@ def test_a_second_property_save_wins(fresh, monkeypatch):
     monkeypatch.setattr(api.connectors, "_connection_pool", pool)
     _post(api, "alice", "/kg/streaming_property", _streaming_property("first"))
     second = {**_streaming_property("second"), "streamingTopic": "factory/other"}
-    _post(api, "alice", "/kg/streaming_property", second)
+    _post(api, "alice", "/kg/streaming_property", second, overwrite=True)
 
     pool.drain()
 
@@ -1659,7 +1675,9 @@ def test_a_connection_whose_secret_is_gone_stops_and_recovers(fresh):
         bob_property = api.connectors.properties[_key(api, "bob", PROPERTY)]
         vault.deleteSecret(path)
 
-        assert "status" not in _post(api, "alice", "/kg/connection", alice_body)
+        assert "status" not in _post(
+            api, "alice", "/kg/connection", alice_body, overwrite=True
+        )
 
         assert _key(api, "alice", CONNECTION) not in api.connectors.connections
         assert old.retired and old._observers == {}
@@ -1671,7 +1689,7 @@ def test_a_connection_whose_secret_is_gone_stops_and_recovers(fresh):
         assert not bob_connector.retired
 
         vault.storeSecret(path, secrets.token_hex(16))
-        _post(api, "alice", "/kg/connection", alice_body)
+        _post(api, "alice", "/kg/connection", alice_body, overwrite=True)
 
         new = api.connectors.connections[_key(api, "alice", CONNECTION)]
         new_property = api.connectors.properties[_key(api, "alice", PROPERTY)]
@@ -1880,7 +1898,7 @@ def test_saving_a_property_without_connection_detaches_it(fresh):
     body = _streaming_property("alice's")
     del body["propertyConnection"]
 
-    _post(api, "alice", "/kg/streaming_property", body)
+    _post(api, "alice", "/kg/streaming_property", body, overwrite=True)
 
     assert _key(api, "alice", PROPERTY) not in api.connectors.properties
     assert connector._observers == {}
@@ -1910,7 +1928,13 @@ def test_a_slow_failing_refresh_leaves_a_newer_save_alone(fresh, monkeypatch):
     def resolve_while_alice_saves(username, secret_path):
         if secret_path == path and not saved:
             saved.append(True)
-            _post(api, "alice", "/kg/connection", _mqtt_connection("new.invalid"))
+            _post(
+                api,
+                "alice",
+                "/kg/connection",
+                _mqtt_connection("new.invalid"),
+                overwrite=True,
+            )
             _in_graph(api, "alice").set_connection_status(CONNECTION, True)
         return resolve(username, secret_path)
 
@@ -1943,7 +1967,13 @@ def test_a_property_attached_while_its_connection_is_replaced(
     def attach_while_replaced(self, prop):
         if self is old and not replaced:
             replaced.append(True)
-            _post(api, "alice", "/kg/connection", _mqtt_connection("other.invalid"))
+            _post(
+                api,
+                "alice",
+                "/kg/connection",
+                _mqtt_connection("other.invalid"),
+                overwrite=True,
+            )
         attach(self, prop)
 
     monkeypatch.setattr(type(old), "attach", attach_while_replaced)
@@ -1974,7 +2004,7 @@ def test_replacing_a_connection_by_another_type_stops_the_old_one(fresh, monkeyp
     )
 
     s3_body = {**_mqtt_connection("s3.invalid"), "type": "s3", **_credentials("s3")}
-    _post(api, "alice", "/kg/connection", s3_body)
+    _post(api, "alice", "/kg/connection", s3_body, overwrite=True)
 
     new = api.connectors.connections[_key(api, "alice", CONNECTION)]
     assert isinstance(new, s3) and started == [new]
@@ -1983,7 +2013,13 @@ def test_replacing_a_connection_by_another_type_stops_the_old_one(fresh, monkeyp
     assert _key(api, "alice", PROPERTY) not in api.connectors.properties
 
     # Round 2, finding 5: back to MQTT, the property waiting runs again.
-    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    _post(
+        api,
+        "alice",
+        "/kg/connection",
+        _mqtt_connection("alice.invalid"),
+        overwrite=True,
+    )
     mqtt = api.connectors.connections[_key(api, "alice", CONNECTION)]
     prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
     assert prop.connector is mqtt and new.retired
@@ -1995,7 +2031,9 @@ def test_a_replaced_connector_writes_no_status(fresh):
     api = fresh
     _post(api, "alice", "/kg/connection", _mqtt_connection("old.invalid"))
     old = api.connectors.connections[_key(api, "alice", CONNECTION)]
-    _post(api, "alice", "/kg/connection", _mqtt_connection("new.invalid"))
+    _post(
+        api, "alice", "/kg/connection", _mqtt_connection("new.invalid"), overwrite=True
+    )
     _in_graph(api, "alice").set_connection_status(CONNECTION, False)
 
     old._on_connect(old.client, None, None, 0)
@@ -2063,9 +2101,15 @@ def test_a_refresh_does_not_cancel_a_pending_save(fresh, monkeypatch):
     _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
     pool = QueuedPool()
     monkeypatch.setattr(api.connectors, "_connection_pool", pool)
-    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+    _post(
+        api,
+        "alice",
+        "/kg/streaming_property",
+        _streaming_property("alice's"),
+        overwrite=True,
+    )
     body = {**_streaming_property("alice's"), "streamingTopic": "factory/other"}
-    _post(api, "alice", "/kg/streaming_property", body)
+    _post(api, "alice", "/kg/streaming_property", body, overwrite=True)
     response = api.client.post(
         "/property/refresh",
         params={"property_uri": PROPERTY},
@@ -2106,7 +2150,7 @@ def test_a_cold_refresh_keeps_the_properties_of_a_connection_not_built(fresh):
         assert _key(api, "alice", PROPERTY) not in api.connectors.properties
 
         vault.storeSecret(path, secrets.token_hex(16))
-        _post(api, "alice", "/kg/connection", body)
+        _post(api, "alice", "/kg/connection", body, overwrite=True)
 
         connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
         prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
@@ -2563,6 +2607,7 @@ def test_a_refresh_waits_for_a_connection_update_under_way(fresh, monkeypatch):
         target=lambda: responses.append(
             TestClient(api.app).post(
                 "/kg/connection",
+                params={"overwrite": "true"},
                 json=_mqtt_connection("alice.invalid"),
                 headers=_auth(api, "alice"),
             )
@@ -2618,6 +2663,7 @@ def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(
         target=lambda: responses.append(
             TestClient(api.app).post(
                 "/kg/connection",
+                params={"overwrite": "true"},
                 json=_mqtt_connection("alice.invalid"),
                 headers=_auth(api, "alice"),
             )
@@ -2626,7 +2672,13 @@ def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(
     save_a.start()
     try:
         assert building.wait(timeout=MEET_TIMEOUT)
-        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        _post(
+            api,
+            "alice",
+            "/kg/connection",
+            _mqtt_connection("alice.invalid"),
+            overwrite=True,
+        )
         connector_b = api.connectors.connections[_key(api, "alice", CONNECTION)]
 
         response = _refresh(
@@ -3214,3 +3266,201 @@ def test_a_failed_subscription_leaves_no_observer():
     with pytest.raises(ValueError):
         connector.attach(Failing())
     assert connector._observers == {}
+
+
+# Create routes only create (X-01, B3.6, decision 3): path -> (stored class,
+# body without a label).
+CREATES = {
+    "/kg/sindit_kg": (SINDITKG, {"uri": NEW}),
+    "/kg/asset": (AbstractAsset, {"uri": NEW}),
+    "/kg/connection": (
+        Connection,
+        {"uri": NEW, "type": "mqtt", "host": "new.invalid", "port": 1883},
+    ),
+    "/kg/asset_property": (AbstractAssetProperty, {"uri": NEW}),
+    "/kg/database_property": (DatabaseProperty, {"uri": NEW}),
+    "/kg/streaming_property": (StreamingProperty, {"uri": NEW}),
+    "/kg/timeseries_property": (TimeseriesProperty, {"uri": NEW}),
+    "/kg/file": (File, {"uri": NEW}),
+    "/kg/s3_object": (S3ObjectProperty, {"uri": NEW}),
+    "/kg/property_collection": (
+        PropertyCollection,
+        {"uri": NEW, "collectionProperties": []},
+    ),
+}
+
+
+def _store_new(api, path, user="alice"):
+    model, body = CREATES[path]
+    _in_graph(api, user).save_node(model(**body, label="stored"))
+    return {**body, "label": "sent"}
+
+
+@pytest.mark.parametrize("path", CREATES)
+def test_creating_a_stored_uri_is_refused_and_changes_nothing(fresh, path):
+    """X-01: a create form named like a stored node replaced it (its
+    properties gone, a success shown). Now 409; nothing stored or started."""
+    api = fresh
+    body = _store_new(api, path)
+    before = _triples(api, "alice", NEW)
+
+    response = api.client.post(path, json=body, headers=_auth(api, "alice"))
+
+    assert response.status_code == 409, response.text
+    assert NEW in response.json()["detail"]
+    assert _triples(api, "alice", NEW) == before
+    assert _key(api, "alice", NEW) not in api.connectors.connections
+    assert _key(api, "alice", NEW) not in api.connectors.properties
+
+
+@pytest.mark.parametrize("path", CREATES)
+def test_a_create_with_overwrite_replaces_the_stored_node(fresh, path):
+    api = fresh
+    body = _store_new(api, path)
+
+    response = api.client.post(
+        path, params={"overwrite": "true"}, json=body, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 200, response.text
+    assert str(_node(api, "alice", NEW).label) == "sent"
+
+
+def test_a_uri_stored_as_another_class_is_refused(fresh):
+    api = fresh
+    _store_new(api, "/kg/asset")
+
+    response = api.client.post(
+        "/kg/connection",
+        json=CREATES["/kg/connection"][1],
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 409, response.text
+    assert "another class" in response.json()["detail"]
+    assert "overwrite" not in response.json()["detail"]
+    assert isinstance(_node(api, "alice", NEW), AbstractAsset)
+
+
+def test_untyped_data_under_the_uri_is_refused_and_kept(fresh):
+    """Round 1, finding 1: data about the URI without a class (imported, for
+    example) would be deleted by the save as well."""
+    api = fresh
+    graph = api.kg_service.dataset.graph(URIRef(api.workspaces["alice"]))
+    graph.add((URIRef(NEW), RDFS.label, RDFLiteral("imported")))
+    before = _triples(api, "alice", NEW)
+
+    response = api.client.post(
+        "/kg/asset", json={"uri": NEW, "label": "sent"}, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 409, response.text
+    assert "overwrite=true" in response.json()["detail"]
+    assert _triples(api, "alice", NEW) == before
+
+
+def test_a_uri_stored_only_in_another_workspace_can_be_created(fresh):
+    api = fresh
+    _store_new(api, "/kg/asset", user="bob")
+    bob_before = _triples(api, "bob", NEW)
+
+    _post(api, "alice", "/kg/asset", {"uri": NEW, "label": "alice's"})
+
+    assert str(_node(api, "alice", NEW).label) == "alice's"
+    assert _triples(api, "bob", NEW) == bob_before
+
+
+def test_a_stored_node_sent_inside_a_create_is_refused(fresh):
+    """A create also replaces the nodes sent in full inside it: one that is
+    stored makes it a 409 too."""
+    api = fresh
+    _in_graph(api, "alice").save_node(
+        AbstractAssetProperty(uri=PROPERTY, label="stored")
+    )
+    before = _triples(api, "alice", PROPERTY)
+
+    response = api.client.post(
+        "/kg/property_collection",
+        json={
+            "uri": NEW,
+            "label": "collection",
+            "collectionProperties": [{"uri": PROPERTY, "label": "sent"}],
+        },
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 409, response.text
+    assert PROPERTY in response.json()["detail"]
+    assert _triples(api, "alice", PROPERTY) == before
+    assert not _in_workspace(api, "alice", NEW)
+
+
+def test_a_create_may_refer_to_stored_nodes(fresh):
+    """References (``{"uri": ...}``) are not replaced, so they don't count."""
+    api = fresh
+    _in_graph(api, "alice").save_node(AbstractAsset(uri=NODE, label="stored"))
+    before = _triples(api, "alice", NODE)
+
+    _post(
+        api,
+        "alice",
+        "/kg/sindit_kg",
+        {"uri": NEW, "label": "kg", "assets": [{"uri": NODE}]},
+    )
+
+    assert _triples(api, "alice", NODE) == before
+    assert _in_workspace(api, "alice", NEW)
+
+
+def test_of_two_concurrent_creates_of_one_uri_only_one_succeeds(fresh):
+    """The check and the write run under the workspace's write lock: the
+    second create sees the first one's node. The first request's write is
+    held until the second has been sent."""
+    api = fresh
+    held, release = threading.Event(), threading.Event()
+    update = api.kg_service.graph_update
+    released = []  # whether the first write was released, not timed out
+
+    def first_waits(query):
+        if not held.is_set():
+            held.set()
+            released.append(release.wait(timeout=MEET_TIMEOUT))
+        return update(query)
+
+    api.kg_service.graph_update = first_waits
+    statuses = []
+
+    def create(label):
+        response = TestClient(api.app).post(
+            "/kg/asset",
+            json={"uri": NEW, "label": label},
+            headers=_auth(api, "alice"),
+        )
+        statuses.append(response.status_code)
+
+    from sindit.api.workspace_writes import workspace_write_lock
+
+    lock = workspace_write_lock(api.workspaces["alice"])
+    try:
+        first = threading.Thread(target=create, args=("first",))
+        first.start()
+        assert held.wait(timeout=MEET_TIMEOUT)
+        second = threading.Thread(target=create, args=("second",))
+        second.start()
+        # The second request waits for the lock (without it, it would have
+        # checked and written by now).
+        deadline = time.monotonic() + MEET_TIMEOUT
+        while not lock._waiters:
+            assert not statuses, "the second request did not wait for the lock"
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        release.set()
+        first.join(timeout=MEET_TIMEOUT)
+        second.join(timeout=MEET_TIMEOUT)
+    finally:
+        release.set()
+        del api.kg_service.graph_update
+
+    assert released == [True]
+    assert sorted(statuses) == [200, 409]
+    assert str(_node(api, "alice", NEW).label) == "first"

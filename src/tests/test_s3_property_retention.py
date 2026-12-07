@@ -292,8 +292,13 @@ def _property_body(connection_uri, description="first", key=KEY):
     }
 
 
-def _save_property(api, connection_uri, description="first", key=KEY):
-    _post(api, "/kg/s3_object", _property_body(connection_uri, description, key))
+def _save_property(api, connection_uri, description="first", key=KEY, **params):
+    _post(
+        api,
+        "/kg/s3_object",
+        _property_body(connection_uri, description, key),
+        **params,
+    )
     return _registered(api.connectors.properties, PROPERTY)
 
 
@@ -337,7 +342,7 @@ def _object_kept():
 def test_resaving_an_s3_property_keeps_the_object(stored):
     api = stored
 
-    new = _save_property(api, CONNECTION_A, description="edited")
+    new = _save_property(api, CONNECTION_A, description="edited", overwrite=True)
 
     _object_kept()
     assert new is not api.prop
@@ -585,7 +590,7 @@ def test_resaved_property_waiting_for_an_upload_stays_registered(fresh):
     assert old.value.startswith("https://s3.invalid/put_object/")
     assert _polled(api.poller) == {PROPERTY: old}
 
-    new = _save_property(api, CONNECTION_A, description="edited")
+    new = _save_property(api, CONNECTION_A, description="edited", overwrite=True)
     del old
     gc.collect()
 
@@ -663,7 +668,7 @@ def test_a_check_finishing_after_a_resave_does_not_overwrite_the_new_url(fresh):
     check.start()
     try:
         assert entered.wait(5)  # the poller is checking KEY
-        new = _save_property(api, CONNECTION_A, key=OTHER_KEY)
+        new = _save_property(api, CONNECTION_A, key=OTHER_KEY, overwrite=True)
     finally:
         release.set()
         check.join(5)
@@ -732,6 +737,7 @@ def test_a_url_written_during_a_resave_lands_only_on_its_own_object(
     resave = threading.Thread(
         target=_post,
         args=(api, "/kg/s3_object", _property_body(connection, key=OTHER_KEY)),
+        kwargs={"overwrite": True},
     )
     check.start()
     try:
