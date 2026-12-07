@@ -598,10 +598,23 @@ def _update_connection(
 
 
 def _start_connector(key, connector: Connector, async_start: bool) -> None:
+    """Start ``connector``, at once or in a background thread. One start of a
+    connector at a time, reserved from the request until the start has
+    finished (``start_lock``): a start asked for while one is queued or
+    running does nothing, so a queued duplicate cannot stop a connection the
+    first start just made."""
+    start_lock = getattr(connector, "start_lock", None)
+    if start_lock is not None and not start_lock.acquire(blocking=False):
+        logger.debug(f"Connector {connector.uri} is starting already")
+        return
+    release = start_lock.release if start_lock is not None else (lambda: None)
     if async_start:
-        _start_connector_async(key, connector)
-    else:
-        _start_connector_sync(key, connector)
+        _start_connector_async(key, connector, release)
+        return
+    try:
+        _start_and_check(key, connector)
+    finally:
+        release()
 
 
 def _write_status(connector, is_connected: bool) -> None:
@@ -638,17 +651,9 @@ def _mark_start_failed(key, connector: Connector) -> None:
 def _start_connector_sync(key, connector: Connector):
     """Start connector synchronously; a failed start is recorded with
     ``_mark_start_failed``. A connector replaced or torn down while it
-    started is stopped again. One start of a connector at a time: while one
-    runs, another asked for does nothing."""
-    start_lock = getattr(connector, "start_lock", None)
-    if start_lock is not None and not start_lock.acquire(blocking=False):
-        logger.debug(f"Connector {connector.uri} is starting already")
-        return
-    try:
-        _start_and_check(key, connector)
-    finally:
-        if start_lock is not None:
-            start_lock.release()
+    started is stopped again. Does nothing while another start of the
+    connector is queued or running (``_start_connector``)."""
+    _start_connector(key, connector, async_start=False)
 
 
 def _start_and_check(key, connector: Connector):
@@ -671,19 +676,27 @@ def _start_and_check(key, connector: Connector):
         _stop_quietly(connector)
 
 
-def _start_connector_async(key, connector: Connector):
+def _start_connector_async(key, connector: Connector, release) -> None:
     """Start ``connector`` in a background thread, if it is still the one
     registered under ``key`` by then: a connector replaced or torn down
-    while its start waited is never started (BE-42)."""
+    while its start waited is never started (BE-42). ``release`` ends the
+    start's reservation when the thread is done."""
 
     def _start():
-        with _registry_lock:
-            if connections.get(key) is not connector:
-                return
-        logger.info(f"Starting connector {connector.uri} in background...")
-        _start_connector_sync(key, connector)
+        try:
+            with _registry_lock:
+                if connections.get(key) is not connector:
+                    return
+            logger.info(f"Starting connector {connector.uri} in background...")
+            _start_and_check(key, connector)
+        finally:
+            release()
 
-    _connection_pool.submit(_start)
+    try:
+        _connection_pool.submit(_start)
+    except BaseException:
+        release()
+        raise
 
 
 def _iter_nodes_by_class(class_uri: str, batch_size: int, kg: SINDITKGConnector):

@@ -2056,8 +2056,9 @@ def test_saving_an_inference_property_again_keeps_it_polled(ai):
 
 
 def test_a_connector_is_started_once_at_a_time(fresh, monkeypatch):
-    """Finding 15: while a start of Alice's connector runs, another start of
-    the same connector does nothing."""
+    """Finding 15: while a start of Alice's connector runs, or waits in the
+    pool, another start of the same connector does nothing (round 3: a
+    queued duplicate would stop the connection the first start made)."""
     api = fresh
     _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
     key = _key(api, "alice", CONNECTION)
@@ -2072,3 +2073,14 @@ def test_a_connector_is_started_once_at_a_time(fresh, monkeypatch):
     assert started == []
     api.connectors._start_connector_sync(key, connector)
     assert started == [1]
+
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    for _ in range(2):  # a save and a default refresh
+        api.connectors._start_connector(key, connector, async_start=True)
+    assert len(pool.queued) == 1
+    pool.drain()
+    assert started == [1, 1]
+    api.connectors._start_connector(key, connector, async_start=True)
+    assert len(pool.queued) == 1  # free again once the start finished
+    pool.drain()
