@@ -2267,3 +2267,84 @@ def test_publish_reports_a_node_that_cannot_be_published(published):
     result = _publish_response(api, "alice", api.dataspace_uri, [other])
 
     assert result["failed"] == {other: "not publishable"}
+
+
+def test_a_load_that_ends_after_a_failed_delete_leaves_it_to_be_restored(
+    published, monkeypatch
+):
+    """A load that checked the dataspace before a failed delete took it down
+    and ends after it does not mark the workspace as loaded: the next
+    request still starts the dataspace again."""
+    api = published
+    other = EX + "slow-dataspace"
+    slow_edc = "http://edc-slow.invalid/management"
+    _store_published_dataspace(api, other, endpoint=slow_edc)
+    api.loaded.clear()
+    entered, release = _block_health_check(monkeypatch, slow_edc)
+    load = threading.Thread(
+        target=api.client.get,
+        args=("/dataspace",),
+        kwargs={"headers": _auth(api, "alice")},
+    )
+
+    def refused(self, node_uri):
+        raise RuntimeError("knowledge graph unavailable")
+
+    try:
+        load.start()
+        assert entered.wait(10)  # checked the published dataspace already
+        with monkeypatch.context() as m:
+            m.setattr(SINDITKGConnector, "delete_node", refused)
+            response = api.client.delete(
+                "/dataspace/management",
+                params={"uri": api.dataspace_uri},
+                headers=_auth(api, "alice"),
+            )
+        assert response.status_code == 500
+        release.set()
+        load.join(timeout=10)
+    finally:
+        release.set()
+    assert api.workspaces["alice"] not in api.loaded
+
+    api.client.get("/dataspace", headers=_auth(api, "alice"))
+
+    assert f"{api.workspaces['alice']}::{api.dataspace_uri}" in api.registry
+    asset_id = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
+    assert asset_id in FakeEDC.assets
+
+
+def test_a_failed_reload_before_publishing_creates_no_offer(published, monkeypatch):
+    """The dataspace is read again after its connector is started and before
+    anything is published: if that read fails, nothing is offered."""
+    api = published
+    offers = dict(FakeEDC.assets)
+    ready = []
+    real_nodes = api.ds_endpoints._nodes_to_publish
+    real_get = SINDITKGConnector.get_dataspace_node_by_uri
+
+    def nodes_to_publish(*args, **kwargs):
+        result = real_nodes(*args, **kwargs)
+        ready.append(True)
+        return result
+
+    def get_dataspace_node_by_uri(self, *args, **kwargs):
+        if ready:
+            raise RuntimeError("read timed out")
+        return real_get(self, *args, **kwargs)
+
+    monkeypatch.setattr(api.ds_endpoints, "_nodes_to_publish", nodes_to_publish)
+    monkeypatch.setattr(
+        SINDITKGConnector, "get_dataspace_node_by_uri", get_dataspace_node_by_uri
+    )
+    response = api.client.post(
+        "/dataspace/publish",
+        params={"uri": api.dataspace_uri},
+        json={"node_uris": [UNPUBLISHED]},
+        headers=_auth(api, "alice"),
+    )
+    monkeypatch.undo()
+
+    assert response.status_code == 500
+    assert FakeEDC.assets == offers
+    assert _listed(api, "alice", api.dataspace_uri) == {PUBLISHED}

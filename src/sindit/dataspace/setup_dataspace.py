@@ -123,6 +123,17 @@ def reconcile_dataspace(workspace_uri: str, node_uri: str) -> None:
         _lazy_retry_at.pop(workspace_uri, None)
 
 
+def _settled(workspace_uri: str) -> bool:
+    """Whether no dataspace of the workspace waits to be started or synced
+    again (a load that checked them earlier must not mark the workspace as
+    loaded over a later :func:`reconcile_dataspace`); call with ``_lock``
+    held."""
+    prefix = f"{workspace_uri}::"
+    return not _not_started.get(workspace_uri) and not any(
+        key.startswith(prefix) for key in _incomplete
+    )
+
+
 def _record_started(workspace_uri: str, node_uri: str, gone: bool = False) -> None:
     """Record whether the dataspace runs (or is ``gone``) after a start."""
     key = _connector_key(workspace_uri, node_uri)
@@ -408,9 +419,9 @@ def take_down_dataspace(
             )
     if connector is None:
         logger.warning(
-            "Dataspace %s deleted without withdrawing its %d EDC offer(s)",
+            "Dataspace %s deleted without withdrawing its EDC offers of %s",
             node_uri,
-            len(listed),
+            ", ".join(listed),
         )
         return listed
     return connector.withdraw_offers(listed)
@@ -465,7 +476,8 @@ def load_dataspaces_for_current_graph(
             _initialized_workspaces.discard(current_graph)
         else:
             _lazy_retry_at.pop(current_graph, None)
-            _initialized_workspaces.add(current_graph)
+            if _settled(current_graph):
+                _initialized_workspaces.add(current_graph)
 
 
 def start_missing_dataspaces(
@@ -489,7 +501,8 @@ def start_missing_dataspaces(
     if not not_running:
         with _lock:
             _lazy_retry_at.pop(current_graph, None)
-            _initialized_workspaces.add(current_graph)
+            if _settled(current_graph):
+                _initialized_workspaces.add(current_graph)
     return not not_running
 
 

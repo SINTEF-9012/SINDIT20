@@ -376,6 +376,9 @@ def publish_nodes_to_dataspace(
                         username=ws.user.username,
                         kg_connector=ws.kg,
                     )
+                # As stored now, before anything is published: a connector
+                # started above may have written its status.
+                ds_node = _get_dataspace_node_or_404(uri, ws)
 
             listed = set(_extract_node_uris(ds_node.dataspaceAssets))
             published: list[str] = []
@@ -397,7 +400,7 @@ def publish_nodes_to_dataspace(
                     continue
                 published.append(node_uri)
 
-            _list_published(ws, uri, published, connector)
+            _list_published(ws, ds_node, published, connector)
             return {
                 "requested": payload.node_uris,
                 "published": published,
@@ -693,14 +696,13 @@ def _withdraw(ws: RequestWorkspace, dataspace_uri: str, connector, node_uris):
         reconcile_dataspace(ws.uri, dataspace_uri)
 
 
-def _list_published(ws: RequestWorkspace, dataspace_uri: str, published, connector):
-    """Add the URIs just ``published`` to the dataspace's published list, as
-    stored now (a connector started by this request may have written its
-    status). If saving raises, the stored list is read again: URIs it does
-    not list have their offers withdrawn (they would not be served) and the
-    error is raised; if it cannot be read, the dataspace is synced again
-    later."""
-    ds_node = _get_dataspace_node_or_404(dataspace_uri, ws)
+def _list_published(ws: RequestWorkspace, ds_node, published, connector):
+    """Add the URIs just ``published`` to the published list of ``ds_node``
+    (read after its connector was started, before publishing). If saving
+    raises, the stored list is read again: URIs it does not list have their
+    offers withdrawn (they would not be served) and the error is raised; if
+    it cannot be read, the dataspace is synced again later."""
+    dataspace_uri = str(ds_node.uri)
     listed = list(ds_node.dataspaceAssets or [])
     listed_uris = set(_extract_node_uris(listed))
     added = [u for u in published if u not in listed_uris]
