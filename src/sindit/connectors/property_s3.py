@@ -116,7 +116,20 @@ class S3UploadPoller:
                     prop.create_download_url = False
                     self.unregister(prop)
             except Exception as e:
-                logger.error(f"Error checking upload for {prop.uri}: {e}")
+                logger.error(
+                    f"Error checking upload for {prop.uri}: {_error_summary(e)}"
+                )
+
+
+def _error_summary(error: Exception) -> str:
+    """The error's type and, for an S3 error, its code and HTTP status: not
+    its message, which can hold the request URL (bucket and key)."""
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        code = response.get("Error", {}).get("Code")
+        status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        return f"{type(error).__name__} (code {code}, HTTP status {status})"
+    return type(error).__name__
 
 
 def _poll_key(property_obj) -> tuple:
@@ -330,7 +343,8 @@ class S3Property(Property):
             exists = self._key_exists(s3_connector)
         except Exception as e:
             logger.error(
-                f"Could not check whether the object of {self.uri} exists: {e}"
+                f"Could not check whether the object of {self.uri} exists: "
+                f"{_error_summary(e)}"
             )
             return
         if not exists:

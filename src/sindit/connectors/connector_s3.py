@@ -8,6 +8,23 @@ from botocore.exceptions import ClientError
 import threading
 
 
+def parse_secure(value) -> bool | None:
+    """The ``secure`` setting as True, False or None (not set). Accepts
+    booleans, 1/0 and "true"/"false"/"1"/"0" in any case; anything else
+    raises ValueError rather than quietly meaning "no TLS"."""
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ("true", "1"):
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("false", "0"):
+        return False
+    raise ValueError("secure must be true or false")
+
+
 class S3Connector(Connector):
     """S3 Object Storage Connector.
 
@@ -23,9 +40,10 @@ class S3Connector(Connector):
         access_key_id: str: S3 access key id (required)
         secret_access_key: str: S3 secret access key (required)
         region_name: str: S3 region name (optional)
-        secure: bool: Use HTTPS if True, HTTP if False, on any port. If None,
-            HTTPS for port 443 or an https:// host. An https:// host always
-            uses HTTPS; an http:// host with secure=True is refused.
+        secure: bool: Use HTTPS if True, HTTP if False, on any port
+            ("true"/"false" and 1/0 are accepted too; anything else raises).
+            A host given as an http:// or https:// URL must not contradict
+            it. If None, the URL's scheme decides, otherwise HTTPS for 443.
         expiration: int: Expiration time in seconds for the presigned url
         uri: str: URI of the connector (identifier for the connector instance)
     """
@@ -66,19 +84,20 @@ class S3Connector(Connector):
                 port = 0
 
         # The configured flag decides, on any port (BE-45); only when it is
-        # not set is TLS inferred from port 443 or an https:// host. A scheme
-        # in the host never weakens it: https:// always uses TLS, and an
-        # http:// host with secure=True is refused instead of sent in clear.
-        if host.startswith("https://"):
-            secure = True
-        elif host.startswith("http://"):
-            if secure:
-                raise ValueError("secure is true, but the host is an http:// URL")
-            secure = False
+        # not set is TLS inferred from the host's scheme or port 443. A flag
+        # that contradicts the host's scheme is refused, so neither is
+        # silently overridden.
+        secure = parse_secure(secure)
+        if host.startswith("https://") or host.startswith("http://"):
+            scheme_secure = host.startswith("https://")
+            if secure is not None and secure != scheme_secure:
+                raise ValueError(
+                    f"secure is {str(secure).lower()}, but the host is an "
+                    f"{'https' if scheme_secure else 'http'}:// URL"
+                )
+            secure = scheme_secure
         elif secure is None:
             secure = port == 443
-        else:
-            secure = bool(secure)
         self.secure = secure
         # Construct endpoint URL with proper protocol scheme
         # Check if host already contains protocol
@@ -366,8 +385,7 @@ class S3ConnectorBuilder(ObjectBuilder):
         if configuration is not None:
             if "region_name" in configuration:
                 region_name = configuration.get("region_name")
-            if configuration.get("secure") not in (None, ""):
-                secure = configuration.get("secure") in [True, "true", "True", "1", 1]
+            secure = parse_secure(configuration.get("secure"))
             if "expiration" in configuration:
                 try:
                     expiration = int(configuration.get("expiration"))

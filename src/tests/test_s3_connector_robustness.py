@@ -198,14 +198,32 @@ def test_other_errors_are_not_taken_for_a_missing_object(boto, monkeypatch):
     registered = []
     monkeypatch.setattr(property_s3._upload_poller, "register", registered.append)
     prop = _property(connector, "objects/any")
+    # A download URL published before: a failed check leaves it as it is.
+    prop.value, prop.timestamp = "https://s3.invalid/get_object/earlier", "then"
 
     with pytest.raises(ClientError):
         prop._key_exists(connector)
     prop.update_value(connector)
 
     assert client.presigned == []
-    assert prop.value is None
+    assert (prop.value, prop.timestamp) == (
+        "https://s3.invalid/get_object/earlier",
+        "then",
+    )
     assert registered == []
+
+
+def test_a_failed_key_check_logs_no_bucket_or_key(boto, caplog):
+    """Round 1 finding 2: the error's message can hold the request URL."""
+    error = _client_error(403, "AccessDenied")
+    error.args = ("https://minio.invalid/bucket/private/report.pdf denied",)
+    connector = _started(boto, FakeS3Client(head_error=error))
+    prop = _property(connector, "private/report.pdf")
+
+    prop.update_value(connector)
+
+    assert "ClientError (code AccessDenied, HTTP status 403)" in caplog.text
+    assert "private/report.pdf" not in caplog.text
 
 
 # ------------------------------------------------------------------- BE-45
@@ -221,8 +239,15 @@ def test_other_errors_are_not_taken_for_a_missing_object(boto, monkeypatch):
         ("minio.invalid", 443, None, "https://minio.invalid"),
         ("minio.invalid", 9000, None, "http://minio.invalid:9000"),
         ("https://minio.invalid", 9000, None, "https://minio.invalid:9000"),
-        ("https://minio.invalid", 9443, "false", "https://minio.invalid:9443"),
+        ("minio.invalid", 443, "TRUE", "https://minio.invalid"),
+        ("minio.invalid", 9443, " True ", "https://minio.invalid:9443"),
+        ("minio.invalid", 9443, 1, "https://minio.invalid:9443"),
+        ("minio.invalid", 443, "0", "http://minio.invalid:443"),
+        ("minio.invalid", 443, "", "https://minio.invalid"),
+        ("https://minio.invalid", 9443, "true", "https://minio.invalid:9443"),
         ("http://minio.invalid", 9000, "false", "http://minio.invalid:9000"),
+        # Unset: a host given as a URL keeps its scheme, also on port 443.
+        ("http://minio.invalid", 443, None, "http://minio.invalid:443"),
     ],
 )
 def test_the_secure_setting_decides_tls_on_any_port(boto, host, port, secure, endpoint):
@@ -238,7 +263,20 @@ def test_the_secure_setting_decides_tls_on_any_port(boto, host, port, secure, en
     connector.stop(no_update_connection_status=True)
 
 
-def test_secure_with_an_http_host_is_refused(boto):
+@pytest.mark.parametrize(
+    "host, secure",
+    [("http://minio.invalid", "true"), ("https://minio.invalid", "false")],
+)
+def test_secure_contradicting_the_hosts_scheme_is_refused(boto, host, secure):
     with pytest.raises(ValueError, match="secure"):
-        _build(host="http://minio.invalid", configuration={"secure": "true"})
+        _build(host=host, configuration={"secure": secure})
+    assert boto.made == []
+
+
+@pytest.mark.parametrize("secure", ["yes", "TRUE!", 2, "on"])
+def test_an_unknown_secure_value_is_refused_not_taken_for_false(boto, secure):
+    """Round 1 finding 1: "TRUE" on port 443 used to mean no TLS; a value
+    that is neither true nor false raises instead of selecting HTTP."""
+    with pytest.raises(ValueError, match="secure must be true or false"):
+        _build(host="minio.invalid", port=443, configuration={"secure": secure})
     assert boto.made == []

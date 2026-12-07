@@ -104,7 +104,7 @@ Minimal configuration for a s3 service running locally on http protocol:
 }
 ```
 
-Example configuration for a s3 service running on https. `secure` decides TLS on any port (for example a MinIO with TLS on port 9443); when it is not set, TLS is used for port 443 or an `https://` host:
+Example configuration for a s3 service running on https. `secure` (true or false) decides TLS on any port (for example a MinIO with TLS on port 9443) and must not contradict a scheme in `host`; when it is not set, the scheme in `host` decides, otherwise TLS is used for port 443:
 ```json
 {
   "uri": "http://example.com/connection/s3/minio-cloud",
