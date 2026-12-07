@@ -14,6 +14,7 @@ pick up the fresh value.
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any
 from urllib.parse import parse_qs, quote
 
@@ -38,12 +39,28 @@ ASSET_ID_PREFIX = "sindit-"
 CONTRACT_DEFINITION_ID_PREFIX = "sindit-cd-"
 
 
-def sindit_uri_to_edc_asset_id(uri: str) -> str:
-    """Deterministically derive a short, EDC-safe asset id from a SINDIT URI.
+def edc_asset_id(
+    node_uri: str, dataspace_uri: str, workspace_uri: str | None = None
+) -> str:
+    """The EDC asset id of ``node_uri`` published by one dataspace node.
 
-    SINDIT URIs are arbitrary IRIs (e.g. ``http://sindit.sintef.no/2.0#foo``).
-    EDC accepts arbitrary string ids but length limits and special characters
-    can cause issues, so we use a 16-char hex SHA-256 prefix.
+    The id depends on the workspace graph and the ``DataspaceManagement`` node
+    as well as the node URI (decision 4, BE-15): two workspaces that publish
+    the same node URI to one EDC get distinct assets and contract definitions,
+    also when their dataspace nodes share a URI. A 16-char hex SHA-256 prefix
+    keeps it short and EDC-safe, as the ids before it.
+    """
+    owner = json.dumps([str(workspace_uri or ""), str(dataspace_uri), str(node_uri)])
+    digest = hashlib.sha256(owner.encode("utf-8")).hexdigest()
+    return f"{ASSET_ID_PREFIX}{digest[:16]}"
+
+
+def legacy_edc_asset_id(uri: str) -> str:
+    """The asset id published before decision 4, from the node URI alone.
+
+    Any workspace publishing the URI wrote the same EDC asset (BE-15). Used
+    only to find such offers and move them to :func:`edc_asset_id` (see
+    :meth:`DataspaceConnector.sync`).
     """
     digest = hashlib.sha256(str(uri).encode("utf-8")).hexdigest()
     return f"{ASSET_ID_PREFIX}{digest[:16]}"
@@ -53,8 +70,39 @@ def contract_definition_id_for(asset_id: str) -> str:
     return f"{CONTRACT_DEFINITION_ID_PREFIX}{asset_id}"
 
 
+def _sindit_query_params(asset: Any) -> dict[str, list[str]] | None:
+    """The query parameters of a SINDIT asset's data address (see
+    :func:`build_http_asset`), or None for any other asset."""
+    if not isinstance(asset, dict):
+        return None
+    asset_id = asset.get("@id")
+    if not isinstance(asset_id, str) or not asset_id.startswith(ASSET_ID_PREFIX):
+        return None
+    data_address = asset.get("dataAddress") or asset.get(f"{EDC_NS}dataAddress") or {}
+    if not isinstance(data_address, dict):
+        return None
+    query = data_address.get("queryParams") or data_address.get(f"{EDC_NS}queryParams")
+    if isinstance(query, dict):  # expanded JSON-LD value
+        query = query.get("@value")
+    if not isinstance(query, str):
+        return None
+    return parse_qs(query)
+
+
+def is_legacy_asset(asset: Any) -> bool:
+    """True if ``asset`` has the id the node in its data address had before
+    decision 4 (:func:`legacy_edc_asset_id`)."""
+    params = _sindit_query_params(asset)
+    node_uri = (params or {}).get("node_uri") or [None]
+    return node_uri[0] is not None and asset["@id"] == legacy_edc_asset_id(node_uri[0])
+
+
 def asset_belongs_to(
-    asset: Any, dataspace_uri: str, workspace_uri: str | None = None
+    asset: Any,
+    dataspace_uri: str,
+    workspace_uri: str | None = None,
+    *,
+    strict: bool = False,
 ) -> bool:
     """Return True if an EDC asset was published by this dataspace node.
 
@@ -66,25 +114,19 @@ def asset_belongs_to(
 
     Assets without a ``dataspace_uri`` (unknown owner) never match, so sync and
     cleanup leave them alone rather than deleting another node's offers.
+    With ``strict``, the asset's ``workspace_uri`` must equal the given one,
+    which is required (nothing matches without it): used before overwriting
+    or deleting an asset.
     """
-    if not isinstance(asset, dict):
+    params = _sindit_query_params(asset)
+    if params is None:
         return False
-    asset_id = asset.get("@id")
-    if not isinstance(asset_id, str) or not asset_id.startswith(ASSET_ID_PREFIX):
-        return False
-    data_address = asset.get("dataAddress") or asset.get(f"{EDC_NS}dataAddress") or {}
-    if not isinstance(data_address, dict):
-        return False
-    query = data_address.get("queryParams") or data_address.get(f"{EDC_NS}queryParams")
-    if isinstance(query, dict):  # expanded JSON-LD value
-        query = query.get("@value")
-    if not isinstance(query, str):
-        return False
-    params = parse_qs(query)
     owner_dataspace = (params.get("dataspace_uri") or [None])[0]
     if owner_dataspace != str(dataspace_uri):
         return False
     owner_workspace = (params.get("workspace_uri") or [None])[0]
+    if strict and (not workspace_uri or owner_workspace != str(workspace_uri)):
+        return False
     if owner_workspace and workspace_uri and owner_workspace != str(workspace_uri):
         return False
     return True
@@ -168,7 +210,7 @@ def build_http_asset(
             Pass ``None`` to omit auth.
     """
     node_uri = str(getattr(node, "uri", node))
-    asset_id = sindit_uri_to_edc_asset_id(node_uri)
+    asset_id = edc_asset_id(node_uri, dataspace_uri, workspace_uri)
 
     # Point to the dedicated callback endpoint that resolves the workspace
     # from the DataspaceManagement node rather than from a user token.

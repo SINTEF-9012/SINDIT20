@@ -35,10 +35,15 @@ from rdflib import Dataset
 
 import sindit.dataspace.connector_dataspace as connector_dataspace
 import sindit.knowledge_graph.kg_connector as kg_connector_module
-from sindit.dataspace.edc_client import EDCManagementClient, EDCManagementClientError
+from sindit.dataspace.edc_client import (
+    EDCAssetOwnedElsewhere,
+    EDCManagementClient,
+    EDCManagementClientError,
+)
 from sindit.dataspace.edc_mapping import (
+    asset_belongs_to,
     contract_definition_id_for,
-    sindit_uri_to_edc_asset_id,
+    edc_asset_id,
 )
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
@@ -94,9 +99,10 @@ class FakeEDC:
     """In-memory EDC Management API shared by every connector. ``keys`` has
     the management key of every client built, ``health_checks`` counts calls
     to the EDC's health endpoint, ``deleted_at`` has ``(endpoint, id)`` of
-    every delete."""
+    every delete, ``contracts`` every contract definition by id."""
 
     assets: dict = {}
+    contracts: dict = {}
     deleted: list = []
     deleted_at: list = []
     keys: list = []
@@ -116,17 +122,25 @@ class FakeEDC:
     def list_assets(self, query=None):
         return [json.loads(json.dumps(a)) for a in FakeEDC.assets.values()]
 
-    def create_asset(self, payload):
+    def get_asset(self, asset_id):
+        asset = FakeEDC.assets.get(asset_id)
+        return None if asset is None else json.loads(json.dumps(asset))
+
+    def create_asset(self, payload, may_replace=None):
+        existing = FakeEDC.assets.get(payload["@id"])
+        if existing is not None and may_replace and not may_replace(existing):
+            raise EDCAssetOwnedElsewhere(payload["@id"])
         FakeEDC.assets[payload["@id"]] = payload
         return payload["@id"]
 
     def create_contract_definition(self, payload):
+        FakeEDC.contracts.setdefault(payload["@id"], payload)
         return payload["@id"]
 
-    def delete_contract_definition(self, cd_id):
+    def delete_contract_definition(self, cd_id, strict=False):
         FakeEDC.deleted.append(cd_id)
         FakeEDC.deleted_at.append((self.endpoint, cd_id))
-        return True
+        return FakeEDC.contracts.pop(cd_id, None) is not None
 
     def delete_asset(self, asset_id):
         FakeEDC.deleted.append(asset_id)
@@ -234,6 +248,7 @@ def fresh(api):
         api.registry.clear()
         api.loaded.clear()
         FakeEDC.assets.clear()
+        FakeEDC.contracts.clear()
         FakeEDC.deleted.clear()
         FakeEDC.deleted_at.clear()
         FakeEDC.keys.clear()
@@ -914,7 +929,7 @@ def test_deleting_a_published_node_unpublishes_it_once(published):
     and not through her other dataspaces."""
     api = published
     _create_dataspace(api, "alice", EX + "alice-other-dataspace")
-    asset_id = sindit_uri_to_edc_asset_id(PUBLISHED)
+    asset_id = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
     assert asset_id in FakeEDC.assets
     FakeEDC.deleted.clear()
 
@@ -940,7 +955,7 @@ def test_deleting_a_node_unpublishes_it_from_the_callers_edc_only(fresh):
 
     _delete_node(api, "alice", PUBLISHED)
 
-    asset_id = sindit_uri_to_edc_asset_id(PUBLISHED)
+    asset_id = edc_asset_id(PUBLISHED, dataspace_uri, api.workspaces["alice"])
     assert FakeEDC.deleted_at == [
         (endpoints["alice"], contract_definition_id_for(asset_id)),
         (endpoints["alice"], asset_id),
@@ -969,3 +984,59 @@ def test_a_failed_dataspace_read_deletes_nothing(published, monkeypatch):
     assert kg.load_node_by_uri(PUBLISHED) is not None
     listed = kg.get_dataspace_node_by_uri(api.dataspace_uri).dataspaceAssets
     assert PUBLISHED in {str(getattr(a, "uri", a)) for a in listed}
+
+
+# ------------------------------------------------------------------- BE-15
+
+
+def _unpublish(api, user, dataspace_uri, node_uris):
+    response = api.client.request(
+        "DELETE",
+        "/dataspace/publish",
+        params={"uri": dataspace_uri},
+        json={"node_uris": node_uris},
+        headers=_auth(api, user),
+    )
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    "alice_dataspace",
+    [EX + "alice-dataspace", EX + "bob-dataspace"],
+    ids=["own-dataspace-uri", "same-dataspace-uri"],
+)
+def test_two_workspaces_publish_one_node_uri_as_distinct_offers(fresh, alice_dataspace):
+    """Bob and then Alice publish the same node URI to one EDC: each gets an
+    asset and a contract definition of their own, and Alice's unpublish
+    leaves Bob's offer (before: one asset id per node URI, so Alice's publish
+    overwrote Bob's data address and her unpublish deleted his offer)."""
+    api = fresh
+    dataspaces = {"alice": alice_dataspace, "bob": EX + "bob-dataspace"}
+    for user in ("bob", "alice"):
+        _in_graph(api, api.workspaces[user]).save_node(
+            AbstractAsset(uri=PUBLISHED, label=f"{user}'s")
+        )
+        _create_dataspace(api, user, dataspaces[user])
+        _publish(api, user, dataspaces[user], [PUBLISHED])
+
+    ids = {
+        user: edc_asset_id(PUBLISHED, dataspaces[user], api.workspaces[user])
+        for user in USERS
+    }
+    assert ids["alice"] != ids["bob"]
+    assert set(FakeEDC.assets) == set(ids.values())
+    for user, asset_id in ids.items():
+        asset = FakeEDC.assets[asset_id]
+        assert asset_belongs_to(
+            asset, dataspaces[user], api.workspaces[user], strict=True
+        )
+        contract = FakeEDC.contracts[contract_definition_id_for(asset_id)]
+        assert contract["assetsSelector"][0]["operandRight"] == asset_id
+    assert len(FakeEDC.contracts) == 2
+    bobs_offer = FakeEDC.assets[ids["bob"]]
+
+    _unpublish(api, "alice", dataspaces["alice"], [PUBLISHED])
+
+    assert set(FakeEDC.assets) == {ids["bob"]}
+    assert FakeEDC.assets[ids["bob"]] == bobs_offer
+    assert set(FakeEDC.contracts) == {contract_definition_id_for(ids["bob"])}

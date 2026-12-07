@@ -27,7 +27,9 @@ from sindit.dataspace.edc_mapping import (
     build_default_public_policy,
     build_http_asset,
     contract_definition_id_for,
-    sindit_uri_to_edc_asset_id,
+    edc_asset_id,
+    is_legacy_asset,
+    legacy_edc_asset_id,
 )
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
@@ -178,7 +180,18 @@ class DataspaceConnector(Connector):
         The callback API key is inlined into the data address as ``authCode``
         so the EDC data plane can authenticate to the dedicated
         ``GET /dataspace/node`` callback endpoint.
+
+        The asset id includes this dataspace node and its workspace
+        (:func:`edc_asset_id`). An existing asset with that id is updated only
+        if it was published by this dataspace node in this workspace;
+        otherwise ``EDCAssetOwnedElsewhere`` is raised (BE-15). A connector
+        without a workspace publishes nothing (``ValueError``).
         """
+        if not self.sindit_workspace_uri:
+            raise ValueError(
+                f"Dataspace {self.uri} has no workspace; its EDC ids would be "
+                "shared with other workspaces"
+            )
         asset_payload = build_http_asset(
             node,
             sindit_api_base_url=self.sindit_api_base_url,
@@ -186,7 +199,9 @@ class DataspaceConnector(Connector):
             workspace_uri=self.sindit_workspace_uri,
             callback_api_key=self.__sindit_callback_key,
         )
-        asset_id = self.client.create_asset(asset_payload)
+        asset_id = self.client.create_asset(
+            asset_payload, may_replace=self._published_here
+        )
         self.client.create_contract_definition(
             build_contract_definition(asset_id, DEFAULT_PUBLIC_POLICY_ID)
         )
@@ -198,8 +213,29 @@ class DataspaceConnector(Connector):
         )
         return asset_id
 
+    def _asset_id(self, node_uri: str) -> str:
+        return edc_asset_id(node_uri, self.uri, self.sindit_workspace_uri)
+
+    def _published_here(self, asset: Any) -> bool:
+        """True if ``asset`` was published by this dataspace node in this
+        workspace (an asset without a workspace does not count)."""
+        return asset_belongs_to(asset, self.uri, self.sindit_workspace_uri, strict=True)
+
     def unpublish_node(self, node_uri: str) -> bool:
-        asset_id = sindit_uri_to_edc_asset_id(node_uri)
+        """Delete the offer of ``node_uri`` if this dataspace node published
+        it in this workspace; an asset with its id that anyone else
+        published, or none, is left alone (False)."""
+        asset_id = self._asset_id(node_uri)
+        existing = self.client.get_asset(asset_id)
+        if existing is None or not self._published_here(existing):
+            logger.info(
+                "Not unpublishing %s from dataspace %s: EDC asset %s is %s",
+                node_uri,
+                self.uri,
+                asset_id,
+                "absent" if existing is None else "published elsewhere",
+            )
+            return False
         cd_id = contract_definition_id_for(asset_id)
         cd_deleted = self.client.delete_contract_definition(cd_id)
         asset_deleted = self.client.delete_asset(asset_id)
@@ -243,14 +279,30 @@ class DataspaceConnector(Connector):
         - Re-publishes every locally listed node (the static API key never
           changes so this mainly serves to reconcile the EDC catalog).
         - Removes any SINDIT-prefixed asset in the EDC that isn't listed.
+        - Moves offers published under the id scheme before decision 4
+          (:func:`legacy_edc_asset_id`) to the current ids: once a listed
+          node is published under its current id, its old asset (read by id)
+          loses its contract definition and is deleted, unless a contract
+          agreement references it: then it is kept, so the agreement still
+          works. Old assets of nodes no longer listed are removed the same
+          way. Only old assets whose data address names this dataspace node
+          and this workspace are touched; others (also those without a
+          workspace) are left. Nothing is done twice, so every sync can run
+          it (see README, "Dataspace offers").
+        A connector without a workspace changes nothing (``ValueError``).
         Returns a small summary dict for logging / API responses.
         """
+        if not self.sindit_workspace_uri:
+            raise ValueError(
+                f"Dataspace {self.uri} has no workspace; not syncing its EDC"
+            )
         self._ensure_public_policy()
 
         local_uris = _extract_node_uris(
             getattr(dataspace_node, "dataspaceAssets", None)
         )
-        local_asset_ids = {sindit_uri_to_edc_asset_id(u): u for u in local_uris}
+        local_asset_ids = {self._asset_id(u): u for u in local_uris}
+        legacy_asset_ids = {legacy_edc_asset_id(u): u for u in local_uris}
 
         # Inventory of what's currently in EDC under our prefix.
         try:
@@ -260,15 +312,17 @@ class DataspaceConnector(Connector):
             remote_assets = []
         # Only assets this node published: other SINDIT dataspace nodes (e.g. in
         # other workspaces) may share the same EDC and use the same id prefix.
-        remote_ids = {
-            a["@id"]
+        remote = {
+            a["@id"]: a
             for a in remote_assets
             if asset_belongs_to(a, self.uri, self.sindit_workspace_uri)
         }
+        remote_ids = set(remote)
 
         # Always re-publish every locally listed node to keep the EDC catalog
         # in sync with the KG. EDC's create-asset upsert (409 -> PUT) makes this safe.
         published = 0
+        published_uris: set[str] = set()
         for asset_id, node_uri in local_asset_ids.items():
             try:
                 node = (
@@ -283,11 +337,36 @@ class DataspaceConnector(Connector):
                     continue
                 self.publish_node(node)
                 published += 1
+                published_uris.add(node_uri)
             except Exception as e:
                 logger.error("Failed to publish %s during sync: %s", node_uri, e)
 
+        # Old ids of listed nodes are read by id, not from the inventory
+        # (which may be one page only); a node's old offer goes only once its
+        # current one is published.
+        for legacy_id, node_uri in legacy_asset_ids.items():
+            if node_uri not in published_uris or legacy_id in local_asset_ids:
+                continue
+            try:
+                existing = self.client.get_asset(legacy_id)
+            except EDCManagementClientError as e:
+                logger.error("Failed to read old EDC asset %s: %s", legacy_id, e)
+                continue
+            if self._published_here(existing) and is_legacy_asset(existing):
+                self._retire_legacy_asset(legacy_id, node_uri)
+
         removed = 0
-        for asset_id in remote_ids - set(local_asset_ids.keys()):
+        for asset_id in remote_ids - set(local_asset_ids) - set(legacy_asset_ids):
+            asset = remote[asset_id]
+            if is_legacy_asset(asset):
+                # Old offer of a node no longer listed: never delete its
+                # agreements, and only with a verified owner.
+                if (
+                    self._published_here(asset)
+                    and self._retire_legacy_asset(asset_id, None) == "deleted"
+                ):
+                    removed += 1
+                continue
             try:
                 self.client.delete_contract_definition(
                     contract_definition_id_for(asset_id)
@@ -305,6 +384,43 @@ class DataspaceConnector(Connector):
         }
         logger.info("Dataspace %s sync: %s", self.uri, summary)
         return summary
+
+    def _retire_legacy_asset(self, asset_id: str, node_uri: str | None) -> str | None:
+        """Remove an offer under its pre-decision-4 id: its contract
+        definition, then the asset unless a contract agreement references it
+        (agreements are never deleted here; decision 11 is open). Returns the
+        asset's outcome (``deleted``, ``absent``, ``referenced``), or None if
+        the EDC failed: then the asset stays and the next sync tries again."""
+        try:
+            self.client.delete_contract_definition(
+                contract_definition_id_for(asset_id), strict=True
+            )
+            outcome = self.client.delete_asset_unless_agreed(asset_id)
+        except EDCManagementClientError as e:
+            logger.error(
+                "Dataspace %s: moving old EDC asset %s is incomplete, retried "
+                "on the next sync: %s",
+                self.uri,
+                asset_id,
+                e,
+            )
+            return None
+        if outcome == "referenced":
+            logger.info(
+                "Dataspace %s: kept old EDC asset %s for its contract "
+                "agreements; it is no longer offered",
+                self.uri,
+                asset_id,
+            )
+        else:
+            logger.info(
+                "Dataspace %s: old EDC asset %s %s (now %s)",
+                self.uri,
+                asset_id,
+                outcome,
+                self._asset_id(node_uri) if node_uri else "not listed",
+            )
+        return outcome
 
 
 def _extract_node_uris(dataspace_assets: Iterable[Any] | None) -> list[str]:
@@ -333,6 +449,7 @@ class DataspaceConnectorBuilder(ObjectBuilder):
         sindit_api_base_url: str | None = None,
         uri: str | None = None,
         kg_connector: SINDITKGConnector | None = None,
+        sindit_workspace_uri: str | None = None,
         **_: Any,
     ) -> DataspaceConnector:
         return DataspaceConnector(
@@ -340,6 +457,7 @@ class DataspaceConnectorBuilder(ObjectBuilder):
             auth_type=auth_type,
             auth_key=auth_key,
             sindit_api_base_url=sindit_api_base_url,
+            sindit_workspace_uri=sindit_workspace_uri,
             uri=uri,
             kg_connector=kg_connector,
         )
