@@ -39,6 +39,9 @@ insert_data_query_file = "knowledge_graph/queries/insert_data.sparql"
 insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
 delete_blank_objects_query_file = "knowledge_graph/queries/delete_blank_objects.sparql"
+delete_predicate_objects_query_file = (
+    "knowledge_graph/queries/delete_predicate_objects.sparql"
+)
 update_if_matches_query_file = "knowledge_graph/queries/update_if_matches.sparql"
 set_connection_status_query_file = (
     "knowledge_graph/queries/set_connection_status.sparql"
@@ -680,6 +683,8 @@ class SINDITKGConnector:
         node_dict: dict,  # to accept any types of node
         overwrite: bool = True,  # otherwise, keep both old and new data
         uri_class_mapping: dict = NodeURIClassMapping,
+        changed_keys: set | None = None,
+        clear_when_changed: dict | None = None,
     ) -> bool:
         """PATCH-style update of a node in the knowledge graph.
 
@@ -696,6 +701,16 @@ class SINDITKGConnector:
         * value is not ``None`` and ``overwrite=False`` -> only triples that
           exactly match ``(s, p, new_value)`` are deduplicated, then the new
           value is inserted (i.e. append-then-dedup).
+
+        If ``changed_keys`` is given, the keys whose stored values the
+        update changed are added to it once it has succeeded (values that
+        are nested nodes without a uri count as changed).
+
+        ``clear_when_changed`` maps a node class to ``(triggers, cleared)``:
+        for a node of that class (or a subclass), if a key of ``triggers``
+        changes, the keys in ``cleared`` are left without a value: whatever
+        is stored for them when the update runs is deleted in the same
+        update, and values ``node_dict`` gives them are not inserted.
         """
         if "uri" not in node_dict:
             raise Exception("Node uri is required")
@@ -800,6 +815,35 @@ class SINDITKGConnector:
                     for triple in g_old.triples((new_s, new_p, new_o)):
                         g_remove.add(triple)
 
+        changed = set()
+        for key, predicate in touched_predicates:
+            before = set(g_old.objects(s, predicate))
+            after = set(g.objects(s, predicate))
+            if node_dict.get(key) is None:
+                differs = bool(before)
+            elif overwrite:
+                differs = before != after
+            else:
+                differs = not after <= before
+            if differs:
+                changed.add(key)
+
+        # Deleted by predicate when the update runs, so a value written
+        # since ``g_old`` was read goes too.
+        cleared_predicates = set()
+        for cls, (triggers, cleared) in (clear_when_changed or {}).items():
+            if not (issubclass(node_class, cls) and changed & set(triggers)):
+                continue
+            for key in cleared:
+                predicate = node_class.mapping.get(key)
+                if isinstance(predicate, MapTo):
+                    predicate = predicate.value
+                if predicate is None:
+                    continue
+                cleared_predicates.add(predicate)
+                g.remove((s, predicate, None))
+                g_remove.remove((s, predicate, None))
+
         # Blank-node objects (children saved without a uri) cannot be named
         # in a delete; they are matched in the store by subject and predicate.
         g_delete = Graph()
@@ -818,6 +862,16 @@ class SINDITKGConnector:
                 predicate_uri=sparql_iri(str(predicate)),
             )
             for subject, predicate in sorted(blank_objects)
+        )
+        predicate_template = _read_query(delete_predicate_objects_query_file)
+        delete_blank_objects += "\n" + "\n".join(
+            fill_template(
+                predicate_template,
+                graph_uri=self._graph_iri(),
+                node_uri=sparql_iri(str(s)),
+                predicate_uri=sparql_iri(str(predicate)),
+            )
+            for predicate in sorted(cleared_predicates)
         )
 
         # Checked and escaped term by term before anything is written.
@@ -843,6 +897,8 @@ class SINDITKGConnector:
             # self._restore_graph(g_old)
             raise Exception(f"Failed to update the node. Reason: {e}")
 
+        if changed_keys is not None:
+            changed_keys.update(changed)
         return query_result.ok
 
     def update_node_if_matches(

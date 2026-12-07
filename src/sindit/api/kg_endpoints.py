@@ -588,6 +588,11 @@ def update_node(
 
     **Note**: To create new nodes, use the "create node" endpoints instead.
 
+    Changing a setting of a connection or property (a stored value of
+    anything but its label, descriptions, name, semantic ID, unit, value or
+    status) rebuilds its running connector or property from the stored node,
+    as saving it with its create endpoint does.
+
     **Examples**:
 
     1. **Overwrite existing properties** (e.g., label and description):
@@ -615,12 +620,77 @@ def update_node(
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.update_node(node, overwrite=overwrite)
+        changed = set()
+        result = workspace.kg.update_node(
+            node,
+            overwrite=overwrite,
+            changed_keys=changed,
+            # An S3 property's URL is for the object named before: removed
+            # in the same update that changes the object (BE-18), until the
+            # rebuilt property publishes one (the old object is kept, BE-17).
+            clear_when_changed={S3ObjectProperty: (_S3_OBJECT_KEYS, _S3_URL_KEYS)},
+        )
         if result:
+            _refresh_runtime(node["uri"], changed, workspace)
             return {"result": result}
     except Exception as e:
         logger.error(f"Error updating node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# Keys whose values no runtime (connector or property) reads when it is
+# built: descriptions, and the values and status the runtimes write
+# themselves. Changing only these rebuilds nothing.
+_DESCRIPTIVE_KEYS = frozenset(
+    {
+        "label",
+        "propertyName",
+        "propertyDescription",
+        "propertySemanticID",
+        "propertyUnit",
+        "propertyValue",
+        "propertyValueTimestamp",
+        "urlMode",
+        "connectionDescription",
+        "isConnected",
+    }
+)
+
+# The keys naming an S3 property's object: its URL is for that object only.
+_S3_OBJECT_KEYS = frozenset({"bucket", "key", "propertyConnection"})
+_S3_URL_KEYS = frozenset({"propertyValue", "propertyValueTimestamp", "urlMode"})
+
+
+def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> None:
+    """After ``POST /kg/node`` changed a stored setting (``changed``: keys
+    whose values changed) of a connection or property, rebuild its runtime
+    in the caller's workspace from the node as stored, as the create
+    endpoints do (BE-18). Only the node named by ``uri`` is refreshed. AI
+    deployments and inference properties are not (their invokers stay)."""
+    if not changed - _DESCRIPTIVE_KEYS:
+        return
+    stored = workspace.kg.load_node_by_uri(uri)
+    if isinstance(stored, AIInferenceProperty):
+        return
+    username = workspace.user.username
+    if isinstance(stored, AbstractAssetProperty):
+        update_property_node(
+            stored,
+            replace=True,
+            async_start=True,
+            username=username,
+            kg_connector=workspace.kg,
+            reload=True,
+        )
+    elif isinstance(stored, Connection):
+        update_connection_node(
+            stored,
+            replace=True,
+            async_start=True,
+            username=username,
+            kg_connector=workspace.kg,
+            reload=True,
+        )
 
 
 async def get_streaming_property(

@@ -56,7 +56,13 @@ class Connector:
             if property.uri not in self._observers:
                 self._observers[property.uri] = property
                 property.connector = self
-                property.attach(self)
+                try:
+                    property.attach(self)
+                except BaseException:
+                    # Not attached: a later property with this URI can be.
+                    del self._observers[property.uri]
+                    property.connector = None
+                    raise
         finally:
             self.observers_lock.release()
 

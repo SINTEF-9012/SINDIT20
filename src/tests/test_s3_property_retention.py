@@ -103,6 +103,8 @@ class FakeS3Client:
     # (entered, release): the next key lookup sets ``entered`` and waits for
     # ``release``, to hold an upload check halfway.
     gate = None
+    # Buckets whose objects cannot be looked up (403).
+    denied: set = set()
 
     def __init__(self, endpoint_url=None, **_):
         self.endpoint_url = endpoint_url
@@ -119,6 +121,11 @@ class FakeS3Client:
             entered, release = gate
             entered.set()
             release.wait()
+        if Bucket in self.denied:
+            raise ClientError(
+                {"Error": {"Code": "403"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+                "HeadObject",
+            )
         if (Bucket, Key) not in self.objects:
             raise ClientError(
                 {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
@@ -248,6 +255,7 @@ def fresh(api):
         FakeS3Client.objects.clear()
         FakeS3Client.deleted.clear()
         FakeS3Client.gate = None
+        FakeS3Client.denied.clear()
         if api.vault.resolveSecret(A_SECRET_PATH) is not None:
             api.vault.deleteSecret(A_SECRET_PATH)
 
@@ -384,6 +392,143 @@ def test_refreshing_after_a_connection_change_keeps_the_object(fresh):
     new = _registered(api.connectors.properties, PROPERTY)
     assert new is not prop
     assert new.connector is _registered(api.connectors.connections, CONNECTION_B)
+
+
+def test_changing_the_bucket_with_a_node_update_takes_effect(stored):
+    """BE-18 (B3.3): ``POST /kg/node`` changes the property's bucket; the
+    running property is rebuilt for the new bucket, on the same connection,
+    and its URL points there. The object in the old bucket is kept."""
+    api = stored
+    FakeS3Client.objects.add(("other-bucket", KEY))
+
+    _post(api, "/kg/node", {"uri": PROPERTY, "bucket": "other-bucket"})
+
+    new = _registered(api.connectors.properties, PROPERTY)
+    assert new is not api.prop and new.bucket == "other-bucket"
+    assert new.connector is api.connection_a
+    assert api.connection_a._observers == {PROPERTY: new}
+    assert "/other-bucket/" in new.value
+    assert "/other-bucket/" in _stored_node(api)["propertyValue"]
+    _object_kept()
+
+
+def test_a_bucket_change_whose_lookup_fails_clears_the_old_url(stored):
+    """BE-18 (B3.3): the new bucket's object cannot be looked up; the node
+    no longer offers the URL of the old object. That object is kept."""
+    api = stored
+    FakeS3Client.denied.add("denied-bucket")
+
+    _post(api, "/kg/node", {"uri": PROPERTY, "bucket": "denied-bucket"})
+
+    node = _stored_node(api)
+    assert node.get("propertyValue") is None
+    assert node.get("urlMode") is None
+    assert _registered(api.connectors.properties, PROPERTY).bucket == "denied-bucket"
+    _object_kept()
+
+
+def test_the_old_url_is_cleared_in_the_update_that_changes_the_bucket(fresh):
+    """BE-18 (B3.3): the new bucket and the removal of the old URL are one
+    graph update, so no reader sees the new bucket with the old URL, and a
+    failed update leaves both as they were."""
+    api = fresh
+    kg = api.kg.for_graph(EX + "graph")
+    kg.save_node(
+        S3ObjectProperty(
+            uri=PROPERTY,
+            bucket=BUCKET,
+            key=KEY,
+            propertyValue="https://s3.invalid/old",
+            urlMode="download",
+        )
+    )
+    clear = {
+        S3ObjectProperty: (
+            {"bucket", "key", "propertyConnection"},
+            {"propertyValue", "propertyValueTimestamp", "urlMode"},
+        )
+    }
+    updates = []
+    real_update = api.kg_service.graph_update
+    with mock.patch.object(
+        api.kg_service,
+        "graph_update",
+        side_effect=lambda q: updates.append(q) or real_update(q),
+    ):
+        changed = set()
+        kg.update_node(
+            {"uri": PROPERTY, "bucket": "other", "label": "same"},
+            changed_keys=changed,
+            clear_when_changed=clear,
+        )
+
+    assert len(updates) == 1
+    assert "bucket" in changed
+    node = kg.load_node_by_uri(PROPERTY)
+    assert str(node.bucket) == "other"
+    assert node.propertyValue is None and node.urlMode is None
+
+    kg.update_node({"uri": PROPERTY, "propertyValue": "https://s3.invalid/new"})
+    kg.update_node({"uri": PROPERTY, "bucket": "other"}, clear_when_changed=clear)
+    assert str(kg.load_node_by_uri(PROPERTY).propertyValue) == (
+        "https://s3.invalid/new"
+    )
+
+
+def _url_writer(api, kg, url):
+    """Runs ``graph_update`` after writing ``url`` as the property's value,
+    as the S3 refresher may between the PATCH's read and its write."""
+    real_update = api.kg_service.graph_update
+
+    def update(query):
+        api.kg_service.graph_update = real_update  # once
+        kg.update_node({"uri": PROPERTY, "propertyValue": url})
+        return real_update(query)
+
+    return update
+
+
+def test_a_url_written_before_the_bucket_change_lands_is_cleared(fresh):
+    """BE-18 (B3.3): a URL for the old object published between the PATCH's
+    read and its write is deleted too, and a PATCH that sends the old URL
+    with the new bucket does not store it again."""
+    api = fresh
+    kg = api.kg.for_graph(EX + "graph")
+    kg.save_node(S3ObjectProperty(uri=PROPERTY, bucket=BUCKET, key=KEY))
+    clear = {
+        S3ObjectProperty: (
+            {"bucket"},
+            {"propertyValue", "propertyValueTimestamp", "urlMode"},
+        )
+    }
+
+    with mock.patch.object(
+        api.kg_service, "graph_update", _url_writer(api, kg, "https://s3.invalid/late")
+    ):
+        kg.update_node({"uri": PROPERTY, "bucket": "other"}, clear_when_changed=clear)
+    assert kg.load_node_by_uri(PROPERTY).propertyValue is None
+
+    kg.update_node(
+        {"uri": PROPERTY, "bucket": "third", "propertyValue": "https://s3.invalid/old"},
+        clear_when_changed=clear,
+    )
+    node = kg.load_node_by_uri(PROPERTY)
+    assert str(node.bucket) == "third" and node.propertyValue is None
+
+
+def test_a_descriptive_node_update_keeps_the_running_property(stored):
+    """BE-18 (B3.3): changing only the label and description does not rebuild
+    the running property."""
+    api = stored
+
+    _post(
+        api,
+        "/kg/node",
+        {"uri": PROPERTY, "label": "renamed", "propertyDescription": "edited"},
+    )
+
+    assert _registered(api.connectors.properties, PROPERTY) is api.prop
+    assert _stored_node(api)["propertyDescription"] == "edited"
 
 
 def test_deleting_the_property_node_keeps_the_object(stored):
