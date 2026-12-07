@@ -40,6 +40,7 @@ insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
 delete_node_values_query_file = "knowledge_graph/queries/delete_node_values.sparql"
 update_if_matches_query_file = "knowledge_graph/queries/update_if_matches.sparql"
+change_node_values_query_file = "knowledge_graph/queries/change_node_values.sparql"
 set_connection_status_query_file = (
     "knowledge_graph/queries/set_connection_status.sparql"
 )
@@ -896,13 +897,46 @@ class SINDITKGConnector:
             changed_keys.update(changed)
         return query_result.ok
 
+    @staticmethod
+    def _predicate(node: RDFModel, key: str) -> URIRef:
+        predicate = node.mapping.get(key)
+        if predicate is None:
+            raise ValueError(f"Unknown field {key!r}")
+        if isinstance(predicate, MapTo):
+            predicate = predicate.value
+        return predicate
+
+    @classmethod
+    def _value_triples(cls, node: RDFModel, keys, required: bool = False):
+        """The triples of ``node``'s values for ``keys`` and their
+        predicates. Values must not be blank nodes (nested objects)."""
+        subject = URIRef(str(node.uri))
+        g_full = node.g()
+        g, predicates = Graph(), []
+        for key in keys:
+            predicate = cls._predicate(node, key)
+            predicates.append(predicate)
+            found = list(g_full.triples((subject, predicate, None)))
+            if required and not found:
+                raise ValueError(f"No value to match for {key!r}")
+            for triple in found:
+                if isinstance(triple[2], BNode):
+                    raise ValueError(f"Field {key!r} holds a nested object")
+                g.add(triple)
+        return g, predicates
+
     def update_node_if_matches(
-        self, node: RDFModel, update_keys: list, match_keys: list
+        self,
+        node: RDFModel,
+        update_keys: list,
+        match_keys: list,
+        match_text: dict | None = None,
     ) -> bool:
         """Replace the values of ``update_keys`` of ``node`` in the graph
         with ``node``'s, only if the stored node has ``node``'s class and
         ``node``'s values for every key in ``match_keys``; otherwise change
-        nothing.
+        nothing. ``match_text`` maps further keys to the text (``STR``) of
+        the value that must be stored, or to ``None``: no value stored.
 
         The check and the write are one SPARQL update, so a save that
         changes a matched value cannot fall between them. A key of
@@ -910,49 +944,73 @@ class SINDITKGConnector:
         must not be blank nodes (nested objects).
         """
         subject = URIRef(str(node.uri))
-        g_full = node.g()
-
-        def triples(keys, required):
-            g, predicates = Graph(), []
-            for key in keys:
-                predicate = node.mapping.get(key)
-                if predicate is None:
-                    raise ValueError(f"Unknown field {key!r}")
-                if isinstance(predicate, MapTo):
-                    predicate = predicate.value
-                predicates.append(predicate)
-                found = list(g_full.triples((subject, predicate, None)))
-                if required and not found:
-                    raise ValueError(f"No value to match for {key!r}")
-                for triple in found:
-                    if isinstance(triple[2], BNode):
-                        raise ValueError(f"Field {key!r} holds a nested object")
-                    g.add(triple)
-            return g, predicates
-
-        insert, predicates = triples(update_keys, required=False)
-        match, _ = triples(match_keys, required=True)
+        node_iri = sparql_iri(str(subject))
+        insert, predicates = self._value_triples(node, update_keys)
+        match, _ = self._value_triples(node, match_keys, required=True)
         match.add((subject, RDF.type, URIRef(str(node.class_uri))))
+        conditions = []
+        for i, (key, text) in enumerate((match_text or {}).items()):
+            predicate = sparql_iri(str(self._predicate(node, key)))
+            pattern = f"{node_iri} {predicate} ?text{i} ."
+            if text is None:
+                conditions.append(f"FILTER NOT EXISTS {{ {pattern} }}")
+            else:
+                conditions.append(
+                    f"{pattern} FILTER(STR(?text{i}) = {sparql_literal(text)})"
+                )
         query = self._query(
             update_if_matches_query_file,
-            node_uri=sparql_iri(str(subject)),
+            node_uri=node_iri,
             predicates=" ".join(sparql_iri(str(p)) for p in predicates),
             insert_data=sparql_triples(insert),
             match_data=sparql_triples(match),
+            conditions="\n".join(conditions),
         )
         result = self.__kg_service.graph_update(query)
         if not result.ok:
             raise Exception(f"Failed to update the node. Reason: {result.content}")
         return True
 
-    def update_node_values(self, node: RDFModel, keys: list) -> bool:
+    def update_node_values(
+        self, node: RDFModel, keys: list, match_text: dict | None = None
+    ) -> bool:
         """Replace the stored values of ``keys`` of ``node`` with ``node``'s,
         in one update that reads and writes no other value of the node and
-        writes nothing unless the node is stored with ``node``'s class: for
-        writers that change a field or two of a node they loaded (property
-        values, a dataspace's published list), so an edit made since they
-        loaded it is kept (BE-23)."""
-        return self.update_node_if_matches(node, update_keys=keys, match_keys=[])
+        writes nothing unless the node is stored with ``node``'s class (and
+        the values ``match_text`` names, see :meth:`update_node_if_matches`):
+        for writers that change a field or two of a node they loaded, such
+        as property values, so an edit made since they loaded it is kept
+        (BE-23)."""
+        return self.update_node_if_matches(
+            node, update_keys=keys, match_keys=[], match_text=match_text
+        )
+
+    def add_node_values(self, node: RDFModel, keys: list) -> bool:
+        """Add ``node``'s values for ``keys`` to the stored ones."""
+        return self._change_node_values(node, add=keys)
+
+    def remove_node_values(self, node: RDFModel, keys: list) -> bool:
+        """Remove ``node``'s values for ``keys`` from the stored ones."""
+        return self._change_node_values(node, remove=keys)
+
+    def _change_node_values(self, node: RDFModel, add=(), remove=()) -> bool:
+        """One update that adds or removes the given values only (such as
+        members of a dataspace's published list), and writes nothing unless
+        the node is stored with ``node``'s class: other values, including
+        values of the same keys, stay as stored when it runs (BE-23)."""
+        insert, _ = self._value_triples(node, add)
+        delete, _ = self._value_triples(node, remove)
+        query = self._query(
+            change_node_values_query_file,
+            node_uri=sparql_iri(str(node.uri)),
+            class_uri=sparql_iri(str(node.class_uri)),
+            insert_data=sparql_triples(insert),
+            delete_data=sparql_triples(delete),
+        )
+        result = self.__kg_service.graph_update(query)
+        if not result.ok:
+            raise Exception(f"Failed to update the node. Reason: {result.content}")
+        return True
 
     def set_connection_status(self, connection_uri: str, is_connected: bool):
         """Set the stored ``isConnected`` of the connection

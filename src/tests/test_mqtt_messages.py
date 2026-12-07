@@ -76,7 +76,7 @@ class FakeKG:
     def save_node(self, node, **kwargs):
         self.nodes[str(node.uri)] = node.model_copy(deep=True)
 
-    def update_node_values(self, node, keys):
+    def update_node_values(self, node, keys, match_text=None):
         stored = self.nodes.get(str(node.uri))
         if stored is not None:
             for key in keys:

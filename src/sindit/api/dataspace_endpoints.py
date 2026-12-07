@@ -335,8 +335,8 @@ def test_dataspace_connection(
 ) -> dict:
     """Health-check the EDC Management API and persist the result onto isActive."""
     _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
-    # The status write saves the whole node: not while another change of
-    # this dataspace (an unpublish, say) is under way (BE-21).
+    # Not while another change of this dataspace (an unpublish, say) is
+    # under way (BE-21); the status write itself writes only isActive.
     with dataspace_lock(ws.uri, uri):
         node = _get_dataspace_node_or_404(uri, ws)
         try:
@@ -447,13 +447,20 @@ def unpublish_nodes_from_dataspace(
         ds_node = _get_dataspace_node_or_404(uri, ws)
         try:
             remove_set = {str(u) for u in payload.node_uris}
-            ds_node.dataspaceAssets = [
-                item
-                for item in (ds_node.dataspaceAssets or [])
-                if str(getattr(item, "uri", item)) not in remove_set
+            removed = [
+                u
+                for u in _extract_node_uris(ds_node.dataspaceAssets)
+                if u in remove_set
             ]
-            # Only the list: a status written meanwhile is kept (BE-23).
-            ws.kg.update_node_values(ds_node, ["dataspaceAssets"])
+            # Only these members: the rest of the list and of the node are
+            # left as stored when the update runs (BE-23).
+            ws.kg.remove_node_values(
+                DataspaceManagement(
+                    uri=ds_node.uri,
+                    dataspaceAssets=[URIRefNode(uri=u) for u in removed],
+                ),
+                ["dataspaceAssets"],
+            )
 
             _key = _connector_key(ws.uri, str(ds_node.uri))
             connector = dataspace_connectors.get(_key)
@@ -732,10 +739,16 @@ def _list_published(ws: RequestWorkspace, ds_node, published, connector):
     added = [u for u in published if u not in listed_uris]
     if not added:
         return
-    ds_node.dataspaceAssets = listed + [URIRefNode(uri=u) for u in added]
     try:
-        # Only the list: a status written meanwhile is kept (BE-23).
-        ws.kg.update_node_values(ds_node, ["dataspaceAssets"])
+        # Only the members added: the rest of the node is left as stored
+        # when the update runs (BE-23).
+        ws.kg.add_node_values(
+            DataspaceManagement(
+                uri=ds_node.uri,
+                dataspaceAssets=[URIRefNode(uri=u) for u in added],
+            ),
+            ["dataspaceAssets"],
+        )
     except Exception as e:
         try:
             stored = ws.kg.get_dataspace_node_by_uri(dataspace_uri)

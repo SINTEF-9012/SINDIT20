@@ -22,7 +22,7 @@ import types
 from pathlib import Path
 
 import pytest
-from rdflib import RDF, RDFS, BNode, Dataset, URIRef
+from rdflib import RDF, RDFS, XSD, BNode, Dataset, URIRef
 
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.connectors.connector import Property
@@ -139,6 +139,48 @@ def test_a_value_write_does_not_recreate_a_deleted_property():
     assert list(graph.triples((URIRef(PROPERTY), None, None))) == []
 
 
+def test_a_value_converted_with_a_replaced_data_type_is_not_written():
+    """The value was converted with the data type stored when it was read;
+    if a PATCH changed the type before the write, the value is not stored
+    under the new type (it would read back wrongly)."""
+    service, kg = _kg()
+    _property(kg, propertyDataType=URIRefNode(uri=str(XSD.integer)))
+    service.before_update = lambda: kg.update_node(
+        {"uri": PROPERTY, "propertyDataType": {"uri": str(XSD.string)}}
+    )
+
+    ValueProperty(kg).update_property_value_to_kg(PROPERTY, "0012", "2026-12-07")
+
+    assert _objects(service, PROPERTY, GRAPH_MODEL.propertyDataType) == [
+        str(XSD.string)
+    ]
+    assert _objects(service, PROPERTY, GRAPH_MODEL.propertyValue) == ["1"]
+
+
+def test_a_value_is_not_written_once_a_data_type_is_set():
+    service, kg = _kg()
+    _property(kg)
+    service.before_update = lambda: kg.update_node(
+        {"uri": PROPERTY, "propertyDataType": {"uri": str(XSD.integer)}}
+    )
+
+    ValueProperty(kg).update_property_value_to_kg(PROPERTY, "0012", "2026-12-07")
+
+    assert _objects(service, PROPERTY, GRAPH_MODEL.propertyValue) == ["1"]
+
+
+def test_a_value_is_written_with_the_stored_data_type():
+    service, kg = _kg()
+    _property(kg, propertyDataType=URIRefNode(uri=str(XSD.integer)))
+
+    ValueProperty(kg).update_property_value_to_kg(PROPERTY, "0012", "2026-12-07")
+
+    assert _objects(service, PROPERTY, GRAPH_MODEL.propertyValue) == ["12"]
+    assert _objects(service, PROPERTY, GRAPH_MODEL.propertyValueTimestamp) == [
+        "2026-12-07"
+    ]
+
+
 def _dataspace(kg, **fields):
     kg.save_node(
         DataspaceManagement(
@@ -160,9 +202,12 @@ def test_a_dataspace_status_write_keeps_a_node_published_meanwhile():
     published = EX + "published-meanwhile"
 
     def publish():
-        node = kg.get_dataspace_node_by_uri(DATASPACE)
-        node.dataspaceAssets = list(node.dataspaceAssets) + [URIRefNode(uri=published)]
-        kg.update_node_values(node, ["dataspaceAssets"])
+        kg.add_node_values(
+            DataspaceManagement(
+                uri=DATASPACE, dataspaceAssets=[URIRefNode(uri=published)]
+            ),
+            ["dataspaceAssets"],
+        )
 
     # The status writer has read what it needs; the publish lands before its
     # update.

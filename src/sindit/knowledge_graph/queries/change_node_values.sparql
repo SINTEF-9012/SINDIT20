@@ -1,0 +1,18 @@
+# Add and remove the given values of a node, and nothing else: other values,
+# also of the same predicates, stay as stored when the update runs. Nothing is
+# written unless the node is stored in this graph with its class.
+DELETE {
+  GRAPH [graph_uri] {
+    [delete_data]
+  }
+}
+INSERT {
+  GRAPH [graph_uri] {
+    [insert_data]
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    [node_uri] a [class_uri] .
+  }
+}
