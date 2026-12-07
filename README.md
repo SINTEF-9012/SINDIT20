@@ -191,6 +191,12 @@ An S3 object property (`POST /kg/s3_object`) refers to an object (`bucket`, `key
 
 ---
 
+### Creating nodes
+
+The create endpoints (`POST /kg/sindit_kg`, `/kg/asset`, `/kg/connection`, `/kg/asset_property`, `/kg/database_property`, `/kg/streaming_property`, `/kg/timeseries_property`, `/kg/file`, `/kg/s3_object`, `/kg/property_collection` and `POST /dataspace/management`) only create. When a node is stored in the caller's workspace under the URI in the request, or under the URI of a node sent in full inside it (a reference, `{"uri": ...}`, doesn't count), the answer is `409 Conflict`, its `detail` names the URIs, and nothing is saved, started or restarted. With the query parameter `overwrite=true` the stored node is replaced, and its connector, property or dataspace connector restarted, as every save did before. Nodes stored in other workspaces don't count. The AI routes (`/ai_deployment/deployment`, `/ai_inference/property`) and `POST /kg/relationship` still replace without the parameter.
+
+- **Upgrading a deployment:** a frontend that saves dataspace edits with `POST /dataspace/management` and no `overwrite=true` (before frontend F2.3) gets 409 for every dataspace edit. Deploy the frontend that sends `overwrite=true` for edits first, or together with this backend; an older backend ignores the parameter. Nodes and connections are edited with `POST /kg/node`, which is unchanged.
+
 ### Updating nodes
 
 `POST /kg/node` changes only the keys given. When it changes the stored value of a setting of a connection or a property (for example an MQTT topic or streaming path, an S3 bucket or key, a host), the running connector or property is rebuilt from the stored node, as if the node had been saved with its create endpoint; a connection's properties move to the new connector. Sending unchanged settings, or changing only the label, descriptions, name, semantic ID or unit, restarts nothing. When an S3 property's bucket, key or connection changes, its old URL is removed until a URL for the new object is ready (the old object is kept). An MQTT property without a topic receives nothing until a topic is set. Only the node named by `uri` is refreshed, not nodes nested in the body; AI deployments and inference properties keep their invokers (save them with their own endpoints).

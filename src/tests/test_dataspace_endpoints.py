@@ -33,7 +33,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from passlib.context import CryptContext
-from rdflib import Dataset
+from rdflib import Dataset, URIRef
 
 import sindit.dataspace.connector_dataspace as connector_dataspace
 import sindit.knowledge_graph.kg_connector as kg_connector_module
@@ -300,9 +300,10 @@ def _dataspace_body(uri, **extra):
     }
 
 
-def _create_dataspace(api, user, uri, **extra):
+def _create_dataspace(api, user, uri, overwrite=False, **extra):
     response = api.client.post(
         "/dataspace/management",
+        params={"overwrite": "true"} if overwrite else {},
         json=_dataspace_body(uri, **extra),
         headers=_auth(api, user),
     )
@@ -851,7 +852,11 @@ def test_a_healthy_dataspace_becomes_inactive_when_its_key_is_gone(fresh):
 
     alice.deleteSecret(MANAGEMENT_KEY_PATH)
     _create_dataspace(
-        api, "alice", dataspace_uri, authenticationKeyPath=MANAGEMENT_KEY_PATH
+        api,
+        "alice",
+        dataspace_uri,
+        overwrite=True,
+        authenticationKeyPath=MANAGEMENT_KEY_PATH,
     )
 
     assert str(kg.get_dataspace_node_by_uri(dataspace_uri).isActive) == "False"
@@ -1355,6 +1360,7 @@ def test_callback_without_workspace_chooses_by_key(fresh):
     try:
         api.client.post(
             "/dataspace/management",
+            params={"overwrite": "true"},
             json=_dataspace_body(dataspace_uri),
             headers=_auth(api, "bob"),
         )
@@ -2053,11 +2059,18 @@ def test_a_publish_that_cannot_be_listed_is_withdrawn(published, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "route", ["publish_nodes_to_dataspace", "delete_dataspace_management"]
+    "route",
+    [
+        "publish_nodes_to_dataspace",
+        "delete_dataspace_management",
+        "create_dataspace_management",
+    ],
 )
 def test_dataspace_writes_run_after_other_writes_in_the_workspace(fresh, route):
     """Publish and delete hold the workspace's write lock, as DELETE /kg/node
-    does: a node deleted while it is published is not listed."""
+    does: a node deleted while it is published is not listed. Creating holds
+    it too, so no other request stores the URI between its check and its
+    write (X-01)."""
     endpoint = getattr(fresh.ds_endpoints, route)
     assert getattr(endpoint, "one_write_per_workspace", False)
 
@@ -2378,3 +2391,64 @@ def test_a_delete_stored_despite_an_error_stops_waiting(published, monkeypatch):
     assert not api.setup_dataspace.dataspace_ownership_unknown(api.dataspace_uri)
     assert not any(k.endswith(f"::{api.dataspace_uri}") for k in api.registry)
     assert FakeEDC.assets == {}
+
+
+def test_creating_a_stored_dataspace_uri_is_refused_and_changes_nothing(fresh):
+    """X-01 (B3.6, decision 3): a dataspace created under the URI of a stored
+    one got the new settings and a restarted connector. Now: 409, the stored
+    node and its running connector stay."""
+    api = fresh
+    dataspace_uri = EX + "taken"
+    _create_dataspace(api, "alice", dataspace_uri, label="first")
+    key = f"{api.workspaces['alice']}::{dataspace_uri}"
+    running = api.registry[key]
+    kg = _in_graph(api, api.workspaces["alice"])
+    graph = api.kg_service.dataset.graph(URIRef(api.workspaces["alice"]))
+    before = set(graph.triples((URIRef(dataspace_uri), None, None)))
+
+    response = api.client.post(
+        "/dataspace/management",
+        json=_dataspace_body(
+            dataspace_uri, label="second", endpoint="http://other.invalid/m"
+        ),
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 409, response.text
+    assert dataspace_uri in response.json()["detail"]
+    assert set(graph.triples((URIRef(dataspace_uri), None, None))) == before
+    assert str(kg.get_dataspace_node_by_uri(dataspace_uri).label) == "first"
+    assert api.registry[key] is running
+
+
+def test_a_dataspace_create_with_overwrite_replaces_it(fresh):
+    """``overwrite=true`` saves the new settings and restarts the connector,
+    as every save did before."""
+    api = fresh
+    dataspace_uri = EX + "replaced"
+    _create_dataspace(api, "alice", dataspace_uri, label="first")
+    key = f"{api.workspaces['alice']}::{dataspace_uri}"
+    running = api.registry[key]
+
+    _create_dataspace(api, "alice", dataspace_uri, overwrite=True, label="second")
+
+    kg = _in_graph(api, api.workspaces["alice"])
+    assert str(kg.get_dataspace_node_by_uri(dataspace_uri).label) == "second"
+    assert api.registry[key] is not running
+
+
+def test_a_dataspace_uri_stored_as_another_node_is_refused(fresh):
+    """The URI of a stored node of another class is taken as well."""
+    api = fresh
+    node_uri = EX + "an-asset"
+    _in_graph(api, api.workspaces["alice"]).save_node(
+        AbstractAsset(uri=node_uri, label="asset")
+    )
+
+    response = api.client.post(
+        "/dataspace/management",
+        json=_dataspace_body(node_uri),
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 409, response.text

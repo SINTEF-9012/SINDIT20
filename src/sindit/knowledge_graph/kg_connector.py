@@ -85,6 +85,16 @@ class NodeNotFound(ValueError):
     for this before, as it still does for a node whose class is unknown."""
 
 
+class NodeExists(Exception):
+    """A create-only save (``save_node(..., overwrite=False)``) found stored
+    nodes under URIs it would replace (X-01, decision 3); nothing was
+    written. ``uris``: those URIs."""
+
+    def __init__(self, uris):
+        self.uris = sorted(uris)
+        super().__init__("A node with this URI already exists: " + ", ".join(self.uris))
+
+
 class NoWorkspaceGraph(RuntimeError):
     """A workspace query was sent through the root KG connector, which has no
     workspace graph (BE-01, decision 26). The caller must use the connector
@@ -986,6 +996,7 @@ class SINDITKGConnector:
     def save_node(
         self,
         node: RDFModel,
+        overwrite: bool = True,
     ) -> bool:
         """Save a node to the knowledge graph. Create a new node if it
         does not exist, update it otherwise.
@@ -993,6 +1004,13 @@ class SINDITKGConnector:
         the subgraph of the root node.
         Warning: This method will delete attributes of the nodes that are not
         serialized in the subgraph.
+
+        With ``overwrite=False`` it only creates: if a node is stored under
+        the URI of the node or of a node serialized with it (references to
+        other nodes don't count), it raises :class:`NodeExists` and writes
+        nothing (X-01). Callers that check and save must hold the
+        workspace's write lock, so no other request creates the node
+        between the check and the write.
         """
         # A workspace query: on the root this raises NoWorkspaceGraph before
         # anything is sent, also for a node without a URI (BE-01).
@@ -1006,9 +1024,9 @@ class SINDITKGConnector:
         subjects = set([s for s, _, _ in g if not isinstance(s, BNode)])
         # Check the type of the subjects in the exising graph,
         # if different return error
+        stored_classes = {}
         for s in subjects:
-            node_class_uri = g.value(s, RDF.type)
-            if node_class_uri is None:
+            if g.value(s, RDF.type) is None:
                 raise Exception(f"Node {s} has no class")
 
             query = self._query(
@@ -1017,12 +1035,17 @@ class SINDITKGConnector:
             query_result = self.__kg_service.graph_query(query, "text/csv")
             df = pd.read_csv(StringIO(query_result), sep=",")
             if len(df) > 0:
-                class_uri = df["class"][0]
-                if class_uri != str(node_class_uri):
-                    raise Exception(
-                        f"Node {s} has a different class {node_class_uri} "
-                        f"than the one in the graph {class_uri}"
-                    )
+                stored_classes[s] = df["class"][0]
+        if not overwrite and stored_classes:
+            # A node is stored under the URI: a create never replaces it.
+            raise NodeExists(str(s) for s in stored_classes)
+        for s, class_uri in stored_classes.items():
+            node_class_uri = g.value(s, RDF.type)
+            if class_uri != str(node_class_uri):
+                raise Exception(
+                    f"Node {s} has a different class {node_class_uri} "
+                    f"than the one in the graph {class_uri}"
+                )
 
         subjects_str = " ".join(sparql_iri(str(s)) for s in subjects)
 

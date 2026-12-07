@@ -11,6 +11,7 @@ from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
+from sindit.api.create_only import Overwrite, node_exists_error
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.dataspace.connector_dataspace import _extract_node_uris
@@ -30,7 +31,7 @@ from sindit.dataspace.setup_dataspace import (
 from sindit.initialize_authentication import workspaceService
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
-from sindit.knowledge_graph.kg_connector import NodeNotFound
+from sindit.knowledge_graph.kg_connector import NodeExists, NodeNotFound
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
 from sindit.util.log import logger
 
@@ -197,11 +198,17 @@ def get_all_dataspace_nodes(
 
 
 @app.post("/dataspace/management", tags=["Dataspace"])
+@one_write_per_workspace
 def create_dataspace_management(
     payload: DataspaceManagement,
-    ws: RequestWorkspace = Depends(_load_dataspaces),
+    overwrite: Overwrite = False,
+    workspace: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
-    """Create or update a DataspaceManagement node and (re)start its connector.
+    """Create a DataspaceManagement node and start its connector; with
+    ``overwrite=true``, update one and restart its connector.
+
+    If a node is stored under the URI and ``overwrite`` is not true, nothing
+    is saved or restarted and the answer is 409 (X-01, decision 3).
 
     **System-managed fields** — the following fields in the request body are
     always overwritten by the server and any client-supplied values are ignored:
@@ -220,7 +227,7 @@ def create_dataspace_management(
     reachable.
     """
     # One change of this dataspace at a time (startup retries too, BE-21).
-    with _management_lock(ws, payload):
+    with _management_lock(workspace, payload):
         try:
             # Preserve system-managed fields from the existing node (if any).
             # dataspaceAssets is managed via /dataspace/publish endpoints only.
@@ -228,7 +235,7 @@ def create_dataspace_management(
             existing: DataspaceManagement | None = None
             if payload.uri:
                 try:
-                    existing = ws.kg.get_dataspace_node_by_uri(str(payload.uri))
+                    existing = workspace.kg.get_dataspace_node_by_uri(str(payload.uri))
                 except Exception:
                     existing = None
             if isinstance(existing, DataspaceManagement):
@@ -239,22 +246,27 @@ def create_dataspace_management(
                 payload.dataspaceAssets = None
             # Workspace URI: always the caller's own workspace (BE-04).
             if payload.sinditWorkspaceUri and (
-                str(payload.sinditWorkspaceUri).strip() != ws.uri
+                str(payload.sinditWorkspaceUri).strip() != workspace.uri
             ):
                 logger.info(
                     "Ignoring client sinditWorkspaceUri for dataspace %s; "
                     "using the caller's workspace",
                     payload.uri,
                 )
-            payload.sinditWorkspaceUri = ws.uri
-            result = ws.kg.save_node(payload)
+            payload.sinditWorkspaceUri = workspace.uri
+            result = workspace.kg.save_node(payload, overwrite=overwrite)
             if result:
                 # Always (re)start the connector; isActive is a system-maintained
                 # status reflecting EDC reachability, not user intent.
                 update_dataspace_node(
-                    payload, replace=True, username=ws.user.username, kg_connector=ws.kg
+                    payload,
+                    replace=True,
+                    username=workspace.user.username,
+                    kg_connector=workspace.kg,
                 )
             return {"result": result}
+        except NodeExists as e:
+            raise node_exists_error(e)
         except Exception as e:
             logger.error(f"Error creating dataspace management node: {e}")
             raise HTTPException(status_code=404, detail=str(e))

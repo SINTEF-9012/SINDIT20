@@ -9,6 +9,7 @@ from sindit.api.authentication_endpoints import (
     get_current_active_user,
     get_request_workspace,
 )
+from sindit.api.create_only import Overwrite, node_exists_error
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
@@ -40,7 +41,7 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeExists, SINDITKGConnector
 from sindit.api.advanced_search_params import reject_filtering_condition
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, SearchOperator
 from sindit.util.log import logger
@@ -203,22 +204,28 @@ def delete_node(
 @app.post("/kg/sindit_kg", tags=["Knowledge Graph"])
 @one_write_per_workspace
 def create_sindit_kg(
-    node: SINDITKG, workspace: RequestWorkspace = Depends(get_request_workspace)
+    node: SINDITKG,
+    overwrite: Overwrite = False,
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a SINDITKG node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         return {"result": result}
 
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -227,21 +234,27 @@ def create_sindit_kg(
 @app.post("/kg/asset", tags=["Knowledge Graph"])
 @one_write_per_workspace
 def create_asset(
-    node: AbstractAsset, workspace: RequestWorkspace = Depends(get_request_workspace)
+    node: AbstractAsset,
+    overwrite: Overwrite = False,
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save an abstract asset node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -251,6 +264,7 @@ def create_asset(
 @one_write_per_workspace
 def create_connection(
     node: Connection,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
@@ -260,15 +274,17 @@ def create_connection(
     The API returns immediately. Check the node's isConnected property
     to see status.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Start connection asynchronously
             # (task tracking handled in setup_connectors)
@@ -285,6 +301,8 @@ def create_connection(
                 return {"result": result}
             return {"result": result, "status": "connection_starting"}
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving connection node {node}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -295,20 +313,23 @@ def create_connection(
 @one_write_per_workspace
 def create_asset_property(
     node: AbstractAssetProperty,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save an abstract asset property node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
@@ -319,6 +340,8 @@ def create_asset_property(
                 kg_connector=workspace.kg,
             )
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -329,20 +352,23 @@ def create_asset_property(
 @one_write_per_workspace
 def create_database_property(
     node: DatabaseProperty,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a database property node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
@@ -353,6 +379,8 @@ def create_database_property(
                 kg_connector=workspace.kg,
             )
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -374,20 +402,23 @@ def _check_streaming_paths(node) -> None:
 @one_write_per_workspace
 def create_streaming_property(
     node: StreamingProperty,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a streaming property node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Update property asynchronously (task tracking handled in
             # setup_connectors). The property writes its values to this
@@ -400,6 +431,8 @@ def create_streaming_property(
                 kg_connector=workspace.kg,
             )
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -410,20 +443,23 @@ def create_streaming_property(
 @one_write_per_workspace
 def create_timeseries_property(
     node: TimeseriesProperty,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a timeseries property node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
@@ -434,6 +470,8 @@ def create_timeseries_property(
                 kg_connector=workspace.kg,
             )
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -444,13 +482,16 @@ def create_timeseries_property(
 @one_write_per_workspace
 def create_file(
     node: File,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a file node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
@@ -460,7 +501,7 @@ def create_file(
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
@@ -471,6 +512,8 @@ def create_file(
                 kg_connector=workspace.kg,
             )
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -481,6 +524,7 @@ def create_file(
 @one_write_per_workspace
 def create_s3_object(
     node: S3ObjectProperty,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
@@ -492,10 +536,13 @@ def create_s3_object(
     Adding a key that does not exist in the S3 bucket will generate
     a json-object that can be used to upload the object.
     Query the node to get the json-object with the upload url.
+
+    If a node is stored under its URI, nothing is saved and the answer is
+    409, unless `overwrite` is true: then the stored node is replaced.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Update property asynchronously (task tracking handled in setup_connectors)
             update_property_node(
@@ -506,6 +553,8 @@ def create_s3_object(
                 kg_connector=workspace.kg,
             )
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -515,20 +564,23 @@ def create_s3_object(
 @one_write_per_workspace
 def create_property_collection(
     node: PropertyCollection,
+    overwrite: Overwrite = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save a property collection node to the knowledge graph.
 
-    **Important**: All existing information related to this node will be
-    completely removed before adding the new node.
+    If a node is stored under its URI (or under the URI of a node sent
+    inside it), nothing is saved and the answer is 409, unless `overwrite`
+    is true: then all existing information related to this node is removed
+    before the new node is added.
 
     If you want to update a node without removing all its old information,
     use the update node endpoint instead.
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.save_node(node)
+        result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Update all collection properties asynchronously
             # (task tracking handled in setup_connectors)
@@ -542,6 +594,8 @@ def create_property_collection(
                         kg_connector=workspace.kg,
                     )
         return {"result": result}
+    except NodeExists as e:
+        raise node_exists_error(e)
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
