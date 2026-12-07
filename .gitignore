@@ -41,3 +41,7 @@ Thumbs.db
 
 # Environment
 .env
+
+# Local development accounts (password hashes): each developer creates their
+# own from user.example.json (README: "Local account").
+src/sindit/environment_and_configuration/user.json

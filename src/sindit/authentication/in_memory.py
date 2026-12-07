@@ -20,6 +20,30 @@ import json
 # Vault path of the token signing key used when SECRET_KEY is not set.
 SECRET_KEY_VAULT_PATH = "SECRET_KEY"
 
+# The account file of a local run: USER_PATH's default, relative to the package
+# (also the value in dev_environment_backend.env). It is not in the repository;
+# each developer creates it from user.example.json next to it (README).
+DEFAULT_USER_PATH = "environment_and_configuration/user.json"
+PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEV_USER_PATH = os.path.join(PACKAGE_DIR, DEFAULT_USER_PATH)
+
+
+class UserFileMissingError(RuntimeError):
+    """The account file of a local run does not exist."""
+
+
+def user_file_path() -> str:
+    """The account file in-memory authentication reads: ``USER_PATH``, relative
+    paths taken from the package folder."""
+    path = get_environment_variable(
+        "USER_PATH", optional=True, default=DEFAULT_USER_PATH
+    )
+    return path if os.path.isabs(path) else os.path.join(PACKAGE_DIR, path)
+
+
+def _is_dev_user_file(path: str) -> bool:
+    return os.path.realpath(path) == os.path.realpath(DEV_USER_PATH)
+
 
 class SigningKeyError(RuntimeError):
     """The token signing key could not be read from or stored in the vault."""
@@ -94,14 +118,7 @@ class InMemoryAuthService(AuthService):
         self.pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
         _base = os.path.dirname(os.path.dirname(__file__))
-        _user_path = get_environment_variable(
-            "USER_PATH",
-            optional=True,
-            default="environment_and_configuration/user.json",
-        )
-        self.USER_PATH = (
-            _user_path if os.path.isabs(_user_path) else os.path.join(_base, _user_path)
-        )
+        self.USER_PATH = user_file_path()
         _workspace_path = get_environment_variable(
             "WORKSPACE_PATH",
             optional=True,
@@ -121,12 +138,56 @@ class InMemoryAuthService(AuthService):
             except json.JSONDecodeError:
                 logger.error("Error decoding JSON from %s", self.USER_PATH)
                 self.users_db = {}
+            self._warn_about_unusable_hashes()
+        elif _is_dev_user_file(self.USER_PATH):
+            # A local run: the development accounts are no longer in the
+            # repository, and an empty file would only make every login fail.
+            raise UserFileMissingError(
+                f"No account file at {self.USER_PATH}. For a local run, copy "
+                "user.example.json in that folder to user.json and put your own "
+                "account in it, with a password hash made by "
+                "src/sindit/authentication/password_hash.py (README: 'Local "
+                "account'). Or set USER_PATH to another account file."
+            )
         else:
+            # A data folder, as with Docker: a new installation starts without
+            # accounts (README: 'Add a user').
             logger.warning(
                 "User file %s does not exist, creating empty file", self.USER_PATH
             )
             write_private_file(self.USER_PATH, b"{}")
             self.users_db = {}
+
+    def _has_usable_hash(self, user) -> bool:
+        """Whether *user* (an entry of the account file, as read) holds a
+        complete bcrypt hash. ``identify`` only looks at the prefix, so the
+        hash is parsed as well: a truncated one would make passlib raise."""
+        hashed = user.get("hashed_password") if isinstance(user, dict) else None
+        if not isinstance(hashed, str) or self.pwd_context.identify(hashed) is None:
+            return False
+        try:
+            parsed = self.pwd_context.handler("bcrypt").from_string(hashed)
+        except (ValueError, TypeError):
+            return False
+        # Cost and salt alone (no checksum) also parse.
+        return parsed.checksum is not None
+
+    def _warn_about_unusable_hashes(self):
+        """Report the accounts that cannot log in because their password hash
+        is not a complete bcrypt hash (such as the placeholder of
+        user.example.json). Accounts are named by their position in the file,
+        not by their username, which may be personal data."""
+        if not isinstance(self.users_db, dict):
+            return
+        for position, user in enumerate(self.users_db.values(), 1):
+            if not self._has_usable_hash(user):
+                logger.warning(
+                    "Account number %d in %s has no valid password hash and "
+                    "cannot log in. Put a hash made by password_hash.py in its "
+                    "hashed_password (README: 'Add a user')",
+                    position,
+                    self.USER_PATH,
+                )
 
     def verify_password(self, plain_password, hashed_password):
         return self.pwd_context.verify(plain_password, hashed_password)
@@ -141,10 +202,17 @@ class InMemoryAuthService(AuthService):
 
     # TODO: replace by real database
     def authenticate_user(self, fake_db, username: str, password: str):
-        user = self.get_user(fake_db, username)
-        if not user:
+        if username not in fake_db:
             return False
-        if not self.verify_password(password, user.hashed_password):
+        if not self._has_usable_hash(fake_db[username]):
+            # No hash, a placeholder or a damaged one: checked on the entry as
+            # read, before the model or passlib would raise (500).
+            return False
+        user = self.get_user(fake_db, username)
+        try:
+            if not self.verify_password(password, user.hashed_password):
+                return False
+        except ValueError:
             return False
         return user
 

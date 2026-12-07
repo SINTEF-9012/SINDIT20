@@ -20,7 +20,6 @@ from urllib.parse import urlsplit
 import pytest
 import yaml
 from dotenv import dotenv_values
-from passlib.context import CryptContext
 
 REPO = Path(__file__).resolve().parents[2]
 COMPOSE = REPO / "docker-compose.yaml"
@@ -297,6 +296,7 @@ def _excluded_from_context(path, dockerignore=DOCKERIGNORE):
     "name",
     [
         "user.json",
+        "user.example.json",
         "dev_environment_backend.env",
         "docker_environment_backend.env",
         "workspace.json",
@@ -341,62 +341,8 @@ def test_image_build_context_keeps_what_the_image_needs(path):
     assert not _excluded_from_context(path)
 
 
-_PASSWORD_LITERALS = [
-    # PASSWORD = "...", "password": "...", password="...", pass_word: '...'
-    re.compile(
-        r"""(?i)\w*pass(?:word|wd)?\w*["']?\s*[:=]\s*[rbu]?(["'])([^"'\n]{1,128})\1"""
-    ),
-    # username=...&password=... (form bodies, URLs)
-    re.compile(r"(?i)\bpassword=()([^&\s\"'\\]{1,128})"),
-]
-_SKIPPED_FILES = (
-    "src/sindit/environment_and_configuration/user.json",
-    "uv.lock",
-)
-
-
-def _tracked_text_files():
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(REPO), "ls-files", "-z"],
-            capture_output=True,
-            timeout=60,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        result = None
-    if result is None or result.returncode != 0:
-        pytest.skip("not a git checkout")
-    for name in result.stdout.decode().split("\0"):
-        if not name or name in _SKIPPED_FILES:
-            continue
-        try:
-            yield name, (REPO / name).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-
-
-def test_no_committed_file_holds_a_seeded_accounts_password():
-    """Decision 6: the plaintext password of an account in the committed
-    user.json must not appear as a password value in any committed file."""
-    users = json.loads((ENV_DIR / "user.json").read_text())
-    hashes = {name: user["hashed_password"] for name, user in users.items()}
-    context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-    candidates = {}
-    for name, text in _tracked_text_files():
-        for number, line in enumerate(text.splitlines(), 1):
-            for regex in _PASSWORD_LITERALS:
-                for match in regex.finditer(line):
-                    candidates.setdefault(match.group(2), []).append(f"{name}:{number}")
-
-    found = [
-        f"{where} (account {account})"
-        for literal, places in candidates.items()
-        for account, hashed in hashes.items()
-        if context.verify(literal, hashed)
-        for where in places
-    ]
-    assert not found, "seeded account password committed at: " + ", ".join(found)
+# The development accounts file is no longer tracked (B1.7d); the check that no
+# tracked file holds a bcrypt hash is in test_dev_accounts_file.py.
 
 
 # --- BE-66: Keycloak URL and client secret in Docker --------------------------

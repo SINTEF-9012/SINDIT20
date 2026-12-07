@@ -1,0 +1,9 @@
+{
+    "example_user": {
+        "username": "example_user",
+        "full_name": "Example User",
+        "email": "example_user@example.com",
+        "hashed_password": "<the hash printed by password_hash.py>",
+        "disabled": false
+    }
+}
