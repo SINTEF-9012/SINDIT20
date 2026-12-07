@@ -96,6 +96,10 @@ class MQTTPropertyBuilder(ObjectBuilder):
         if isinstance(node, StreamingProperty):
             topic = node.streamingTopic
             path_or_code = node.streamingPath
+            if topic is None or str(topic) == "":
+                # Nothing to subscribe to (paho refuses an empty filter).
+                logger.warning(f"Property {uri} has no streaming topic")
+                return None
 
             new_property = MQTTProperty(
                 uri=uri,

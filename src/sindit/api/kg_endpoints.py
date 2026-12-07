@@ -14,8 +14,6 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
     remove_deployment_invoker,
     remove_inference_property_node,
-    update_deployment_invoker,
-    update_inference_property_node,
 )
 from sindit.connectors.setup_connectors import (
     remove_connection_node,
@@ -590,10 +588,10 @@ def update_node(
 
     **Note**: To create new nodes, use the "create node" endpoints instead.
 
-    Changing a setting of a connection, property or AI node (anything but
-    its label, descriptions, name, semantic ID, unit, value or status)
-    rebuilds its running connector, property or AI invoker from the stored
-    node, as saving it with its create endpoint does.
+    Changing a setting of a connection or property (a stored value of
+    anything but its label, descriptions, name, semantic ID, unit, value or
+    status) rebuilds its running connector or property from the stored node,
+    as saving it with its create endpoint does.
 
     **Examples**:
 
@@ -622,22 +620,23 @@ def update_node(
     """
     _check_streaming_paths(node)
     try:
-        result = workspace.kg.update_node(node, overwrite=overwrite)
+        changed = set()
+        result = workspace.kg.update_node(
+            node, overwrite=overwrite, changed_keys=changed
+        )
         if result:
-            _refresh_runtime(node, workspace)
+            _refresh_runtime(node["uri"], changed, workspace)
             return {"result": result}
     except Exception as e:
         logger.error(f"Error updating node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# Keys whose values no runtime (connector, property, AI invoker) reads when it
-# is built: descriptions, and the values and status the runtimes write
+# Keys whose values no runtime (connector or property) reads when it is
+# built: descriptions, and the values and status the runtimes write
 # themselves. Changing only these rebuilds nothing.
 _DESCRIPTIVE_KEYS = frozenset(
     {
-        "uri",
-        "class_uri",
         "label",
         "propertyName",
         "propertyDescription",
@@ -645,32 +644,41 @@ _DESCRIPTIVE_KEYS = frozenset(
         "propertyUnit",
         "propertyValue",
         "propertyValueTimestamp",
+        "urlMode",
         "connectionDescription",
         "isConnected",
-        "deploymentDescription",
-        "deployedToAsset",
-        "isActive",
     }
 )
 
+# The keys naming an S3 property's object: its URL is for that object only.
+_S3_OBJECT_KEYS = frozenset({"bucket", "key", "propertyConnection"})
 
-def _refresh_runtime(node: dict, workspace: RequestWorkspace) -> None:
-    """After ``POST /kg/node`` changed a setting of a connection, property,
-    AI deployment or AI inference property, rebuild its runtime in the
-    caller's workspace from the node as stored, as the create endpoints do
-    (BE-18). Only the node named by ``uri`` is refreshed."""
-    settings = set(node) - _DESCRIPTIVE_KEYS
-    if not settings:
+
+def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> None:
+    """After ``POST /kg/node`` changed a stored setting (``changed``: keys
+    whose values changed) of a connection or property, rebuild its runtime
+    in the caller's workspace from the node as stored, as the create
+    endpoints do (BE-18). Only the node named by ``uri`` is refreshed. AI
+    deployments and inference properties are not (their invokers stay)."""
+    if not changed - _DESCRIPTIVE_KEYS:
         return
-    stored = workspace.kg.load_node_by_uri(node["uri"])
-    if stored is None or not settings & set(type(stored).mapping or {}):
-        return  # keys the update ignored
-    username = workspace.user.username
+    stored = workspace.kg.load_node_by_uri(uri)
     if isinstance(stored, AIInferenceProperty):
-        update_inference_property_node(
-            stored, replace=True, username=username, kg_connector=workspace.kg
-        )
-    elif isinstance(stored, AbstractAssetProperty):
+        return
+    username = workspace.user.username
+    if isinstance(stored, AbstractAssetProperty):
+        if isinstance(stored, S3ObjectProperty) and changed & _S3_OBJECT_KEYS:
+            # The URL was for the object named before: cleared until the
+            # rebuilt property publishes one for the new object (the old
+            # object is kept, BE-17).
+            workspace.kg.update_node(
+                {
+                    "uri": uri,
+                    "propertyValue": None,
+                    "propertyValueTimestamp": None,
+                    "urlMode": None,
+                }
+            )
         update_property_node(
             stored,
             replace=True,
@@ -684,14 +692,6 @@ def _refresh_runtime(node: dict, workspace: RequestWorkspace) -> None:
             stored,
             replace=True,
             async_start=True,
-            username=username,
-            kg_connector=workspace.kg,
-            reload=True,
-        )
-    elif isinstance(stored, AIModelDeployment):
-        update_deployment_invoker(
-            stored,
-            replace=True,
             username=username,
             kg_connector=workspace.kg,
             reload=True,

@@ -269,6 +269,25 @@ class MQTTConnector(Connector):
         self.client.subscribe(topic)
         logger.debug(f"Subscribed to {topic}")
 
+    def detach(self, property) -> None:
+        """Detach ``property``; its topic filter is unsubscribed when no
+        attached property uses it any more (a changed topic, BE-18). Under
+        the observers lock, like the subscription in ``attach``."""
+        super().detach(property)
+        topic = getattr(property, "topic", None)
+        if topic is None:
+            return
+        with self.observers_lock:
+            if any(
+                getattr(other, "topic", None) == topic
+                for other in self._observers.values()
+            ):
+                return
+            try:
+                self.client.unsubscribe(topic)
+            except Exception:
+                logger.exception(f"Connector {self.uri}: failed to unsubscribe")
+
     def get_messages(self):
         """Get the stored messages.
 

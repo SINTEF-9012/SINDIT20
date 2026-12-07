@@ -165,7 +165,12 @@ class FakeMQTTClient:
         pass
 
     def subscribe(self, topic):
+        if not topic:
+            raise ValueError("Invalid topic.")  # as paho does
         self.subscribed.append(topic)
+
+    def unsubscribe(self, topic):
+        self.subscribed = [t for t in self.subscribed if t != topic]
 
 
 def _broker_answers(client):
@@ -3015,32 +3020,98 @@ def test_clearing_the_connection_with_a_node_update_detaches_the_property(stream
     assert PROPERTY not in api.connector._observers
 
 
-def test_changing_the_endpoint_with_a_node_update_rebuilds_the_invoker(ai):
-    """Alice changes her deployment's endpoint; a new invoker for it runs
-    her inference property. Bob's deployment keeps its invoker."""
+def test_a_node_update_of_an_ai_deployment_keeps_its_invoker(ai):
+    """AI deployments and inference properties are not rebuilt by a node
+    update in this step (B3.3): the invoker stays."""
     api = ai
-    for user in USERS:
-        assert _post_prediction(api, user).status_code == 200
-    old = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
-    bob_invoker = api.setup_ai.ai_model_invokers[_key(api, "bob", DEPLOYMENT)]
+    assert _post_prediction(api, "alice").status_code == 200
+    invoker = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
 
     _update(api, "alice", {"uri": DEPLOYMENT, "endpointUrl": "http://moved.invalid"})
 
-    new = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
-    assert new is not old and str(new.deployment_node.endpointUrl) == (
-        "http://moved.invalid"
+    assert api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)] is invoker
+
+
+def test_an_unchanged_setting_sent_with_a_description_restarts_nothing(streaming):
+    """The edit panel may send the whole node: only values that changed
+    count, so an unchanged host and topic with a new description keep the
+    connector and the property."""
+    api = streaming
+
+    _update(
+        api,
+        "alice",
+        {"uri": CONNECTION, "host": "alice.invalid", "connectionDescription": "x"},
     )
-    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
-    assert prop.connector is new
-    assert api.setup_ai.ai_model_invokers[_key(api, "bob", DEPLOYMENT)] is (bob_invoker)
+    _update(
+        api,
+        "alice",
+        {**_streaming_property("edited"), "propertyConnection": {"uri": CONNECTION}},
+    )
+
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is api.connector
+    assert not api.connector.retired
+    assert api.connectors.properties[_key(api, "alice", PROPERTY)] is api.prop
 
 
-def test_clearing_the_deployment_with_a_node_update_detaches_the_ai_property(ai):
-    api = ai
-    assert _post_prediction(api, "alice").status_code == 200
-    deployment = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+@pytest.mark.parametrize("cleared", [None, ""])
+def test_a_property_without_topic_waits_and_a_later_topic_restores_it(
+    streaming, cleared
+):
+    """Clearing the topic (null or empty) leaves the property without a
+    runtime and subscribes nothing; setting a topic again builds it, and
+    its values arrive."""
+    api = streaming
 
-    _update(api, "alice", {"uri": PREDICTION, "inferenceDeployment": None})
+    _update(api, "alice", {"uri": PROPERTY, "streamingTopic": cleared})
 
-    assert _key(api, "alice", PREDICTION) not in api.setup_ai.ai_inference_properties
-    assert deployment._observers == {}
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+    assert PROPERTY not in api.connector._observers
+    assert api.connector.client.subscribed == []
+    assert "None" not in api.connector.client.subscribed
+
+    _update(api, "alice", {"uri": PROPERTY, "streamingTopic": NEW_TOPIC})
+
+    prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    assert prop.topic == NEW_TOPIC and prop.connector is api.connector
+    _deliver_on(api.connector, NEW_TOPIC, {"temperature": 3})
+    assert str(_node(api, "alice", PROPERTY).propertyValue) == "3"
+
+
+def test_a_changed_topic_is_unsubscribed_unless_another_property_uses_it(
+    streaming,
+):
+    """The old filter is unsubscribed when no property of the connection
+    uses it any more; while another property still does, it stays."""
+    api = streaming
+    other = {**_streaming_property("other"), "uri": EX + "other-temperature"}
+    _post(api, "alice", "/kg/streaming_property", other)
+
+    _update(api, "alice", {"uri": PROPERTY, "streamingTopic": NEW_TOPIC})
+
+    assert TOPIC in api.connector.client.subscribed
+    assert NEW_TOPIC in api.connector.client.subscribed
+
+    _update(api, "alice", {"uri": other["uri"], "streamingTopic": NEW_TOPIC})
+
+    assert TOPIC not in api.connector.client.subscribed
+
+
+def test_a_failed_subscription_leaves_no_observer():
+    """A property whose subscription raises is not left attached, so a
+    property with the same URI can be attached later."""
+    from sindit.connectors.connector import Connector, Property
+
+    class Failing(Property):
+        uri = PROPERTY
+
+        def attach(self, connector):
+            raise ValueError("Invalid topic.")
+
+        def update_value(self, connector, **kwargs):
+            pass
+
+    connector = Connector()
+    with pytest.raises(ValueError):
+        connector.attach(Failing())
+    assert connector._observers == {}

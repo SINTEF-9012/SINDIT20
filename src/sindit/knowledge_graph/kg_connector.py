@@ -680,6 +680,7 @@ class SINDITKGConnector:
         node_dict: dict,  # to accept any types of node
         overwrite: bool = True,  # otherwise, keep both old and new data
         uri_class_mapping: dict = NodeURIClassMapping,
+        changed_keys: set | None = None,
     ) -> bool:
         """PATCH-style update of a node in the knowledge graph.
 
@@ -696,6 +697,10 @@ class SINDITKGConnector:
         * value is not ``None`` and ``overwrite=False`` -> only triples that
           exactly match ``(s, p, new_value)`` are deduplicated, then the new
           value is inserted (i.e. append-then-dedup).
+
+        If ``changed_keys`` is given, the keys whose stored values the
+        update changed are added to it once it has succeeded (values that
+        are nested nodes without a uri count as changed).
         """
         if "uri" not in node_dict:
             raise Exception("Node uri is required")
@@ -800,6 +805,19 @@ class SINDITKGConnector:
                     for triple in g_old.triples((new_s, new_p, new_o)):
                         g_remove.add(triple)
 
+        changed = set()
+        for key, predicate in touched_predicates:
+            before = set(g_old.objects(s, predicate))
+            after = set(g.objects(s, predicate))
+            if node_dict.get(key) is None:
+                differs = bool(before)
+            elif overwrite:
+                differs = before != after
+            else:
+                differs = not after <= before
+            if differs:
+                changed.add(key)
+
         # Blank-node objects (children saved without a uri) cannot be named
         # in a delete; they are matched in the store by subject and predicate.
         g_delete = Graph()
@@ -843,6 +861,8 @@ class SINDITKGConnector:
             # self._restore_graph(g_old)
             raise Exception(f"Failed to update the node. Reason: {e}")
 
+        if changed_keys is not None:
+            changed_keys.update(changed)
         return query_result.ok
 
     def update_node_if_matches(

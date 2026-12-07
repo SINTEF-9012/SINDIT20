@@ -103,6 +103,8 @@ class FakeS3Client:
     # (entered, release): the next key lookup sets ``entered`` and waits for
     # ``release``, to hold an upload check halfway.
     gate = None
+    # Buckets whose objects cannot be looked up (403).
+    denied: set = set()
 
     def __init__(self, endpoint_url=None, **_):
         self.endpoint_url = endpoint_url
@@ -119,6 +121,11 @@ class FakeS3Client:
             entered, release = gate
             entered.set()
             release.wait()
+        if Bucket in self.denied:
+            raise ClientError(
+                {"Error": {"Code": "403"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+                "HeadObject",
+            )
         if (Bucket, Key) not in self.objects:
             raise ClientError(
                 {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
@@ -248,6 +255,7 @@ def fresh(api):
         FakeS3Client.objects.clear()
         FakeS3Client.deleted.clear()
         FakeS3Client.gate = None
+        FakeS3Client.denied.clear()
         if api.vault.resolveSecret(A_SECRET_PATH) is not None:
             api.vault.deleteSecret(A_SECRET_PATH)
 
@@ -401,6 +409,21 @@ def test_changing_the_bucket_with_a_node_update_takes_effect(stored):
     assert api.connection_a._observers == {PROPERTY: new}
     assert "/other-bucket/" in new.value
     assert "/other-bucket/" in _stored_node(api)["propertyValue"]
+    _object_kept()
+
+
+def test_a_bucket_change_whose_lookup_fails_clears_the_old_url(stored):
+    """BE-18 (B3.3): the new bucket's object cannot be looked up; the node
+    no longer offers the URL of the old object. That object is kept."""
+    api = stored
+    FakeS3Client.denied.add("denied-bucket")
+
+    _post(api, "/kg/node", {"uri": PROPERTY, "bucket": "denied-bucket"})
+
+    node = _stored_node(api)
+    assert node.get("propertyValue") is None
+    assert node.get("urlMode") is None
+    assert _registered(api.connectors.properties, PROPERTY).bucket == "denied-bucket"
     _object_kept()
 
 
