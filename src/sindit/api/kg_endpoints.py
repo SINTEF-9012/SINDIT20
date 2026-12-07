@@ -33,6 +33,7 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
+from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.api.advanced_search_params import reject_filtering_condition
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, SearchOperator
 from sindit.util.log import logger
@@ -118,7 +119,7 @@ async def get_node_by_uri(
 async def get_nodes_by_type(
     type_uri: str,
     depth: int = 1,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     skip: int = 0,
     limit: int = 10,
 ):
@@ -127,7 +128,7 @@ async def get_nodes_by_type(
     To get type uri, use the `/kg/node_types` endpoint.
     """
     try:
-        return sindit_kg_connector.load_nodes_by_class(
+        return workspace.kg.load_nodes_by_class(
             type_uri, depth=depth, skip=skip, limit=limit
         )
     except Exception as e:
@@ -158,7 +159,7 @@ async def get_nodes_by_type(
     ],
 )
 async def get_all_nodes(
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     depth: int = 1,
     skip: int = 0,
     limit: int = 10,
@@ -167,7 +168,7 @@ async def get_all_nodes(
     Get all nodes from the knowledge graph.
     """
     try:
-        return sindit_kg_connector.load_all_nodes(depth=depth, skip=skip, limit=limit)
+        return workspace.kg.load_all_nodes(depth=depth, skip=skip, limit=limit)
     except Exception as e:
         logger.error(f"Error getting all nodes: {e}")
         raise HTTPException(status_code=404, detail=str(e))
@@ -175,15 +176,15 @@ async def get_all_nodes(
 
 @app.delete("/kg/node", tags=["Knowledge Graph"])
 async def delete_node(
-    node_uri: str, current_user: User = Depends(get_current_active_user)
+    node_uri: str, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
     """
     Delete a node from the knowledge graph by its URI.
     """
     try:
-        node = sindit_kg_connector.load_node_by_uri(node_uri)
+        node = workspace.kg.load_node_by_uri(node_uri)
 
-        result = sindit_kg_connector.delete_node(node_uri)
+        result = workspace.kg.delete_node(node_uri)
 
         if result and node is not None:
             if isinstance(node, Connection):
@@ -204,7 +205,7 @@ async def delete_node(
 # SINDITKG
 @app.post("/kg/sindit_kg", tags=["Knowledge Graph"])
 async def create_sindit_kg(
-    node: SINDITKG, current_user: User = Depends(get_current_active_user)
+    node: SINDITKG, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
     """
     Create or save a SINDITKG node to the knowledge graph.
@@ -217,7 +218,7 @@ async def create_sindit_kg(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         return {"result": result}
 
     except Exception as e:
@@ -227,7 +228,7 @@ async def create_sindit_kg(
 
 @app.post("/kg/asset", tags=["Knowledge Graph"])
 async def create_asset(
-    node: AbstractAsset, current_user: User = Depends(get_current_active_user)
+    node: AbstractAsset, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
     """
     Create or save an abstract asset node to the knowledge graph.
@@ -240,7 +241,7 @@ async def create_asset(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         return {"result": result}
     except Exception as e:
         logger.error(f"Error saving node {node}: {e}")
@@ -543,7 +544,7 @@ async def create_property_collection(
 async def update_node(
     node: dict,
     overwrite: bool = True,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Updates a node in the knowledge graph.
@@ -581,7 +582,7 @@ async def update_node(
     """
     _check_streaming_paths(node)
     try:
-        result = sindit_kg_connector.update_node(node, overwrite=overwrite)
+        result = workspace.kg.update_node(node, overwrite=overwrite)
         if result:
             return {"result": result}
     except Exception as e:
@@ -590,17 +591,19 @@ async def update_node(
 
 
 async def get_streaming_property(
+    kg: SINDITKGConnector,
     node_uri: str,
     refresh_rate: int = 5,
-    current_user: User = Depends(get_current_active_user),
 ):
+    """Yield ``node_uri`` from ``kg`` (the requesting workspace's graph, BE-01)
+    each time its value timestamp changes."""
     if refresh_rate < 1:
         refresh_rate = 1
 
     pre_timestamp = None
 
     while True:
-        node = sindit_kg_connector.load_node_by_uri(node_uri)
+        node = kg.load_node_by_uri(node_uri)
 
         cur_timestamp = node.propertyValueTimestamp
 
@@ -615,7 +618,7 @@ async def get_streaming_property(
 async def stream_property(
     node_uri: str,
     refresh_rate: int = 5,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """
     Streams updates from a streaming or timeseries property node in the knowledge
@@ -655,7 +658,7 @@ async def stream_property(
     try:
         # Perform a pre-check to verify if the node exists
         # and is valid before starting the streaming response.
-        node = sindit_kg_connector.load_node_by_uri(node_uri)
+        node = workspace.kg.load_node_by_uri(node_uri)
         if not isinstance(node, StreamingProperty) and not isinstance(
             node, TimeseriesProperty
         ):
@@ -665,7 +668,9 @@ async def stream_property(
 
         # If the pre-check passes, then start the streaming response
         return StreamingResponse(
-            get_streaming_property(node_uri=node_uri, refresh_rate=refresh_rate),
+            get_streaming_property(
+                kg=workspace.kg, node_uri=node_uri, refresh_rate=refresh_rate
+            ),
             media_type="application/json",
         )
 
@@ -706,7 +711,7 @@ async def advanced_search_node(
     depth: int = 1,
     skip: int = 0,
     limit: int = 10,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     _no_filtering_condition: None = Depends(reject_filtering_condition),
 ):
     """
@@ -740,7 +745,7 @@ async def advanced_search_node(
     - A list of nodes that match the specified criteria.
     """
     try:
-        return sindit_kg_connector.find_node_by_attribute(
+        return workspace.kg.find_node_by_attribute(
             type_uri=type_uri,
             attribute_uri=attribute,
             attribute_value=attribute_value,

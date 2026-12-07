@@ -17,8 +17,10 @@ from fastapi import Depends, HTTPException
 
 from sindit.ai_inference.setup_ai_inference import update_deployment_invoker
 from sindit.api.api import app
-from sindit.api.authentication_endpoints import User, get_current_active_user
-from sindit.initialize_kg_connectors import sindit_kg_connector
+from sindit.api.authentication_endpoints import (
+    RequestWorkspace,
+    get_request_workspace,
+)
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.util.log import logger
 
@@ -30,7 +32,7 @@ DEFAULT_AI_DEPLOYMENT_DEPTH = 2
 @app.post("/ai_deployment/deployment", tags=["AI"])
 async def create_ai_deployment(
     node: AIModelDeployment,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """
     Create or save an AI model deployment node to the knowledge graph.
@@ -46,12 +48,15 @@ async def create_ai_deployment(
     use the `POST /kg/node` update endpoint instead.
     """
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             # (Re)start the runtime invoker whenever the deployment is saved,
             # mirroring how POST /dataspace/management restarts its connector.
             update_deployment_invoker(
-                node, replace=True, username=current_user.username
+                node,
+                replace=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
         return {"result": result}
     except Exception as e:
@@ -69,7 +74,7 @@ async def create_ai_deployment(
 async def get_ai_deployment(
     node_uri: str,
     depth: int = DEFAULT_AI_DEPLOYMENT_DEPTH,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """
     Get an AI model deployment node from the knowledge graph by its URI.
@@ -79,7 +84,7 @@ async def get_ai_deployment(
     single request.
     """
     try:
-        return sindit_kg_connector.load_node_by_uri(node_uri, depth=depth)
+        return workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
         logger.error(f"Error getting AI deployment node {node_uri}: {e}")
         raise HTTPException(status_code=404, detail=str(e))
@@ -96,13 +101,13 @@ async def get_all_ai_deployments(
     depth: int = DEFAULT_AI_DEPLOYMENT_DEPTH,
     skip: int = 0,
     limit: int = 10,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> list:
     """
     Get all AI model deployment nodes from the knowledge graph (paginated).
     """
     try:
-        return sindit_kg_connector.load_nodes_by_class(
+        return workspace.kg.load_nodes_by_class(
             str(AIModelDeployment.CLASS_URI),
             depth=depth,
             skip=skip,

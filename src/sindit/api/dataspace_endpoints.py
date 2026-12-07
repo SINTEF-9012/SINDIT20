@@ -1,11 +1,13 @@
-from dataclasses import dataclass
 from typing import Any, List
 
 from fastapi import Depends, Header, HTTPException, Query
 from pydantic import BaseModel
 
 from sindit.api.api import app
-from sindit.api.authentication_endpoints import User, get_current_active_user
+from sindit.api.authentication_endpoints import (
+    RequestWorkspace,
+    get_request_workspace,
+)
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.dataspace.connector_dataspace import _extract_node_uris
 from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
@@ -16,10 +18,7 @@ from sindit.dataspace.setup_dataspace import (
     remove_dataspace_node,
     update_dataspace_node,
 )
-from sindit.initialize_authentication import workspaceService
-from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
 
 # Depth at which the callback serves a published node (the node and its direct
@@ -27,41 +26,23 @@ from sindit.util.log import logger
 CALLBACK_NODE_DEPTH = 1
 
 
-def _caller_workspace_uri(current_user: User) -> str:
-    """Graph URI of the caller's current workspace, as the login dependency
-    sets it on the KG connector."""
-    return str(workspaceService.get_current_workspace(current_user).uri).strip()
-
-
-@dataclass
-class _Workspace:
-    """The caller and their workspace. ``kg`` reads and writes that
-    workspace's graph only, whatever graph the shared KG connector is set to
-    by concurrent requests (BE-01)."""
-
-    user: User
-    uri: str
-    kg: SINDITKGConnector
-
-
 def _load_dataspaces(
-    current_user: User = Depends(get_current_active_user),
-) -> _Workspace:
-    """Dependency: the caller's workspace, with its dataspace connectors
-    loaded."""
-    workspace_kg = sindit_kg_connector.for_graph(_caller_workspace_uri(current_user))
-    workspace_uri = workspace_kg.get_graph_uri()
+    workspace: RequestWorkspace = Depends(get_request_workspace),
+) -> RequestWorkspace:
+    """Dependency: the caller's workspace (read once per request by the login
+    dependency), with its dataspace connectors loaded. ``kg`` reads and
+    writes that workspace's graph only (BE-01)."""
     load_dataspaces_for_current_graph(
-        username=current_user.username, workspace_uri=workspace_uri
+        username=workspace.user.username, kg_connector=workspace.kg
     )
-    return _Workspace(user=current_user, uri=workspace_uri, kg=workspace_kg)
+    return workspace
 
 
 class DataspacePublishRequest(BaseModel):
     node_uris: List[str]
 
 
-def _get_dataspace_node_or_404(uri: str, ws: _Workspace) -> DataspaceManagement:
+def _get_dataspace_node_or_404(uri: str, ws: RequestWorkspace) -> DataspaceManagement:
     """Load the caller's DataspaceManagement node from their workspace.
 
     Its ``sinditWorkspaceUri`` is set to that workspace, the graph it was read
@@ -87,7 +68,7 @@ def _get_dataspace_node_or_404(uri: str, ws: _Workspace) -> DataspaceManagement:
 
 @app.get("/dataspace/types", tags=["Dataspace"])
 async def get_all_dataspace_node_types(
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> list:
     """
     Get all dataspace node types.
@@ -101,7 +82,7 @@ async def get_all_dataspace_node_types(
 
 @app.get("/dataspace", tags=["Dataspace"])
 async def get_all_dataspace_nodes(
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
     skip: int = 0,
     limit: int = 10,
 ) -> List[DataspaceManagement]:
@@ -118,7 +99,7 @@ async def get_all_dataspace_nodes(
 @app.post("/dataspace/management", tags=["Dataspace"])
 async def create_dataspace_management(
     payload: DataspaceManagement,
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Create or update a DataspaceManagement node and (re)start its connector.
 
@@ -178,7 +159,7 @@ async def create_dataspace_management(
 @app.delete("/dataspace/management", tags=["Dataspace"])
 async def delete_dataspace_management(
     uri: str,
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Delete a DataspaceManagement node.
 
@@ -209,7 +190,7 @@ async def delete_dataspace_management(
 @app.post("/dataspace/test_connection", tags=["Dataspace"])
 async def test_dataspace_connection(
     uri: str,
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Health-check the EDC Management API and persist the result onto isActive."""
     node = _get_dataspace_node_or_404(uri, ws)
@@ -233,7 +214,7 @@ async def test_dataspace_connection(
 async def publish_nodes_to_dataspace(
     uri: str,
     payload: DataspacePublishRequest,
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Add nodes to ``dataspaceAssets`` and push them to the EDC.
 
@@ -292,7 +273,7 @@ async def publish_nodes_to_dataspace(
 async def unpublish_nodes_from_dataspace(
     uri: str,
     payload: DataspacePublishRequest,
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Remove nodes from ``dataspaceAssets`` and unpublish from EDC."""
     ds_node = _get_dataspace_node_or_404(uri, ws)
@@ -321,7 +302,7 @@ async def unpublish_nodes_from_dataspace(
 @app.post("/dataspace/sync", tags=["Dataspace"])
 async def sync_dataspace(
     uri: str,
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Reconcile the EDC catalog with this dataspace's ``dataspaceAssets``."""
     ds_node = _get_dataspace_node_or_404(uri, ws)
@@ -347,7 +328,7 @@ async def sync_dataspace(
 @app.get("/dataspace/catalog", tags=["Dataspace"])
 async def get_dataspace_catalog(
     uri: str,
-    ws: _Workspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> list:
     """Return the assets this dataspace node has registered in the EDC.
 
@@ -437,7 +418,11 @@ async def dataspace_node_callback(
         raise HTTPException(status_code=401, detail="Invalid or missing X-Api-Key")
 
     not_found = HTTPException(status_code=404, detail=f"Node {node_uri!r} not found")
-    workspace_kg = sindit_kg_connector.for_graph(connector.sindit_workspace_uri)
+    # The dataspace connector's own connector, bound to its workspace since it
+    # was built; no user request's graph is involved (BE-01, BE-05).
+    workspace_kg = connector.kg_connector
+    if workspace_kg is None:
+        raise not_found
     if node_uri not in _published_node_uris(workspace_kg, connector.uri):
         raise not_found
     node = _load_or_none(

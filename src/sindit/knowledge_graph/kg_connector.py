@@ -76,8 +76,9 @@ class SINDITKGConnector:
     """Reads and writes one workspace graph of the knowledge graph.
 
     The shared instance (``initialize_kg_connectors.sindit_kg_connector``)
-    still has a graph that every login selects (``set_graph_uri``) for code
-    that has not been given a workspace yet (BE-01, until B2.1). An instance
+    still has a graph that every login selects (``set_graph_uri``) for
+    background code that has not been given a workspace yet (BE-01, until
+    B2.1b, decision 26); the routes use bound instances. An instance
     from :meth:`for_graph` is bound to one graph for its whole life: pass it
     to the code that works on that workspace ("B2 design" in
     docs/review-2026-12-fix-plan.md)."""

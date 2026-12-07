@@ -20,6 +20,7 @@ from sindit.initialize_vault import (
     resolve_user_secret,
 )
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
+from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
 
 # Active dataspace connectors keyed by ``"<workspace_uri>::<node_uri>"``.
@@ -221,12 +222,14 @@ def load_dataspaces_for_current_graph(
     force: bool = False,
     username: str | None = None,
     workspace_uri: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> None:
     """Load and (re)start all ``DataspaceManagement`` nodes of a workspace.
 
-    ``workspace_uri`` is the caller's workspace graph; pass it, so that the
-    nodes are read from that graph whatever graph the shared KG connector is
-    set to. Without it the shared connector's current graph is used.
+    ``kg_connector`` is bound to that workspace's graph (requests pass theirs,
+    BE-01); otherwise ``workspace_uri`` names the graph. Either way the nodes
+    are read from it whatever graph the shared KG connector is set to.
+    Without both, the shared connector's current graph is used.
 
     Skips the KG round-trip if this workspace has already been loaded, unless
     ``force=True`` (used after ``POST /dataspace/management`` to pick up a
@@ -239,7 +242,7 @@ def load_dataspaces_for_current_graph(
     paths; it is required (``VaultOwnerRequired`` otherwise).
     """
     require_vault_owner(username)
-    workspace_kg = sindit_kg_connector.for_graph(
+    workspace_kg = kg_connector or sindit_kg_connector.for_graph(
         workspace_uri or sindit_kg_connector.get_graph_uri()
     )
     current_graph = workspace_kg.get_graph_uri()
