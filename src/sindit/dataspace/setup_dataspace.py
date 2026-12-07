@@ -261,6 +261,8 @@ def _update_dataspace_locked(
         with _lock:
             dataspace_connectors.pop(key, None)
             _incomplete.discard(key)
+            # Not running until replaced, in the same step (BE-21).
+            _not_started.setdefault(key.split("::", 1)[0], set()).add(node_uri)
 
     # ``isActive`` is system-maintained (set by ``start``/``stop`` and
     # health-check), so we always build & start the connector here. The
@@ -309,24 +311,24 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
     omitted, falls back to a linear scan (supports callers that only have the
     node URI).
     """
-    if workspace_uri is not None:
-        key = _connector_key(workspace_uri, str(node_uri))
-        with _lock:
-            connector = dataspace_connectors.pop(key, None)
-    else:
-        # Fallback: scan for any connector whose underlying node URI matches.
-        with _lock:
+    with _lock:
+        if workspace_uri is not None:
+            key = _connector_key(workspace_uri, str(node_uri))
+        else:
+            # Fallback: scan for any connector whose node URI matches.
             key = next(
                 (k for k, c in dataspace_connectors.items() if c.uri == str(node_uri)),
                 None,
             )
-            connector = dataspace_connectors.pop(key, None) if key else None
+        connector = dataspace_connectors.pop(key, None) if key else None
+        if connector is not None:
+            # Not running now, in the same step (a callback that names no
+            # workspace must not see it gone); :func:`forget_dataspace` once
+            # its node is deleted (BE-21).
+            _incomplete.discard(key)
+            _not_started.setdefault(key.split("::", 1)[0], set()).add(str(node_uri))
     if connector is None:
         return False
-    with _lock:
-        _incomplete.discard(key)
-        # Not running now; :func:`forget_dataspace` once its node is deleted.
-        _not_started.setdefault(key.split("::", 1)[0], set()).add(str(node_uri))
     try:
         connector.stop()
     except Exception as e:  # noqa: BLE001
@@ -538,8 +540,6 @@ def _start_dataspaces(
         except Exception as e:  # noqa: BLE001
             logger.error("Failed to (re)start dataspace %s: %s", node_uri, e)
             started = False
-        # Started, or found gone (``started`` without a running connector).
-        _record_started(current_graph, node_uri, gone=started)
         if not started:
             not_running.append(node_uri)
     return not_running
@@ -552,31 +552,46 @@ def _start_dataspace(
     dataspace deleted since it was listed is not started. True if it runs
     (or is gone)."""
     current_graph = kg_connector.get_graph_uri()
-    key = _connector_key(current_graph, node_uri)
     with dataspace_lock(current_graph, node_uri):
+        started = False
         try:
-            node = kg_connector.get_dataspace_node_by_uri(node_uri)
-        except NodeNotFound:
-            return True
-        if not isinstance(node, DataspaceManagement):
-            return True
-        # The workspace is the graph the node is stored in, whatever the node
-        # says: nodes saved before BE-04 may name another user's workspace.
-        node.sinditWorkspaceUri = current_graph
+            started = _start_dataspace_locked(kg_connector, username, node_uri, replace)
+            return started
+        finally:
+            # Recorded before the lock is released, so a delete that follows
+            # is not undone (started, or found gone: not pending).
+            _record_started(current_graph, node_uri, gone=started)
+
+
+def _start_dataspace_locked(
+    kg_connector: SINDITKGConnector, username: str, node_uri: str, replace: bool
+) -> bool:
+    """:func:`_start_dataspace`, with the dataspace's lock held."""
+    current_graph = kg_connector.get_graph_uri()
+    key = _connector_key(current_graph, node_uri)
+    try:
+        node = kg_connector.get_dataspace_node_by_uri(node_uri)
+    except NodeNotFound:
+        return True
+    if not isinstance(node, DataspaceManagement):
+        return True
+    # The workspace is the graph the node is stored in, whatever the node
+    # says: nodes saved before BE-04 may name another user's workspace.
+    node.sinditWorkspaceUri = current_graph
+    with _lock:
+        existing = dataspace_connectors.get(key)
+        incomplete = key in _incomplete
+    if existing is None or replace:
+        connector = update_dataspace_node(
+            node, replace=replace, username=username, kg_connector=kg_connector
+        )
         with _lock:
-            existing = dataspace_connectors.get(key)
-            incomplete = key in _incomplete
-        if existing is None or replace:
-            connector = update_dataspace_node(
-                node, replace=replace, username=username, kg_connector=kg_connector
-            )
-            with _lock:
-                return connector is not None and key not in _incomplete
-        if not incomplete:
-            return True
-        # Running, but its EDC was not reached or its sync failed: again.
-        existing.start()
-        return _initial_sync(existing, node, key)
+            return connector is not None and key not in _incomplete
+    if not incomplete:
+        return True
+    # Running, but its EDC was not reached or its sync failed: again.
+    existing.start()
+    return _initial_sync(existing, node, key)
 
 
 # ----------------------------------------------------------------- KG hook API

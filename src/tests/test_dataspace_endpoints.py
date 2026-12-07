@@ -1733,3 +1733,81 @@ def test_deleting_a_dataspace_that_never_started_frees_its_uri(fresh):
     legacy = _callback_as(api, "bob", dataspace_uri, workspace=False)
     assert legacy.status_code == 200, legacy.text
     assert legacy.json()["label"] == "bob's"
+
+
+def test_a_delete_during_a_failed_start_leaves_no_pending_mark(fresh, monkeypatch):
+    """The start's outcome is recorded before its lock is released, so the
+    delete that waited for it is not undone and Bob's callback is served."""
+    api = fresh
+    dataspace_uri = EX + "deleted-while-starting"
+    _store_published_dataspace(api, dataspace_uri, sinditCallbackKeyPath="not/in/vault")
+    _store_published_dataspace(api, dataspace_uri, user="bob")
+    api.client.get("/dataspace", headers=_auth(api, "bob"))
+    alice_kg = _in_graph(api, api.workspaces["alice"])
+    entered, release = threading.Event(), threading.Event()
+    real = api.setup_dataspace.update_dataspace_node
+
+    def paused(*args, **kwargs):
+        result = real(*args, **kwargs)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(api.setup_dataspace, "update_dataspace_node", paused)
+    start = threading.Thread(
+        target=api.setup_dataspace.start_missing_dataspaces, args=("alice", alice_kg)
+    )
+    deleted = []
+
+    def delete():
+        deleted.append(
+            api.client.delete(
+                "/dataspace/management",
+                params={"uri": dataspace_uri},
+                headers=_auth(api, "alice"),
+            )
+        )
+
+    try:
+        start.start()
+        assert entered.wait(10)
+        request = threading.Thread(target=delete)
+        request.start()
+        request.join(timeout=0.3)
+        assert request.is_alive()  # waits for the start's lock
+        release.set()
+        start.join(timeout=10)
+        request.join(timeout=10)
+    finally:
+        release.set()
+
+    assert deleted[0].status_code == 200, deleted[0].text
+    assert not api.setup_dataspace.dataspace_ownership_unknown(dataspace_uri)
+    legacy = _callback_as(api, "bob", dataspace_uri, workspace=False)
+    assert legacy.status_code == 200, legacy.text
+
+
+def test_a_removed_dataspace_counts_as_not_started_at_once(fresh, monkeypatch):
+    """While a removed connector stops, a callback without a workspace for
+    its URI is not resolved to another workspace's dataspace."""
+    api = fresh
+    dataspace_uri = EX + "removed"
+    for user in USERS:
+        _store_published_dataspace(api, dataspace_uri, user=user)
+        api.client.get("/dataspace", headers=_auth(api, user))
+    connector = api.registry[f"{api.workspaces['alice']}::{dataspace_uri}"]
+    seen = []
+    real_stop = connector.stop
+
+    def stop(**kwargs):
+        seen.append(api.setup_dataspace.legacy_callback_candidates(dataspace_uri))
+        return real_stop(**kwargs)
+
+    monkeypatch.setattr(connector, "stop", stop)
+
+    api.setup_dataspace.remove_dataspace_node(
+        dataspace_uri, workspace_uri=api.workspaces["alice"]
+    )
+
+    assert seen == [None]
+    assert _callback_as(api, "bob", dataspace_uri, workspace=False).status_code == (503)
