@@ -3419,11 +3419,12 @@ def test_of_two_concurrent_creates_of_one_uri_only_one_succeeds(fresh):
     api = fresh
     held, release = threading.Event(), threading.Event()
     update = api.kg_service.graph_update
+    released = []  # whether the first write was released, not timed out
 
     def first_waits(query):
         if not held.is_set():
             held.set()
-            release.wait(timeout=MEET_TIMEOUT)
+            released.append(release.wait(timeout=MEET_TIMEOUT))
         return update(query)
 
     api.kg_service.graph_update = first_waits
@@ -3449,7 +3450,8 @@ def test_of_two_concurrent_creates_of_one_uri_only_one_succeeds(fresh):
         # The second request waits for the lock (without it, it would have
         # checked and written by now).
         deadline = time.monotonic() + MEET_TIMEOUT
-        while not lock._waiters and not statuses:
+        while not lock._waiters:
+            assert not statuses, "the second request did not wait for the lock"
             assert time.monotonic() < deadline
             time.sleep(0.01)
         release.set()
@@ -3459,5 +3461,6 @@ def test_of_two_concurrent_creates_of_one_uri_only_one_succeeds(fresh):
         release.set()
         del api.kg_service.graph_update
 
+    assert released == [True]
     assert sorted(statuses) == [200, 409]
     assert str(_node(api, "alice", NEW).label) == "first"
