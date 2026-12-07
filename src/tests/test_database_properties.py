@@ -1,4 +1,5 @@
-"""Database properties created from the canvas work (B3.7a).
+"""Database properties created from the canvas work (B3.7a), and their
+polling (B3.7c).
 
 - X-02: a PostgreSQL ``DatabaseProperty`` with only a ``query`` (what the
   canvas sends, no ``propertyIdentifiers``) is built and polled;
@@ -6,7 +7,10 @@
   left out is built;
 - BE-49: a property update failing in the background is logged at ERROR;
 - BE-37 (B3.7b): selector names and values cannot change the SQL or Flux
-  query they are placed in.
+  query they are placed in;
+- BE-50 to BE-53 (B3.7c): one row is read, a lost PostgreSQL connection is
+  reconnected and reported, polling stops at once, and stop() works on a
+  connector that never started.
 
 No database: psycopg2's ``connect`` and the InfluxDB client are fakes. The
 route tests reuse the in-memory API of test_workspace_isolation.py.
@@ -14,9 +18,12 @@ route tests reuse the in-memory API of test_workspace_isolation.py.
 
 import logging
 import re
+import threading
+import time
 import types
 
 import pandas as pd
+import psycopg2
 import pytest
 
 import sindit.connectors.connector_influxdb as connector_influxdb
@@ -94,6 +101,8 @@ class FakeDatabase:
         self.failure = failure
         self.executed = []
         self.standard_conforming_strings = "on"
+        # As psycopg2's: 0 while open, nonzero once closed or lost.
+        self.closed = 0
 
     def get_parameter_status(self, name):
         assert name == "standard_conforming_strings"
@@ -103,7 +112,13 @@ class FakeDatabase:
         return FakeCursor(self)
 
     def close(self):
-        pass
+        self.closed = 1
+
+    def drop(self):
+        """The server goes away: every statement fails, and psycopg2 marks
+        the connection as closed."""
+        self.closed = 2
+        self.failure = psycopg2.OperationalError("server closed the connection")
 
 
 def _database_property(**fields):
@@ -140,7 +155,9 @@ def database(fresh, monkeypatch):
     does nothing (the tests poll with ``notify``)."""
     db = FakeDatabase()
     monkeypatch.setattr(connector_postgresql.psycopg2, "connect", lambda **kwargs: db)
-    monkeypatch.setattr(PostgreSQLConnector, "update_property", lambda self: None)
+    monkeypatch.setattr(
+        PostgreSQLConnector, "update_property", lambda self, *args: None
+    )
     return types.SimpleNamespace(api=fresh, db=db)
 
 
@@ -245,7 +262,7 @@ def test_identifiers_win_over_a_query():
 
     assert prop.query is None
     assert _polled(prop, _postgresql(db)) == 21.5
-    assert db.executed == [*BEFORE, 'SELECT "f" FROM "t"', *AFTER]
+    assert db.executed == [*BEFORE, 'SELECT "f" FROM "t" LIMIT 1', *AFTER]
 
 
 @pytest.mark.parametrize(
@@ -364,35 +381,40 @@ def test_a_refused_name_is_not_logged(caplog):
         (
             {"table": "Readings", "field": "TempÉrature"},
             ("tempÉrature",),
-            'SELECT "tempÉrature" FROM "readings"',
+            'SELECT "tempÉrature" FROM "readings" LIMIT 1',
             21.5,
         ),
         (
             {"table": "plant.readings", "field": ["readings.ts", "readings.v"]},
             ("ts", "v"),
-            'SELECT "readings"."ts", "readings"."v" FROM "plant"."readings"',
+            'SELECT "readings"."ts", "readings"."v" FROM "plant"."readings" LIMIT 1',
             {"readings.ts": 21.5, "readings.v": 22.5},
         ),
         # A quoted name is kept as written, a doubled quote stands for one.
         (
             {"table": '"My ""Table"""', "field": '"Temp °C"'},
             ("Temp °C",),
-            'SELECT "Temp °C" FROM "My ""Table"""',
+            'SELECT "Temp °C" FROM "My ""Table""" LIMIT 1',
             21.5,
         ),
-        ({"table": " s . t ", "field": "f"}, ("f",), 'SELECT "f" FROM "s"."t"', 21.5),
+        (
+            {"table": " s . t ", "field": "f"},
+            ("f",),
+            'SELECT "f" FROM "s"."t" LIMIT 1',
+            21.5,
+        ),
         # A % in a name: sent as is without parameters, doubled for
         # psycopg2 with them (round 1, finding 2).
         (
             {"table": "t", "field": '"load (%)"'},
             ("load (%)",),
-            'SELECT "load (%)" FROM "t"',
+            'SELECT "load (%)" FROM "t" LIMIT 1',
             21.5,
         ),
         (
             {"table": "t", "field": '"load (%)"', "conditions": {'"k%s"': "x"}},
             ("load (%)",),
-            ('SELECT "load (%%)" FROM "t" WHERE "k%%s"=%s', ["x"]),
+            ('SELECT "load (%%)" FROM "t" WHERE "k%%s"=%s LIMIT 1', ["x"]),
             21.5,
         ),
     ],
@@ -424,7 +446,7 @@ def test_condition_values_are_bound_as_data():
     assert _polled(prop, _postgresql(db)) == 21.5
     assert db.executed == [
         *BEFORE,
-        ('SELECT "f" FROM "t" WHERE "path"=%s AND "n"=%s', [value, "5"]),
+        ('SELECT "f" FROM "t" WHERE "path"=%s AND "n"=%s LIMIT 1', [value, "5"]),
         *AFTER,
     ]
 
@@ -632,3 +654,225 @@ def test_flux_string_escapes_what_ends_or_interpolates():
     assert connector_influxdb.flux_string('a"b\\c${d}$e\n') == (
         '"a\\"b\\\\c\\${d}$e\\n"'
     )
+
+
+# B3.7c
+
+
+class FakeKG:
+    """Records the connection status writes; a connector writes nothing
+    else about its connection."""
+
+    def __init__(self):
+        self.statuses = []
+        self.changed = threading.Event()
+
+    def set_connection_status(self, uri, is_connected):
+        self.statuses.append(is_connected)
+        self.changed.set()
+
+    def save_node(self, *args, **kwargs):
+        raise AssertionError("a connector saved a whole node")
+
+
+def _until(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def _connects(monkeypatch, *answers):
+    """psycopg2.connect gives each answer in turn: a database, or an error
+    to raise; the last answer stays."""
+    answers = list(answers)
+    calls = []
+
+    def connect(**kwargs):
+        calls.append(kwargs)
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(connector_postgresql.psycopg2, "connect", connect)
+    return calls
+
+
+def _no_polling(monkeypatch):
+    monkeypatch.setattr(
+        PostgreSQLConnector, "update_property", lambda self, *args: None
+    )
+
+
+def test_a_lost_postgresql_connection_is_reported_and_reconnected(monkeypatch):
+    """BE-51: the poll loop finds the lost connection, stores the
+    connection as not connected, connects again and stores it as connected;
+    only the status is written."""
+    first, second = FakeDatabase(), FakeDatabase()
+    refused = psycopg2.OperationalError("connection refused")
+    calls = _connects(monkeypatch, first, refused, second)
+    _no_polling(monkeypatch)
+    kg = FakeKG()
+    connector = PostgreSQLConnector(dbname="factory", kg_connector=kg)
+    connector.start()
+    assert kg.statuses == [True] and connector.is_connected
+    assert calls[0]["connect_timeout"] == connector.connect_timeout
+
+    first.drop()
+    running = threading.Event()
+    assert connector._ensure_connection(running) is False
+    assert kg.statuses == [True, False] and not connector.is_connected
+    assert connector.connection is None
+
+    assert connector._ensure_connection(running) is True
+    assert kg.statuses == [True, False, True] and connector.is_connected
+    assert connector.connection is second
+    # A working connection is checked, not replaced or reported again.
+    assert connector._ensure_connection(running) is True
+    assert kg.statuses == [True, False, True] and len(calls) == 3
+
+
+def test_the_poll_loop_reconnects_and_polls_the_new_connection(monkeypatch):
+    first, second = FakeDatabase(), FakeDatabase(rows=((23.0,),))
+    _connects(monkeypatch, first, psycopg2.OperationalError("refused"), second)
+    kg = FakeKG()
+    connector = PostgreSQLConnector(
+        dbname="factory", kg_connector=kg, update_interval=0.01
+    )
+    connector.reconnect_delay = 0.01
+    prop = _build("postgresql", _identifiers())
+    prop.update_property_value_to_kg = lambda *args: None
+    connector.attach(prop)
+    connector.start()
+    try:
+        _until(lambda: prop.value == 21.5)
+        first.drop()
+        _until(lambda: prop.value == 23.0)
+    finally:
+        connector.stop(no_update_connection_status=True)
+    assert kg.statuses == [True, False, True]
+
+
+def test_reconnection_attempts_back_off(monkeypatch):
+    """While the server cannot be reached, the attempts are spaced from
+    ``reconnect_delay`` seconds, doubled each time up to the maximum."""
+    _connects(monkeypatch, psycopg2.OperationalError("refused"))
+    connector = PostgreSQLConnector(dbname="factory")
+    waits = []
+
+    class Stop:
+        def is_set(self):
+            return len(waits) >= 9
+
+        def wait(self, timeout):
+            waits.append(timeout)
+
+    connector.update_property(Stop())
+    assert waits == [5, 10, 20, 40, 80, 160, 300, 300, 300]
+
+
+def test_a_failed_postgresql_start_writes_only_the_status(monkeypatch):
+    """Follow-up from B2.1b: a connection that cannot connect is stored as
+    not connected, and nothing else of the node is written."""
+    _connects(monkeypatch, psycopg2.OperationalError("refused"))
+    kg = FakeKG()
+    connector = PostgreSQLConnector(dbname="factory", kg_connector=kg)
+    connector.start()
+    assert kg.statuses == [False] and connector.thread is None
+
+
+def _influxdb_client(monkeypatch, reachable=True):
+    client = types.SimpleNamespace(
+        ping=lambda: reachable,
+        close=lambda: None,
+        query_api=lambda: FakeQueryAPI(),
+    )
+    monkeypatch.setattr(connector_influxdb, "InfluxDBClient", lambda **kw: client)
+    return client
+
+
+def test_a_failed_influxdb_start_writes_only_the_status(monkeypatch):
+    _influxdb_client(monkeypatch, reachable=False)
+    kg = FakeKG()
+    connector = InfluxDBConnector(token="only-for-this-test", kg_connector=kg)
+    with pytest.raises(ConnectionError):
+        connector.start()
+    assert kg.statuses == [False] and connector.thread is None
+
+
+def _blocking_property(started, release):
+    """A property whose update waits until ``release`` is set."""
+    prop = types.SimpleNamespace(uri=PROPERTY, connector=None)
+    prop.attach = lambda connector: None
+    prop.cleanup = lambda: None
+
+    def update_value(connector, **kwargs):
+        started.set()
+        release.wait(5)
+
+    prop.update_value = update_value
+    return prop
+
+
+@pytest.mark.parametrize("kind", ["postgresql", "influxdb"])
+def test_stop_returns_promptly(kind, monkeypatch):
+    """BE-52: the polling thread waits on the stop event, so stop() returns
+    at once instead of after the update interval; while a property is still
+    being read, stop() waits at most ``stop_timeout`` seconds."""
+    if kind == "postgresql":
+        _connects(monkeypatch, FakeDatabase())
+        connector = PostgreSQLConnector(dbname="factory", update_interval=30)
+    else:
+        _influxdb_client(monkeypatch)
+        connector = InfluxDBConnector(token="only-for-this-test", update_interval=30)
+    started, release = threading.Event(), threading.Event()
+    connector.attach(_blocking_property(started, release))
+    connector.start()
+    assert started.wait(5)
+    release.set()
+    # The thread now sleeps for the update interval.
+    _until(lambda: connector.observers_lock.acquire(blocking=False))
+    connector.observers_lock.release()
+    thread = connector.thread
+    begin = time.monotonic()
+    connector.stop()
+    assert time.monotonic() - begin < 2
+    thread.join(2)
+    assert not thread.is_alive()
+
+    # A read in progress: stop() gives up waiting after stop_timeout.
+    started.clear()
+    release.clear()
+    connector.stop_timeout = 0.1
+    connector.start()
+    assert started.wait(5)
+    thread = connector.thread
+    begin = time.monotonic()
+    connector.stop()
+    assert time.monotonic() - begin < 2
+    release.set()
+    thread.join(2)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        lambda: InfluxDBConnector(token=None),
+        lambda: PostgreSQLConnector(dbname="factory"),
+    ],
+)
+def test_stop_before_start_does_not_raise(connector):
+    """BE-53: a connector that never started (here: an InfluxDB connection
+    without a token) can be stopped, so deleting it works."""
+    connector = connector()
+    if isinstance(connector, InfluxDBConnector):
+        with pytest.raises(ValueError):
+            connector.start()
+    kg = FakeKG()
+    connector.kg_connector = kg
+    connector.stop(no_update_connection_status=True)
+    assert kg.statuses == []
+    connector.stop()
+    assert kg.statuses == [False]

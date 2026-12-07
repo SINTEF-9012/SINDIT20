@@ -1,5 +1,4 @@
 import threading
-import time
 
 from influxdb_client import InfluxDBClient
 from sindit.connectors.connector import Connector
@@ -72,6 +71,7 @@ class InfluxDBConnector(Connector):
         uri: str = None,
         kg_connector: SINDITKGConnector = None,
         update_interval: int = 30,  # update every 30 seconds
+        stop_timeout: float = 5,
     ):
         super().__init__()
 
@@ -95,6 +95,8 @@ class InfluxDBConnector(Connector):
         self.thread = None
         self._stop_event = threading.Event()
         self.update_interval = update_interval
+        # Seconds ``stop`` waits for the polling thread.
+        self.stop_timeout = stop_timeout
 
     def set_token(self, token):
         """Set the authentication token for the InfluxDB connection.
@@ -115,15 +117,22 @@ class InfluxDBConnector(Connector):
         self.bucket = bucket
 
     def stop(self, **kwargs):
-        """Disconnect from the InfluxDB server."""
-        self.client.close()
-        self.update_connection_status(False)
-
-        # Stop the update thread
-        if self.thread is not None:
-            self._stop_event.set()
-            self.thread.join()
-            self.thread = None
+        """Stop polling and disconnect from the InfluxDB server. Returns
+        within ``stop_timeout`` seconds also while a query runs (the thread
+        ends after it), and works when the connector never started (BE-52,
+        BE-53)."""
+        self._stop_event.set()
+        thread, self.thread = self.thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(self.stop_timeout)
+        client, self.client = self.client, None
+        if client is not None:
+            try:
+                client.close()
+            except Exception as e:
+                logger.debug(f"Connector {self.uri} could not close its client: {e}")
+        if not kwargs.get("no_update_connection_status"):
+            self.update_connection_status(False)
 
         logger.info(f"Connector {self.uri} disconnected from InfluxDB")
 
@@ -161,10 +170,13 @@ class InfluxDBConnector(Connector):
             )
             self.update_connection_status(True)
 
-            # Start the update thread
-            self.thread = threading.Thread(target=self.update_property)
+            # Start the update thread, with its own stop event: a thread
+            # still ending after ``stop`` does not poll on after a new start.
+            self._stop_event = threading.Event()
+            self.thread = threading.Thread(
+                target=self.update_property, args=(self._stop_event,)
+            )
             self.thread.daemon = True
-            self._stop_event.clear()
             self.thread.start()
         else:
             self.update_connection_status(False)
@@ -345,14 +357,18 @@ class InfluxDBConnector(Connector):
         # TODO: Implement this method?
         pass
 
-    def update_property(self):
-        while not self._stop_event.is_set():
+    def update_property(self, stop_event: threading.Event = None):
+        """Poll the attached properties every ``update_interval`` seconds
+        until ``stop_event`` is set (waking at once when it is)."""
+        if stop_event is None:
+            stop_event = self._stop_event
+        while not stop_event.is_set():
             try:
                 logger.debug(f"InfluxDB node {self.uri} updating property")
                 self.notify()
             except Exception as e:
                 logger.error(f"Error updating property: {e}")
-            time.sleep(self.update_interval)
+            stop_event.wait(self.update_interval)
 
 
 class InfluxDBConnectorBuilder(ObjectBuilder):

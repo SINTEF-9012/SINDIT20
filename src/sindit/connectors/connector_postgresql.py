@@ -175,6 +175,8 @@ def select_query(table: str, field: str | list, conditions: dict | None) -> str:
     query = f"SELECT {', '.join(names[:-1])} FROM {names[-1]}"
     if keys:
         query += " WHERE " + " AND ".join(f"{key}=%s" for key in keys)
+    # One row is read (BE-50).
+    query += " LIMIT 1"
     return check_read_query(query, len(keys) if keys else None)
 
 
@@ -206,6 +208,10 @@ class PostgreSQLConnector(Connector):
         uri: str = None,
         kg_connector: SINDITKGConnector = None,
         update_interval: int = 30,  # update every 30 seconds
+        connect_timeout: int = 10,
+        reconnect_delay: float = 5,
+        max_reconnect_delay: float = 300,
+        stop_timeout: float = 5,
     ):
         super().__init__()
 
@@ -225,39 +231,73 @@ class PostgreSQLConnector(Connector):
         self.thread = None
         self._stop_event = threading.Event()
         self.update_interval = update_interval
+        # Seconds: to connect; before the first reconnection attempt after a
+        # lost connection, doubled after each failed one up to the maximum;
+        # that ``stop`` waits for the polling thread.
+        self.connect_timeout = connect_timeout
+        self.reconnect_delay = reconnect_delay
+        self.max_reconnect_delay = max_reconnect_delay
+        self.stop_timeout = stop_timeout
+        # Held while the connection is replaced or closed.
+        self._connection_lock = threading.Lock()
+
+    def _connect(self):
+        """A new connection to the server (``connect_timeout`` seconds at
+        most), in autocommit mode: ``read`` opens its own transactions."""
+        connection = psycopg2.connect(
+            host=self.host,
+            port=self.port,
+            dbname=self.dbname,
+            user=self.user,
+            password=self.password,
+            connect_timeout=self.connect_timeout,
+        )
+        connection.autocommit = True
+        return connection
 
     def start(self, **kwargs):
-        """Instantiate a connection to the PostgreSQL server."""
+        """Instantiate a connection to the PostgreSQL server and start
+        polling. A failed connection is stored as not connected (only the
+        connection's status)."""
         try:
-            self.connection = psycopg2.connect(
-                host=self.host,
-                port=self.port,
-                dbname=self.dbname,
-                user=self.user,
-                password=self.password,
-            )
-            self.connection.autocommit = True
-            logger.info(f"Connector {self.uri} successfully connected to PostgreSQL")
-
-            self.update_connection_status(True)
-            self.thread = threading.Thread(target=self.update_property)
-            self.thread.daemon = True
-            self._stop_event.clear()
-            self.thread.start()
+            connection = self._connect()
         except Exception as e:
-            logger.error(f"Failed to connect to PostgreSQL: {e}")
+            logger.error(f"Connector {self.uri} failed to connect to PostgreSQL: {e}")
             self.update_connection_status(False)
+            return
+        with self._connection_lock:
+            self.connection = connection
+        logger.info(f"Connector {self.uri} successfully connected to PostgreSQL")
+
+        self.update_connection_status(True)
+        # Each polling thread has its own stop event: a thread still ending
+        # after ``stop`` does not poll on when the connector starts again.
+        self._stop_event = threading.Event()
+        self.thread = threading.Thread(
+            target=self.update_property, args=(self._stop_event,)
+        )
+        self.thread.daemon = True
+        self.thread.start()
 
     def stop(self, **kwargs):
-        """Disconnect from the PostgreSQL server."""
-        if self.connection:
-            self.connection.close()
-        self.update_connection_status(False)
-
-        if self.thread is not None:
-            self._stop_event.set()
-            self.thread.join()
-            self.thread = None
+        """Stop polling and disconnect from the PostgreSQL server. Returns
+        within ``stop_timeout`` seconds also while a query runs (the thread
+        ends after it), and works when the connector never started."""
+        self._stop_event.set()
+        thread, self.thread = self.thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(self.stop_timeout)
+        with self._connection_lock:
+            connection, self.connection = self.connection, None
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception as e:
+                logger.debug(
+                    f"Connector {self.uri} could not close its connection: {e}"
+                )
+        if not kwargs.get("no_update_connection_status"):
+            self.update_connection_status(False)
 
         logger.info(f"Connector {self.uri} disconnected from PostgreSQL")
 
@@ -333,14 +373,76 @@ class PostgreSQLConnector(Connector):
                 cursor.execute("DISCARD ALL")
         return columns, rows
 
-    def update_property(self):
-        while not self._stop_event.is_set():
+    def _connection_alive(self) -> bool:
+        """Whether the connection is open and the server answers."""
+        connection = self.connection
+        if connection is None or connection.closed:
+            return False
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+        except psycopg2.Error as e:
+            logger.debug(f"Connector {self.uri} connection check failed: {e}")
+        # psycopg2 marks a connection it lost as closed.
+        return not connection.closed
+
+    def _ensure_connection(self, stop_event: threading.Event) -> bool:
+        """Whether the connector has a working connection, after connecting
+        again if it was lost (BE-51). A lost connection and a new one are
+        stored as the connection's status (only ``isConnected``)."""
+        if self._connection_alive():
+            return True
+        # Under the lock, so the status lands before a ``stop`` returns.
+        with self._connection_lock:
+            if stop_event.is_set():
+                return False
+            lost, self.connection = self.connection, None
+            if self.is_connected:
+                logger.warning(f"Connector {self.uri} lost its PostgreSQL connection")
+                self.update_connection_status(False)
+        if lost is not None:
             try:
-                logger.debug(f"PostgreSQL node {self.uri} updating property")
-                self.notify()
-            except Exception as e:
-                logger.error(f"Error updating property: {e}")
-            threading.Event().wait(self.update_interval)
+                lost.close()
+            except Exception:
+                pass
+        try:
+            connection = self._connect()
+        except Exception as e:
+            logger.error(f"Connector {self.uri} failed to reconnect to PostgreSQL: {e}")
+            return False
+        with self._connection_lock:
+            if stop_event.is_set():
+                # Stopped meanwhile: ``stop`` has closed and reported.
+                connection.close()
+                return False
+            self.connection = connection
+            logger.info(f"Connector {self.uri} reconnected to PostgreSQL")
+            self.update_connection_status(True)
+        return True
+
+    def update_property(self, stop_event: threading.Event = None):
+        """Poll the attached properties every ``update_interval`` seconds
+        until ``stop_event`` is set; while the connection is lost, try to
+        connect again after ``reconnect_delay`` seconds, doubled after each
+        failed attempt up to ``max_reconnect_delay``."""
+        if stop_event is None:
+            stop_event = self._stop_event
+        failures = 0
+        while not stop_event.is_set():
+            wait = self.update_interval
+            if self._ensure_connection(stop_event):
+                failures = 0
+                try:
+                    logger.debug(f"PostgreSQL node {self.uri} updating property")
+                    self.notify()
+                except Exception as e:
+                    logger.error(f"Error updating property: {e}")
+            else:
+                wait = min(
+                    self.reconnect_delay * 2**failures, self.max_reconnect_delay
+                )
+                failures += 1
+            stop_event.wait(wait)
 
 
 class PostgreSQLConnectorBuilder(ObjectBuilder):

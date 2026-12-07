@@ -59,8 +59,8 @@ class PostgreSQLProperty(Property):
             if self.conditions:
                 params = [str(v) for v in self.conditions.values()]
 
-            # Execute the query
-            result = postgresql_connector.query(self.select, params)
+            # Execute the query; one row is fetched (BE-50).
+            result = postgresql_connector.read(self.select, params, limit=1)[1]
 
             if result:
                 result_row = result[0]  # Fetch the first row of the result
