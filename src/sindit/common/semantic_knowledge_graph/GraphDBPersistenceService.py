@@ -8,6 +8,10 @@ from sindit.util.client_api import ClientAPI
 from sindit.util.log import logger
 
 
+class GraphDBQueryError(RuntimeError):
+    """GraphDB answered a query with an HTTP error, or not at all."""
+
+
 class GraphDBPersistenceService(SemanticKGPersistenceService):
     def __init__(
         self,
@@ -107,7 +111,14 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
             retries=5,
             auth=(self.__username, self.__password),
         )
-        # ClientAPI.post may return a requests.Response or a str; normalize to str
+        # ClientAPI.post returns a requests.Response, or None after failed
+        # retries; an HTTP error is not an answer (an empty body would read as
+        # "no results"), so it raises without the body (BE-21).
+        if response is None:
+            raise GraphDBQueryError("GraphDB query got no response")
+        status = getattr(response, "status_code", None)
+        if status is not None and not 200 <= status < 300:
+            raise GraphDBQueryError(f"GraphDB query failed with HTTP {status}")
         try:
             return response.text  # type: ignore[attr-defined]
         except AttributeError:

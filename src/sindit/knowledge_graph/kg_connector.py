@@ -47,6 +47,9 @@ get_uris_by_class_uri_query_file = (
     "knowledge_graph/queries/get_uris_by_class_uri.sparql"
 )
 get_uris_by_classes_query_file = "knowledge_graph/queries/get_uris_by_classes.sparql"
+get_uris_by_classes_after_query_file = (
+    "knowledge_graph/queries/get_uris_by_classes_after.sparql"
+)
 get_class_uri_by_uri_query_file = "knowledge_graph/queries/get_class_uri_by_uri.sparql"
 list_named_graphs_query_file = "knowledge_graph/queries/list_named_graphs.sparql"
 search_unit_query_file = "knowledge_graph/queries/find_unit.sparql"
@@ -590,6 +593,48 @@ class SINDITKGConnector:
         )
         return nodes
 
+    def list_node_uris(
+        self,
+        uri_class_mapping: dict = NodeURIClassMapping,
+        skip: int = 0,
+        limit: int = 10,
+        strict: bool = False,
+        after: str | None = None,
+    ) -> list[str]:
+        """URIs of the nodes of all classes in ``uri_class_mapping``, ordered,
+        one page: OFFSET/LIMIT, or with ``after`` the first ``limit`` URIs
+        after it in string order (``skip`` is then ignored). With ``strict``,
+        an answer that is not a node list (such as an error page from
+        GraphDB) raises ``ValueError`` instead of reading as no nodes."""
+        # Build class VALUES list
+        class_uris = " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
+
+        # Read and fill the multi-class query
+        if after is None:
+            query = self._query(
+                get_uris_by_classes_query_file,
+                class_uris=class_uris,
+                offset=sparql_int(skip),
+                limit=sparql_int(limit),
+            )
+        else:
+            query = self._query(
+                get_uris_by_classes_after_query_file,
+                class_uris=class_uris,
+                after=sparql_literal(after),
+                limit=sparql_int(limit),
+            )
+
+        # Execute and read URIs
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        df = pd.read_csv(StringIO(query_result), sep=",")
+        if strict and "node" not in df.columns:
+            raise ValueError("The knowledge graph did not answer with a node list")
+
+        if df.empty:
+            return []
+        return df["node"].tolist()
+
     def load_all_nodes(
         self,
         uri_class_mapping: dict = NodeURIClassMapping,
@@ -602,25 +647,9 @@ class SINDITKGConnector:
         uri_class_mapping using a single SELECT with OFFSET/LIMIT,
         then hydrate them in one batch with _load_nodes_optimized.
         """
-        # Build class VALUES list
-        class_uris = " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
-
-        # Read and fill the multi-class query
-        query = self._query(
-            get_uris_by_classes_query_file,
-            class_uris=class_uris,
-            offset=sparql_int(skip),
-            limit=sparql_int(limit),
-        )
-
-        # Execute and read URIs
-        query_result = self.__kg_service.graph_query(query, "text/csv")
-        df = pd.read_csv(StringIO(query_result), sep=",")
-
-        if df.empty:
+        node_uris = self.list_node_uris(uri_class_mapping, skip=skip, limit=limit)
+        if not node_uris:
             return []
-
-        node_uris = df["node"].tolist()
 
         # Hydrate in a single roundtrip
         created_individuals = {}
@@ -1067,6 +1096,14 @@ class SINDITKGConnector:
     ) -> list:
         return self.load_all_nodes(
             uri_class_mapping=uri_class_mapping, skip=skip, limit=limit
+        )
+
+    def get_dataspace_node_uris(self, after: str = "", limit: int = 10) -> list[str]:
+        """URIs of the dataspace nodes after ``after`` in string order, one
+        page; an answer that is not a node list raises (``list_node_uris``
+        with ``strict``)."""
+        return self.list_node_uris(
+            DataspaceURIClassMapping, limit=limit, strict=True, after=after
         )
 
     def get_dataspace_node_by_uri(

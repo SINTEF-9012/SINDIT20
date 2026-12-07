@@ -1,3 +1,6 @@
+import contextlib
+import threading
+import time
 from typing import Any, List
 
 from fastapi import Depends, Header, HTTPException, Query
@@ -14,10 +17,16 @@ from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
+    dataspace_lock,
+    forget_dataspace,
+    legacy_callback_candidates,
     load_dataspaces_for_current_graph,
     remove_dataspace_node,
+    start_all_dataspaces,
     update_dataspace_node,
 )
+from sindit.initialize_authentication import workspaceService
+from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.util.log import logger
 
@@ -36,6 +45,93 @@ def _load_dataspaces(
         username=workspace.user.username, kg_connector=workspace.kg
     )
     return workspace
+
+
+# Seconds a callback for a dataspace that does not run waits for the first
+# startup attempt of its workspace (BE-21).
+CALLBACK_STARTUP_WAIT = 20.0
+
+
+class _StartupLoading:
+    """The startup loading of one app lifespan (BE-21): its stop event, its
+    coordinator thread and, per workspace graph, an event set when the
+    workspace's first attempt has ended."""
+
+    def __init__(self):
+        self.stop = threading.Event()
+        self.loader: threading.Thread | None = None
+        self.first_attempts: dict[str, threading.Event] = {}
+
+    def wait_for(self, workspace_uri: str | None, timeout: float) -> None:
+        """Wait (up to ``timeout`` in all) until the first attempt of
+        ``workspace_uri`` (of every workspace when ``None``) has ended."""
+        if workspace_uri is not None:
+            events = [self.first_attempts.get(workspace_uri)]
+        else:
+            events = list(self.first_attempts.values())
+        deadline = time.monotonic() + timeout
+        for event in events:
+            if event is not None:
+                event.wait(max(0.0, deadline - time.monotonic()))
+
+    def waiting(self, workspace_uri: str | None) -> bool:
+        """Whether a first attempt (of ``workspace_uri``, or of any
+        workspace) has not ended yet."""
+        if workspace_uri is not None:
+            event = self.first_attempts.get(workspace_uri)
+            return event is not None and not event.is_set()
+        return any(not e.is_set() for e in self.first_attempts.values())
+
+
+_startup = _StartupLoading()
+
+
+def _start_dataspaces_at_startup() -> None:
+    """Start the dataspace connectors of every stored workspace, so the EDC
+    callback works after a restart before the owner sends a request (BE-21).
+
+    The workspaces are read here; their dataspaces are started in the
+    background (``start_all_dataspaces``: a few workspaces at a time, each
+    bound to its workspace graph and with its owner's vault, tried again
+    while one of its dataspaces does not run), so startup does not wait for
+    GraphDB, the vault or an EDC. A callback that arrives before its
+    workspace's first attempt has ended waits for it. The requests' loading
+    (``_load_dataspaces``) stays as the fallback.
+    """
+    global _startup
+    _startup.stop.set()  # an earlier lifespan's loading, if any
+    _startup = startup = _StartupLoading()
+    workspaces = []
+    try:
+        stored = workspaceService.stored_workspaces()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Dataspaces not started at startup: %s", e)
+        return
+    for username, workspace_uri in stored:
+        try:
+            kg = sindit_kg_connector.for_graph(workspace_uri.strip())
+        except Exception as e:  # noqa: BLE001
+            logger.error("Dataspaces of a stored workspace not started: %s", e)
+            continue
+        workspaces.append((username, kg))
+        startup.first_attempts[kg.get_graph_uri()] = threading.Event()
+    startup.loader = threading.Thread(
+        target=start_all_dataspaces,
+        args=(workspaces,),
+        kwargs={"stop": startup.stop, "first_attempts": startup.first_attempts},
+        name="dataspace-startup",
+        daemon=True,
+    )
+    startup.loader.start()
+    logger.info("Starting the dataspaces of %d workspace(s)", len(workspaces))
+
+
+def _stop_startup_loading() -> None:
+    _startup.stop.set()
+
+
+app.add_event_handler("startup", _start_dataspaces_at_startup)
+app.add_event_handler("shutdown", _stop_startup_loading)
 
 
 class DataspacePublishRequest(BaseModel):
@@ -67,7 +163,7 @@ def _get_dataspace_node_or_404(uri: str, ws: RequestWorkspace) -> DataspaceManag
 
 
 @app.get("/dataspace/types", tags=["Dataspace"])
-async def get_all_dataspace_node_types(
+def get_all_dataspace_node_types(
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> list:
     """
@@ -81,7 +177,7 @@ async def get_all_dataspace_node_types(
 
 
 @app.get("/dataspace", tags=["Dataspace"])
-async def get_all_dataspace_nodes(
+def get_all_dataspace_nodes(
     ws: RequestWorkspace = Depends(_load_dataspaces),
     skip: int = 0,
     limit: int = 10,
@@ -97,7 +193,7 @@ async def get_all_dataspace_nodes(
 
 
 @app.post("/dataspace/management", tags=["Dataspace"])
-async def create_dataspace_management(
+def create_dataspace_management(
     payload: DataspaceManagement,
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
@@ -119,47 +215,49 @@ async def create_dataspace_management(
     ``isActive`` is updated to reflect whether the EDC Management API is
     reachable.
     """
-    try:
-        # Preserve system-managed fields from the existing node (if any).
-        # dataspaceAssets is managed via /dataspace/publish endpoints only.
-        # isActive is managed via /dataspace/test_connection only.
-        existing: DataspaceManagement | None = None
-        if payload.uri:
-            try:
-                existing = ws.kg.get_dataspace_node_by_uri(str(payload.uri))
-            except Exception:
-                existing = None
-        if isinstance(existing, DataspaceManagement):
-            payload.isActive = existing.isActive
-            payload.dataspaceAssets = existing.dataspaceAssets
-        else:
-            payload.isActive = None
-            payload.dataspaceAssets = None
-        # Workspace URI: always the caller's own workspace (BE-04).
-        if payload.sinditWorkspaceUri and (
-            str(payload.sinditWorkspaceUri).strip() != ws.uri
-        ):
-            logger.info(
-                "Ignoring client sinditWorkspaceUri for dataspace %s; "
-                "using the caller's workspace",
-                payload.uri,
-            )
-        payload.sinditWorkspaceUri = ws.uri
-        result = ws.kg.save_node(payload)
-        if result:
-            # Always (re)start the connector; isActive is a system-maintained
-            # status reflecting EDC reachability, not user intent.
-            update_dataspace_node(
-                payload, replace=True, username=ws.user.username, kg_connector=ws.kg
-            )
-        return {"result": result}
-    except Exception as e:
-        logger.error(f"Error creating dataspace management node: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+    # One change of this dataspace at a time (startup retries too, BE-21).
+    with _management_lock(ws, payload):
+        try:
+            # Preserve system-managed fields from the existing node (if any).
+            # dataspaceAssets is managed via /dataspace/publish endpoints only.
+            # isActive is managed via /dataspace/test_connection only.
+            existing: DataspaceManagement | None = None
+            if payload.uri:
+                try:
+                    existing = ws.kg.get_dataspace_node_by_uri(str(payload.uri))
+                except Exception:
+                    existing = None
+            if isinstance(existing, DataspaceManagement):
+                payload.isActive = existing.isActive
+                payload.dataspaceAssets = existing.dataspaceAssets
+            else:
+                payload.isActive = None
+                payload.dataspaceAssets = None
+            # Workspace URI: always the caller's own workspace (BE-04).
+            if payload.sinditWorkspaceUri and (
+                str(payload.sinditWorkspaceUri).strip() != ws.uri
+            ):
+                logger.info(
+                    "Ignoring client sinditWorkspaceUri for dataspace %s; "
+                    "using the caller's workspace",
+                    payload.uri,
+                )
+            payload.sinditWorkspaceUri = ws.uri
+            result = ws.kg.save_node(payload)
+            if result:
+                # Always (re)start the connector; isActive is a system-maintained
+                # status reflecting EDC reachability, not user intent.
+                update_dataspace_node(
+                    payload, replace=True, username=ws.user.username, kg_connector=ws.kg
+                )
+            return {"result": result}
+        except Exception as e:
+            logger.error(f"Error creating dataspace management node: {e}")
+            raise HTTPException(status_code=404, detail=str(e))
 
 
 @app.delete("/dataspace/management", tags=["Dataspace"])
-async def delete_dataspace_management(
+def delete_dataspace_management(
     uri: str,
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
@@ -177,46 +275,54 @@ async def delete_dataspace_management(
     ds_node = _get_dataspace_node_or_404(uri, ws)
     node_uri = str(ds_node.uri)
 
-    # 1) Stop the in-process connector and remove it from the registry.
-    remove_dataspace_node(node_uri, workspace_uri=ws.uri)
+    # Under the dataspace's lock: a start that read the node before it is
+    # deleted cannot install its connector afterwards (BE-21).
+    with dataspace_lock(ws.uri, node_uri):
+        # 1) Stop the in-process connector and remove it from the registry.
+        remove_dataspace_node(node_uri, workspace_uri=ws.uri)
 
-    # 2) Delete the KG node.
-    try:
-        result = ws.kg.delete_node(node_uri)
-    except Exception as e:
-        logger.error(f"Error deleting dataspace node {node_uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        # 2) Delete the KG node.
+        try:
+            result = ws.kg.delete_node(node_uri)
+        except Exception as e:
+            logger.error(f"Error deleting dataspace node {node_uri}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+        forget_dataspace(ws.uri, node_uri)
     return {"result": result}
 
 
 @app.post("/dataspace/test_connection", tags=["Dataspace"])
-async def test_dataspace_connection(
+def test_dataspace_connection(
     uri: str,
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Health-check the EDC Management API and persist the result onto isActive."""
-    node = _get_dataspace_node_or_404(uri, ws)
-    try:
-        connector = dataspace_connectors.get(_connector_key(ws.uri, str(node.uri)))
-        if connector is None:
-            connector = update_dataspace_node(
-                node,
-                replace=False,
-                username=ws.user.username,
-                kg_connector=ws.kg,
-            )
-        if connector is None:
-            return {"healthy": False, "reason": "connector not started"}
-        healthy = connector.client.health_check()
-        connector.update_connection_status(healthy)
-        return {"healthy": healthy}
-    except Exception as e:
-        logger.error(f"Error testing dataspace {uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
+    # The status write saves the whole node: not while another change of
+    # this dataspace (an unpublish, say) is under way (BE-21).
+    with dataspace_lock(ws.uri, uri):
+        node = _get_dataspace_node_or_404(uri, ws)
+        try:
+            connector = dataspace_connectors.get(_connector_key(ws.uri, str(node.uri)))
+            if connector is None:
+                connector = update_dataspace_node(
+                    node,
+                    replace=False,
+                    username=ws.user.username,
+                    kg_connector=ws.kg,
+                )
+            if connector is None:
+                return {"healthy": False, "reason": "connector not started"}
+            healthy = connector.client.health_check()
+            connector.update_connection_status(healthy)
+            return {"healthy": healthy}
+        except Exception as e:
+            logger.error(f"Error testing dataspace {uri}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/dataspace/publish", tags=["Dataspace"])
-async def publish_nodes_to_dataspace(
+def publish_nodes_to_dataspace(
     uri: str,
     payload: DataspacePublishRequest,
     ws: RequestWorkspace = Depends(_load_dataspaces),
@@ -230,114 +336,123 @@ async def publish_nodes_to_dataspace(
     already publishes everything in ``dataspaceAssets``; we avoid
     re-publishing in that case to keep the response time predictable.
     """
-    ds_node = _get_dataspace_node_or_404(uri, ws)
-    try:
-        existing = list(ds_node.dataspaceAssets or [])
-        existing_uris = {
-            str(getattr(item, "uri", item)) for item in existing if item is not None
-        }
-        for node_uri in payload.node_uris:
-            if node_uri not in existing_uris:
-                existing.append(URIRefNode(uri=node_uri))
-                existing_uris.add(node_uri)
-        ds_node.dataspaceAssets = existing
-        ws.kg.save_node(ds_node)
-
-        _key = _connector_key(ws.uri, str(ds_node.uri))
-        connector = dataspace_connectors.get(_key)
-        connector_was_built_now = False
-        if connector is None:
-            connector = update_dataspace_node(
-                ds_node,
-                replace=False,
-                username=ws.user.username,
-                kg_connector=ws.kg,
-            )
-            connector_was_built_now = connector is not None
-
-        published: list[str] = []
-        if connector is not None and not connector_was_built_now:
-            # Existing connector: explicitly publish the requested nodes.
-            # For a freshly built connector update_dataspace_node has
-            # already called connector.sync(ds_node), which iterates
-            # dataspaceAssets and publishes them; doing it again here would
-            # just be a no-op upsert.
+    # One change of this dataspace at a time (startup retries too, BE-21).
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
+    with dataspace_lock(ws.uri, uri):
+        ds_node = _get_dataspace_node_or_404(uri, ws)
+        try:
+            existing = list(ds_node.dataspaceAssets or [])
+            existing_uris = {
+                str(getattr(item, "uri", item)) for item in existing if item is not None
+            }
             for node_uri in payload.node_uris:
-                node = ws.kg.load_node_by_uri(node_uri)
-                if node is None:
-                    logger.warning("Node %s not found, skipping publish", node_uri)
-                    continue
-                connector.publish_node(node)
-                published.append(node_uri)
-        elif connector_was_built_now:
-            published = list(payload.node_uris)
-        return {"requested": payload.node_uris, "published": published}
-    except Exception as e:
-        logger.error(f"Error publishing to dataspace {uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+                if node_uri not in existing_uris:
+                    existing.append(URIRefNode(uri=node_uri))
+                    existing_uris.add(node_uri)
+            ds_node.dataspaceAssets = existing
+            ws.kg.save_node(ds_node)
+
+            _key = _connector_key(ws.uri, str(ds_node.uri))
+            connector = dataspace_connectors.get(_key)
+            connector_was_built_now = False
+            if connector is None:
+                connector = update_dataspace_node(
+                    ds_node,
+                    replace=False,
+                    username=ws.user.username,
+                    kg_connector=ws.kg,
+                )
+                connector_was_built_now = connector is not None
+
+            published: list[str] = []
+            if connector is not None and not connector_was_built_now:
+                # Existing connector: explicitly publish the requested nodes.
+                # For a freshly built connector update_dataspace_node has
+                # already called connector.sync(ds_node), which iterates
+                # dataspaceAssets and publishes them; doing it again here would
+                # just be a no-op upsert.
+                for node_uri in payload.node_uris:
+                    node = ws.kg.load_node_by_uri(node_uri)
+                    if node is None:
+                        logger.warning("Node %s not found, skipping publish", node_uri)
+                        continue
+                    connector.publish_node(node)
+                    published.append(node_uri)
+            elif connector_was_built_now:
+                published = list(payload.node_uris)
+            return {"requested": payload.node_uris, "published": published}
+        except Exception as e:
+            logger.error(f"Error publishing to dataspace {uri}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.delete("/dataspace/publish", tags=["Dataspace"])
-async def unpublish_nodes_from_dataspace(
+def unpublish_nodes_from_dataspace(
     uri: str,
     payload: DataspacePublishRequest,
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Remove nodes from ``dataspaceAssets`` and unpublish from EDC."""
-    ds_node = _get_dataspace_node_or_404(uri, ws)
-    try:
-        remove_set = {str(u) for u in payload.node_uris}
-        ds_node.dataspaceAssets = [
-            item
-            for item in (ds_node.dataspaceAssets or [])
-            if str(getattr(item, "uri", item)) not in remove_set
-        ]
-        ws.kg.save_node(ds_node)
+    # One change of this dataspace at a time (startup retries too, BE-21).
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
+    with dataspace_lock(ws.uri, uri):
+        ds_node = _get_dataspace_node_or_404(uri, ws)
+        try:
+            remove_set = {str(u) for u in payload.node_uris}
+            ds_node.dataspaceAssets = [
+                item
+                for item in (ds_node.dataspaceAssets or [])
+                if str(getattr(item, "uri", item)) not in remove_set
+            ]
+            ws.kg.save_node(ds_node)
 
-        _key = _connector_key(ws.uri, str(ds_node.uri))
-        connector = dataspace_connectors.get(_key)
-        unpublished: list[str] = []
-        if connector is not None:
-            for node_uri in payload.node_uris:
-                if connector.unpublish_node(node_uri):
-                    unpublished.append(node_uri)
-        return {"requested": payload.node_uris, "unpublished": unpublished}
-    except Exception as e:
-        logger.error(f"Error unpublishing from dataspace {uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+            _key = _connector_key(ws.uri, str(ds_node.uri))
+            connector = dataspace_connectors.get(_key)
+            unpublished: list[str] = []
+            if connector is not None:
+                for node_uri in payload.node_uris:
+                    if connector.unpublish_node(node_uri):
+                        unpublished.append(node_uri)
+            return {"requested": payload.node_uris, "unpublished": unpublished}
+        except Exception as e:
+            logger.error(f"Error unpublishing from dataspace {uri}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/dataspace/sync", tags=["Dataspace"])
-async def sync_dataspace(
+def sync_dataspace(
     uri: str,
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Reconcile the EDC catalog with this dataspace's ``dataspaceAssets``."""
-    ds_node = _get_dataspace_node_or_404(uri, ws)
-    try:
-        _key = _connector_key(ws.uri, str(ds_node.uri))
-        connector = dataspace_connectors.get(_key)
-        if connector is None:
-            connector = update_dataspace_node(
-                ds_node,
-                replace=False,
-                username=ws.user.username,
-                kg_connector=ws.kg,
-            )
-        if connector is None:
-            raise HTTPException(
-                status_code=400, detail="Dataspace connector is not active"
-            )
-        return connector.sync(ds_node)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error syncing dataspace {uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    # One change of this dataspace at a time (startup retries too, BE-21).
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
+    with dataspace_lock(ws.uri, uri):
+        ds_node = _get_dataspace_node_or_404(uri, ws)
+        try:
+            _key = _connector_key(ws.uri, str(ds_node.uri))
+            connector = dataspace_connectors.get(_key)
+            if connector is None:
+                connector = update_dataspace_node(
+                    ds_node,
+                    replace=False,
+                    username=ws.user.username,
+                    kg_connector=ws.kg,
+                )
+            if connector is None:
+                raise HTTPException(
+                    status_code=400, detail="Dataspace connector is not active"
+                )
+            return connector.sync(ds_node)
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error syncing dataspace {uri}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/dataspace/catalog", tags=["Dataspace"])
-async def get_dataspace_catalog(
+def get_dataspace_catalog(
     uri: str,
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> list:
@@ -372,7 +487,7 @@ async def get_dataspace_catalog(
 
 
 @app.get("/dataspace/node", tags=["Dataspace"])
-async def dataspace_node_callback(
+def dataspace_node_callback(
     dataspace_uri: str,
     node_uri: str,
     depth: int = Query(
@@ -400,22 +515,23 @@ async def dataspace_node_callback(
 
     ``workspace_uri`` is required for reliable multi-workspace disambiguation:
     X-Api-Key is user-defined and therefore not guaranteed to be unique across
-    workspaces, so it cannot be used as the sole lookup key.
+    workspaces. Without it (older offers), a dataspace URI that several
+    workspaces run is resolved by the key, and gets 404 if the key does not
+    single one out. A callback that arrives while the backend is still
+    starting its workspace's dataspaces waits for that (BE-21).
     """
-    if workspace_uri:
-        key = _connector_key(workspace_uri, dataspace_uri)
-        connector = dataspace_connectors.get(key)
-    else:
-        # No workspace supplied — fall back to scanning by dataspace URI.
-        # Works for single-workspace deployments and is kept for compatibility.
-        connector = next(
-            (
-                c
-                for k, c in dataspace_connectors.items()
-                if k.endswith(f"::{dataspace_uri}")
-            ),
-            None,
-        )
+    workspace_uri = workspace_uri or None
+    # Not running yet, or named without a workspace (another workspace still
+    # starting may run the same dataspace URI): wait for the startup's first
+    # attempt (BE-21), and answer 503 if it has not ended.
+    if workspace_uri is None or not dataspace_connectors.get(
+        _connector_key(workspace_uri, dataspace_uri)
+    ):
+        if _startup.waiting(workspace_uri):
+            _startup.wait_for(workspace_uri, CALLBACK_STARTUP_WAIT)
+            if _startup.waiting(workspace_uri):
+                raise _starting()
+    connector = _callback_connector(dataspace_uri, workspace_uri, x_api_key)
     if connector is None:
         raise HTTPException(
             status_code=404,
@@ -446,6 +562,46 @@ async def dataspace_node_callback(
     if node is None:
         raise not_found
     return node
+
+
+def _management_lock(ws: RequestWorkspace, payload: DataspaceManagement):
+    """The lock of the dataspace a management request saves (none for a node
+    without a URI yet: no other change can refer to it)."""
+    if not payload.uri:
+        return contextlib.nullcontext()
+    return dataspace_lock(ws.uri, str(payload.uri))
+
+
+def _starting() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail="Dataspaces are still starting; try again",
+        headers={"Retry-After": "30"},
+    )
+
+
+def _callback_connector(dataspace_uri: str, workspace_uri: str | None, key: str | None):
+    """The running connector a callback is for. Without ``workspace_uri``
+    (older offers), the dataspace URI alone; if several workspaces run a
+    dataspace with that URI, only the one whose callback key is ``key`` is
+    chosen, and none if that is not exactly one: registration order never
+    decides. While a workspace may have that dataspace without running it
+    (not listed, or not started), it raises 503 instead (BE-21)."""
+    if workspace_uri:
+        return dataspace_connectors.get(_connector_key(workspace_uri, dataspace_uri))
+    matches = legacy_callback_candidates(dataspace_uri)
+    if matches is None:
+        raise _starting()
+    if len(matches) <= 1:
+        return matches[0] if matches else None
+    keyed = []
+    for connector in matches:
+        try:
+            if connector.validate_callback_key(key):
+                keyed.append(connector)
+        except ValueError:
+            continue
+    return keyed[0] if len(keyed) == 1 else None
 
 
 # Loading a node that is not in the graph raises one of these (the RDF model
