@@ -51,19 +51,24 @@ class PostgreSQLProperty(Property):
                 fields_str = self.field  # Single field
 
             query = f"SELECT {fields_str} FROM {self.table}"
+            params = None
 
-            # Adding conditions to the query if they exist
+            # Adding conditions to the query if they exist. Their values are
+            # data: bound as parameters (compared as text, as before), so
+            # any text works and none adds to the statement.
             if self.conditions:
+                query = query.replace("%", "%%")
                 condition_str = " AND ".join(
-                    [f"{k}='{v}'" for k, v in self.conditions.items()]
+                    [f"{str(k).replace('%', '%%')}=%s" for k in self.conditions]
                 )
                 query += f" WHERE {condition_str}"
+                params = [str(v) for v in self.conditions.values()]
 
             # query += " ORDER BY id DESC LIMIT 1;"
             # Assuming 'id' or primary key exists to get the latest entry
 
             # Execute the query
-            result = postgresql_connector.query(query)
+            result = postgresql_connector.query(query, params)
 
             if result:
                 result_row = result[0]  # Fetch the first row of the result

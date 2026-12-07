@@ -40,7 +40,7 @@ CONNECTION = EX + "postgresql-connection"
 PROPERTY = EX + "temperature"
 QUERY = "SELECT temperature FROM readings ORDER BY ts DESC LIMIT 1"
 # What the connector sends before and after a query.
-BEFORE = ["BEGIN READ ONLY", "SET LOCAL standard_conforming_strings = on"]
+BEFORE = ["BEGIN READ ONLY"]
 AFTER = ["ROLLBACK", "DISCARD ALL"]
 CONTROL = (*BEFORE, *AFTER)
 
@@ -54,8 +54,8 @@ class FakeCursor:
         self.db = db
         self.description = None
 
-    def execute(self, query):
-        self.db.executed.append(query)
+    def execute(self, query, params=None):
+        self.db.executed.append(query if params is None else (query, params))
         if query in CONTROL or self.db.columns is None:
             self.description = None
             return
@@ -91,6 +91,11 @@ class FakeDatabase:
         self.rows = rows
         self.failure = failure
         self.executed = []
+        self.standard_conforming_strings = "on"
+
+    def get_parameter_status(self, name):
+        assert name == "standard_conforming_strings"
+        return self.standard_conforming_strings
 
     def cursor(self):
         return FakeCursor(self)
@@ -221,7 +226,7 @@ def test_a_refused_or_failing_query_resets_the_session(db, message, caplog):
 
     assert value is None
     assert message in caplog.text
-    assert db.executed[:2] == BEFORE
+    assert db.executed[:1] == BEFORE
     assert db.executed[-2:] == AFTER
 
 
@@ -291,8 +296,9 @@ def test_a_property_with_several_statements_is_not_built_and_logged(caplog):
 
 
 def test_identifier_conditions_cannot_add_a_statement(caplog):
-    """The identifier path's query is checked too: a condition value cannot
-    end the read-only transaction (selectors are parameterised in B3.7b)."""
+    """The identifier path's query is checked too: a table, field or
+    condition name cannot end the read-only transaction (names are quoted
+    in B3.7b; values are bound)."""
     db = FakeDatabase()
     prop = _build(
         "postgresql",
@@ -300,7 +306,7 @@ def test_identifier_conditions_cannot_add_a_statement(caplog):
             propertyIdentifiers={
                 "table": "t",
                 "field": "f",
-                "conditions": {"k": "x'; COMMIT; DELETE FROM t; --"},
+                "conditions": {"k=k; COMMIT; DELETE FROM t; --": "x"},
             }
         ),
     )
@@ -310,6 +316,54 @@ def test_identifier_conditions_cannot_add_a_statement(caplog):
 
     assert db.executed == []
     assert "one statement" in caplog.text
+
+
+def test_condition_values_are_bound_as_data():
+    """A condition value is data: a backslash, a quote or a ``;`` in it is
+    sent as a parameter, not as SQL (round 3, finding 9)."""
+    db = FakeDatabase()
+    value = "C:\\data\\o'brien; x"
+    prop = _build(
+        "postgresql",
+        _database_property(
+            propertyIdentifiers={
+                "table": "t",
+                "field": "f",
+                "conditions": {"path": value, "n": 5},
+            }
+        ),
+    )
+
+    assert _polled(prop, _postgresql(db)) == 21.5
+    assert db.executed == [
+        *BEFORE,
+        ("SELECT f FROM t WHERE path=%s AND n=%s", [value, "5"]),
+        *AFTER,
+    ]
+
+
+def test_identifier_fields_with_the_same_label_are_kept():
+    """Configured fields are the value's keys, not the result labels: ``id``
+    and ``t.id`` both answer as ``id`` (round 3, finding 10)."""
+    db = FakeDatabase(columns=("id", "id"), rows=((1, 2),))
+    prop = _build(
+        "postgresql",
+        _database_property(propertyIdentifiers={"table": "t", "field": ["id", "t.id"]}),
+    )
+
+    assert _polled(prop, _postgresql(db)) == {"id": 1, "t.id": 2}
+
+
+def test_a_server_without_standard_conforming_strings_is_refused(caplog):
+    db = FakeDatabase()
+    db.standard_conforming_strings = "off"
+    prop = _build("postgresql", _database_property(query=QUERY))
+
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        assert _polled(prop, _postgresql(db)) is None
+
+    assert db.executed == []
+    assert "standard_conforming_strings" in caplog.text
 
 
 def test_neither_query_nor_identifiers_is_not_built_and_logged(caplog):

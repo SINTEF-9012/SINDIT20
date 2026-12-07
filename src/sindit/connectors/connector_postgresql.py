@@ -19,7 +19,7 @@ def check_read_query(query_str: str) -> str:
     second statement could end the read-only transaction the query runs in.
     The text outside string literals, quoted identifiers and comments may
     hold no ``;`` other than at the end. To lex as PostgreSQL does with
-    ``standard_conforming_strings`` on (set for each query), backslashes
+    ``standard_conforming_strings`` on (required), backslashes
     are refused outside comments and quoted identifiers (in an ``E''``
     literal they would escape a quote), and so is ``$`` outside literals,
     identifiers and comments (dollar quoting).
@@ -168,17 +168,18 @@ class PostgreSQLConnector(Connector):
 
         logger.info(f"Connector {self.uri} disconnected from PostgreSQL")
 
-    def query(self, query_str):
+    def query(self, query_str, params=None):
         """Execute a read query on the PostgreSQL database (``read``).
 
         Args:
             query_str (str): The SQL query to execute.
+            params (list, optional): Values bound to its ``%s`` placeholders.
 
         Returns:
             list: Query result as a list of rows.
 
         """
-        return self.read(query_str)[1]
+        return self.read(query_str, params)[1]
 
     def query_first_row(self, query_str):
         """Run a property's own SQL query (X-02) and fetch its first row
@@ -188,15 +189,23 @@ class PostgreSQLConnector(Connector):
             tuple: The column names and the first row (None without rows).
         """
         columns, rows = self.read(query_str, limit=1)
+        # The column names become the keys of the property's value.
+        if len(set(columns)) != len(columns):
+            raise ValueError(
+                "The query returns several columns with the same name; "
+                "give them distinct names with AS"
+            )
         return columns, (rows[0] if rows else None)
 
-    def read(self, query_str, limit: int | None = None):
+    def read(self, query_str, params=None, limit: int | None = None):
         """Run one read query and fetch its rows (``limit``: at most that
-        many).
+        many). ``params`` are bound to its ``%s`` placeholders by psycopg2.
 
-        The query must pass ``check_read_query``. It runs in a read-only
-        transaction (with ``standard_conforming_strings`` on, as the check
-        assumes) that is rolled back, and the session is reset afterwards
+        The query (before ``params`` are bound) must pass
+        ``check_read_query``, and the session must have
+        ``standard_conforming_strings`` on (PostgreSQL's default), as the
+        check and psycopg2's quoting of ``params`` assume. It runs in a
+        read-only transaction that is rolled back, and the session is reset afterwards
         (``DISCARD ALL``), whatever the query did: settings, session locks
         or temporary state do not reach the next query. The database
         account's grants still decide what the query may read and call.
@@ -205,26 +214,22 @@ class PostgreSQLConnector(Connector):
             tuple: The column names and the rows.
 
         Raises:
-            ValueError: if the query is not a single read query, returns no
-                result set or several columns with the same name.
+            ValueError: if the query is not a single read query or returns
+                no result set.
         """
         if not self.connection:
             raise ConnectionError("PostgreSQL connection is not active.")
         check_read_query(query_str)
+        if self.connection.get_parameter_status("standard_conforming_strings") != "on":
+            raise ValueError("standard_conforming_strings is off on the server")
 
         try:
             with self.connection.cursor() as cursor:
                 cursor.execute("BEGIN READ ONLY")
-                cursor.execute("SET LOCAL standard_conforming_strings = on")
-                cursor.execute(query_str)
+                cursor.execute(query_str, params)
                 if cursor.description is None:
                     raise ValueError("The query returns no rows: not a read query")
                 columns = [column[0] for column in cursor.description]
-                if len(set(columns)) != len(columns):
-                    raise ValueError(
-                        "The query returns several columns with the same name; "
-                        "give them distinct names with AS"
-                    )
                 if limit is None:
                     rows = cursor.fetchall()
                 else:
