@@ -20,7 +20,8 @@ from sindit.connectors.setup_connectors import (
     update_property_node,
 )
 from sindit.dataspace.setup_dataspace import (
-    unpublish_node_from_all_active_dataspaces,
+    dataspaces_listing_node,
+    unpublish_node_from_dataspaces,
 )
 
 from sindit.knowledge_graph.graph_model import (
@@ -186,6 +187,14 @@ async def delete_node(
     """
     try:
         node = workspace.kg.load_node_by_uri(node_uri)
+        # The caller's dataspaces that publish it (BE-14), read before the
+        # delete removes it from their lists; if that read fails, nothing is
+        # deleted.
+        publishing = (
+            dataspaces_listing_node(node_uri, kg_connector=workspace.kg)
+            if isinstance(node, (AbstractAsset, AbstractAssetProperty))
+            else []
+        )
 
         result = workspace.kg.delete_node(node_uri)
 
@@ -201,9 +210,10 @@ async def delete_node(
             elif isinstance(node, AIModelDeployment):
                 remove_deployment_invoker(node_uri, kg_connector=workspace.kg)
 
-            # Best-effort unpublish from any active dataspace.
-            if isinstance(node, (AbstractAsset, AbstractAssetProperty)):
-                unpublish_node_from_all_active_dataspaces(node_uri)
+            # Best-effort unpublish through those dataspaces only.
+            unpublish_node_from_dataspaces(
+                node_uri, publishing, workspace_uri=workspace.uri
+            )
 
         return {"result": result}
     except Exception as e:

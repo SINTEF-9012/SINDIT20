@@ -36,6 +36,10 @@ from rdflib import Dataset
 import sindit.dataspace.connector_dataspace as connector_dataspace
 import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.dataspace.edc_client import EDCManagementClient, EDCManagementClientError
+from sindit.dataspace.edc_mapping import (
+    contract_definition_id_for,
+    sindit_uri_to_edc_asset_id,
+)
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.graph_model import AbstractAsset, AbstractAssetProperty
@@ -89,14 +93,17 @@ class InMemoryKGService:
 class FakeEDC:
     """In-memory EDC Management API shared by every connector. ``keys`` has
     the management key of every client built, ``health_checks`` counts calls
-    to the EDC's health endpoint."""
+    to the EDC's health endpoint, ``deleted_at`` has ``(endpoint, id)`` of
+    every delete."""
 
     assets: dict = {}
     deleted: list = []
+    deleted_at: list = []
     keys: list = []
     health_checks: list = []
 
     def __init__(self, endpoint=None, auth_type=None, auth_key=None, **_):
+        self.endpoint = endpoint
         FakeEDC.keys.append(auth_key)
 
     def health_check(self):
@@ -118,10 +125,12 @@ class FakeEDC:
 
     def delete_contract_definition(self, cd_id):
         FakeEDC.deleted.append(cd_id)
+        FakeEDC.deleted_at.append((self.endpoint, cd_id))
         return True
 
     def delete_asset(self, asset_id):
         FakeEDC.deleted.append(asset_id)
+        FakeEDC.deleted_at.append((self.endpoint, asset_id))
         return FakeEDC.assets.pop(asset_id, None) is not None
 
 
@@ -226,6 +235,7 @@ def fresh(api):
         api.loaded.clear()
         FakeEDC.assets.clear()
         FakeEDC.deleted.clear()
+        FakeEDC.deleted_at.clear()
         FakeEDC.keys.clear()
         FakeEDC.health_checks.clear()
         api.app.dependency_overrides.clear()
@@ -859,3 +869,103 @@ def test_connection_route_does_not_report_starting_without_its_secret(
     assert response.status_code == 200, response.text
     assert response.json() == {"result": True}
     assert not registered
+
+
+# ------------------------------------------------------------------- BE-14
+
+
+def _delete_node(api, user, node_uri):
+    response = api.client.delete(
+        "/kg/node", params={"node_uri": node_uri}, headers=_auth(api, user)
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"result": True}
+
+
+@pytest.mark.parametrize(
+    "alice_dataspace",
+    [EX + "alice-dataspace", EX + "bob-dataspace"],
+    ids=["own-dataspace-uri", "same-dataspace-uri"],
+)
+def test_deleting_a_node_leaves_another_workspaces_offer_alone(fresh, alice_dataspace):
+    """Alice deletes a node with the URI of an asset Bob published: Bob's
+    offer stays in the EDC (before: every running dataspace connector of
+    every workspace unpublished it)."""
+    api = fresh
+    for user in USERS:
+        _in_graph(api, api.workspaces[user]).save_node(
+            AbstractAsset(uri=PUBLISHED, label=f"{user}'s")
+        )
+    _create_dataspace(api, "alice", alice_dataspace)
+    _create_dataspace(api, "bob", EX + "bob-dataspace")
+    _publish(api, "bob", EX + "bob-dataspace", [PUBLISHED])
+    offers = dict(FakeEDC.assets)
+    assert offers
+    FakeEDC.deleted.clear()
+
+    _delete_node(api, "alice", PUBLISHED)
+
+    assert FakeEDC.deleted == []
+    assert FakeEDC.assets == offers
+
+
+def test_deleting_a_published_node_unpublishes_it_once(published):
+    """The node is unpublished through the caller's dataspace that lists it,
+    and not through her other dataspaces."""
+    api = published
+    _create_dataspace(api, "alice", EX + "alice-other-dataspace")
+    asset_id = sindit_uri_to_edc_asset_id(PUBLISHED)
+    assert asset_id in FakeEDC.assets
+    FakeEDC.deleted.clear()
+
+    _delete_node(api, "alice", PUBLISHED)
+
+    assert asset_id not in FakeEDC.assets
+    assert FakeEDC.deleted == [contract_definition_id_for(asset_id), asset_id]
+
+
+def test_deleting_a_node_unpublishes_it_from_the_callers_edc_only(fresh):
+    """Both workspaces publish the same node URI in a dataspace with the same
+    URI, on their own EDC: Alice's delete reaches her EDC only."""
+    api = fresh
+    dataspace_uri = EX + "dataspace"
+    endpoints = {user: f"http://edc-{user}.invalid/management" for user in USERS}
+    for user in USERS:
+        _in_graph(api, api.workspaces[user]).save_node(
+            AbstractAsset(uri=PUBLISHED, label=f"{user}'s")
+        )
+        _create_dataspace(api, user, dataspace_uri, endpoint=endpoints[user])
+        _publish(api, user, dataspace_uri, [PUBLISHED])
+    FakeEDC.deleted_at.clear()
+
+    _delete_node(api, "alice", PUBLISHED)
+
+    asset_id = sindit_uri_to_edc_asset_id(PUBLISHED)
+    assert FakeEDC.deleted_at == [
+        (endpoints["alice"], contract_definition_id_for(asset_id)),
+        (endpoints["alice"], asset_id),
+    ]
+
+
+def test_a_failed_dataspace_read_deletes_nothing(published, monkeypatch):
+    """If the caller's dataspaces cannot be read, the node and its place in
+    the published list stay, and nothing is unpublished, so the delete can be
+    retried."""
+    api = published
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("knowledge graph unavailable")
+
+    monkeypatch.setattr(SINDITKGConnector, "get_dataspace_node_by_uri", unavailable)
+    FakeEDC.deleted.clear()
+    response = api.client.delete(
+        "/kg/node", params={"node_uri": PUBLISHED}, headers=_auth(api, "alice")
+    )
+    monkeypatch.undo()
+
+    assert response.status_code == 404
+    assert FakeEDC.deleted == []
+    kg = _in_graph(api, api.workspaces["alice"])
+    assert kg.load_node_by_uri(PUBLISHED) is not None
+    listed = kg.get_dataspace_node_by_uri(api.dataspace_uri).dataspaceAssets
+    assert PUBLISHED in {str(getattr(a, "uri", a)) for a in listed}

@@ -3,9 +3,10 @@
 Mirrors the shape of :mod:`sindit.connectors.setup_connectors` but only
 handles ``DataspaceManagement`` KG nodes. Publishing of individual SINDIT
 nodes is driven explicitly by the ``/dataspace/publish`` API and reconciled
-by ``/dataspace/sync``; only :func:`unpublish_node_from_all_active_dataspaces`
-is hooked into ``api/kg_endpoints.py`` (on DELETE) to avoid leaving dangling
-EDC assets when their backing SINDIT node is removed.
+by ``/dataspace/sync``; only :func:`dataspaces_listing_node` and
+:func:`unpublish_node_from_dataspaces` are hooked into ``api/kg_endpoints.py``
+(on DELETE) to avoid leaving dangling EDC assets when their backing SINDIT
+node is removed.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from sindit.initialize_vault import (
     resolve_user_secret,
 )
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import logger
 
 # Active dataspace connectors keyed by ``"<workspace_uri>::<node_uri>"``.
@@ -264,22 +265,57 @@ def load_dataspaces_for_current_graph(
 # ----------------------------------------------------------------- KG hook API
 
 
-def unpublish_node_from_all_active_dataspaces(node_uri: str) -> None:
-    """Best-effort unpublish across every known dataspace connector.
+def dataspaces_listing_node(
+    node_uri: str, *, kg_connector: SINDITKGConnector
+) -> list[str]:
+    """URIs of the running dataspaces of ``kg_connector``'s workspace whose
+    published list (``dataspaceAssets``) contains ``node_uri``.
 
-    We don't filter by ``dataspaceAssets`` here because the node may already
-    have been deleted from the KG; we just attempt to remove the corresponding
-    EDC asset id from each known connector.
+    Read before the node is deleted: deleting it also removes it from those
+    lists. Only running dataspaces are read (none, usually, so nothing is
+    read); one that is no longer stored is left out. Any other read failure
+    raises, so the caller can leave the node in place and the lists intact.
     """
-    if not node_uri:
-        return
-    for connector in list(dataspace_connectors.values()):
+    workspace_uri = kg_connector.get_graph_uri()
+    with _lock:
+        running = [
+            c.uri
+            for key, c in dataspace_connectors.items()
+            if key == _connector_key(workspace_uri, c.uri)
+        ]
+    listing = []
+    for dataspace_uri in running:
+        try:
+            node = kg_connector.get_dataspace_node_by_uri(dataspace_uri)
+        except NodeNotFound:
+            continue
+        if not isinstance(node, DataspaceManagement):
+            continue
+        assets = getattr(node, "dataspaceAssets", None) or []
+        if str(node_uri) in {str(getattr(a, "uri", a)) for a in assets}:
+            listing.append(dataspace_uri)
+    return listing
+
+
+def unpublish_node_from_dataspaces(
+    node_uri: str, dataspace_uris: list[str], *, workspace_uri: str
+) -> None:
+    """Best-effort unpublish of ``node_uri`` through the running connectors of
+    ``dataspace_uris`` in ``workspace_uri`` only (BE-14), as listed by
+    :func:`dataspaces_listing_node` before the node was deleted."""
+    for dataspace_uri in dataspace_uris:
+        with _lock:
+            connector = dataspace_connectors.get(
+                _connector_key(workspace_uri, dataspace_uri)
+            )
+        if connector is None:
+            continue
         try:
             connector.unpublish_node(str(node_uri))
         except Exception as e:  # noqa: BLE001
             logger.error(
                 "Failed to unpublish node %s from dataspace %s: %s",
                 node_uri,
-                connector.uri,
+                dataspace_uri,
                 e,
             )
