@@ -1015,3 +1015,48 @@ def test_stop_before_start_does_not_raise(connector):
     assert kg.statuses == []
     connector.stop()
     assert kg.statuses == [False]
+
+
+def test_a_stopped_thread_does_not_poll_after_a_late_reconnect(monkeypatch):
+    """Round 2 finding 10: a polling thread stopped while it reconnects (the
+    connect blocked past ``stop_timeout``) neither polls through the next
+    thread's connection nor keeps the connection it got."""
+    first, late, replacement = FakeDatabase(), FakeDatabase(), FakeDatabase()
+    connecting, release = threading.Event(), threading.Event()
+    answers = [first, None, replacement]
+
+    def connect(**kwargs):
+        answer = answers.pop(0)
+        if answer is None:
+            connecting.set()
+            release.wait(5)
+            return late
+        return answer
+
+    monkeypatch.setattr(connector_postgresql.psycopg2, "connect", connect)
+    connector, prop = _polling(FakeKG())
+    connector.stop_timeout = 0.1
+    connector.start()
+    _until(lambda: prop.value == 21.5)
+    old = connector.thread
+    first.drop()
+    assert connecting.wait(5)
+    connector.stop(no_update_connection_status=True)
+    connector.start()
+    assert connector.connection is replacement
+    notifiers = []
+    notify = connector.notify
+
+    def recording_notify(**kwargs):
+        notifiers.append(threading.current_thread())
+        notify(**kwargs)
+
+    connector.notify = recording_notify
+    release.set()
+    old.join(5)
+    try:
+        assert not old.is_alive() and late.closed
+        assert old not in notifiers and late.executed == []
+        assert connector.connection is replacement
+    finally:
+        connector.stop(no_update_connection_status=True)

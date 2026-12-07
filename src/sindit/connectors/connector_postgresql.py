@@ -491,6 +491,10 @@ class PostgreSQLConnector(Connector):
                     wait = delay
                     delay = min(delay * 2, self.max_reconnect_delay)
                 else:
+                    if stop_event.is_set():
+                        # Stopped while it checked or connected: a new
+                        # thread may poll already.
+                        break
                     delay = self.reconnect_delay
                     wait = self.update_interval
                     try:
