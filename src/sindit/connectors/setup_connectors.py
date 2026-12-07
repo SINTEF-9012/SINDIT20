@@ -246,8 +246,10 @@ def create_property(
 
             if connection_node is not None:
                 if connection_uri not in connections:
+                    # Started with the same workspace: its status writes
+                    # and failure saves go there too.
                     connection = update_connection_node(
-                        connection_node, username=username
+                        connection_node, username=username, kg_connector=kg
                     )
                 else:
                     connection = connections[connection_uri]
@@ -265,7 +267,15 @@ def create_property(
 
 
 # TODO: Add support for other types of connections here
-def create_connector(node: Connection, username: str | None = None) -> Connector:
+def create_connector(
+    node: Connection,
+    username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
+) -> Connector:
+    """Build the runtime connector for ``node``. ``kg_connector`` is the
+    connector bound to the node's workspace (see ``update_property_node``),
+    used for its status writes; without it the shared connector is used."""
+    kg = kg_connector if kg_connector is not None else sindit_kg_connector
     password = None
     token = None
     connector: Connector = None
@@ -288,7 +298,7 @@ def create_connector(node: Connection, username: str | None = None) -> Connector
             username=node.username,
             password=password,
             uri=node_uri,
-            kg_connector=sindit_kg_connector,
+            kg_connector=kg,
             token=token,
             configuration=node.configuration,
         )
@@ -319,6 +329,7 @@ def update_connection_node(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> Connector:
     """
     Update or create a connection node.
@@ -327,6 +338,10 @@ def update_connection_node(
         node: The connection node to update
         replace: If True, stop and replace existing connection
         async_start: If True, start the connector in a background thread
+        kg_connector: The KG connector bound to the node's workspace. A new
+            connector writes its status through it, and a failed start saves
+            the node there. Without it, the shared connector is used (callers
+            not migrated yet, B2.1).
 
     Returns:
         The connector instance (may not be started yet if async_start=True),
@@ -338,6 +353,7 @@ def update_connection_node(
             holds its secrets) is missing.
     """
     require_vault_owner(username)
+    kg = kg_connector if kg_connector is not None else sindit_kg_connector
     try:
         node_uri = str(node.uri)
 
@@ -352,7 +368,7 @@ def update_connection_node(
                     _start_connector_sync(connector, node)
             return connector
 
-        connector = create_connector(node, username=username)
+        connector = create_connector(node, username=username, kg_connector=kg)
         if connector is not None:
             if node_uri in connections:
                 old_connector = connections[node_uri]
@@ -386,7 +402,7 @@ def update_connection_node(
         # Change the isConnected property to False
         if node is not None:
             node.isConnected = False
-            sindit_kg_connector.save_node(node)
+            kg.save_node(node)
 
     return None
 
@@ -406,7 +422,14 @@ def _start_connector_sync(connector: Connector, node: Connection):
     except Exception as e:
         logger.error(f"Error starting connector {connector.uri}: {e}")
         node.isConnected = False
-        sindit_kg_connector.save_node(node)
+        _connector_kg(connector).save_node(node)
+
+
+def _connector_kg(connector: Connector) -> SINDITKGConnector:
+    """The KG connector of the workspace ``connector`` was created for (the
+    shared one for connectors built without it)."""
+    kg = getattr(connector, "kg_connector", None)
+    return kg if kg is not None else sindit_kg_connector
 
 
 def _start_connector_async(connector: Connector, node: Connection):
@@ -440,7 +463,7 @@ def _start_connector_async(connector: Connector, node: Connection):
             )
             try:
                 node.isConnected = False
-                sindit_kg_connector.save_node(node)
+                _connector_kg(connector).save_node(node)
             except Exception:
                 pass
         finally:

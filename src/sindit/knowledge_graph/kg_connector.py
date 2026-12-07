@@ -100,7 +100,7 @@ class SINDITKGConnector:
             # A worker holding this connector must keep writing to the
             # workspace it was created for (BE-01).
             raise RuntimeError(
-                f"This KG connector is bound to {self.__graph_uri}; use "
+                "This KG connector is bound to one workspace graph; use "
                 "for_graph() for another graph."
             )
         try:

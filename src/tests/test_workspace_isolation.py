@@ -16,7 +16,8 @@ Now the login dependency also gives a request-scoped ``RequestWorkspace``
 whose ``kg`` is bound to the caller's graph (``SINDITKGConnector.for_graph``),
 ``GET /kg/node`` reads through it, and a property created by
 ``POST /kg/streaming_property`` keeps the bound connector of the request that
-created it. The other routes and workers still use the shared connector until
+created it, as does a connection it starts (status writes, failed start).
+The other routes and workers still use the shared connector until
 B2.1a/B2.1b.
 
 The routes are tested over HTTP without GraphDB or an MQTT broker, as in
@@ -38,11 +39,15 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from passlib.context import CryptContext
-from rdflib import Dataset
+from rdflib import Dataset, URIRef
 
 import sindit.connectors.connector_mqtt as connector_mqtt
 import sindit.knowledge_graph.kg_connector as kg_connector_module
-from sindit.knowledge_graph.graph_model import AbstractAsset, StreamingProperty
+from sindit.knowledge_graph.graph_model import (
+    AbstractAsset,
+    Connection,
+    StreamingProperty,
+)
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 
 PASSWORD = "only-for-this-test"
@@ -100,7 +105,10 @@ class InMemoryKGService:
 
 class FakeMQTTClient:
     """Stands in for ``paho.mqtt.client.Client``: connects to nothing and
-    records subscriptions."""
+    records subscriptions. With ``unreachable`` set, connecting fails as with
+    a broker that cannot be reached."""
+
+    unreachable = False
 
     def __init__(self, *args, **kwargs):
         self.subscribed = []
@@ -109,7 +117,8 @@ class FakeMQTTClient:
         pass
 
     def connect(self, host, port, keepalive):
-        pass
+        if FakeMQTTClient.unreachable:
+            raise ConnectionRefusedError("broker unreachable")
 
     def loop_forever(self):
         pass
@@ -122,6 +131,22 @@ class FakeMQTTClient:
 
     def subscribe(self, topic):
         self.subscribed.append(topic)
+
+
+class QueuedPool:
+    """Keeps the work ``setup_connectors`` submits until ``drain`` runs it, as
+    the real pool's threads do after the route has returned."""
+
+    def __init__(self):
+        self.queued = []
+
+    def submit(self, fn, *args, **kwargs):
+        self.queued.append((fn, args, kwargs))
+
+    def drain(self):
+        queued, self.queued = self.queued, []
+        for fn, args, kwargs in queued:
+            fn(*args, **kwargs)
 
 
 class InlinePool:
@@ -215,6 +240,7 @@ def fresh(api):
         api.connectors.connections.clear()
         api.connectors.properties.clear()
         api.kg_service.reset()
+        FakeMQTTClient.unreachable = False
 
     reset()
     yield api
@@ -310,20 +336,6 @@ def test_a_bound_connector_cannot_be_moved_to_another_graph(api):
 # MQTT property writes
 
 
-def _save_mqtt_connection(api, user):
-    response = api.client.post(
-        "/kg/connection",
-        json={
-            "uri": CONNECTION,
-            "type": "mqtt",
-            "host": "broker.invalid",
-            "port": 1883,
-        },
-        headers=_auth(api, user),
-    )
-    assert response.status_code == 200, response.text
-
-
 def _streaming_property(description):
     return {
         "uri": PROPERTY,
@@ -335,6 +347,37 @@ def _streaming_property(description):
     }
 
 
+@pytest.fixture
+def elsewhere(fresh, monkeypatch):
+    """Alice's MQTT connection is stored in her workspace but not running,
+    Bob has a property with the same URI as hers in his workspace, and the
+    shared connector stays on Bob's graph throughout, logins included (as
+    when Bob's requests keep coming in). The connector pool keeps its work
+    until the test drains it."""
+    api = fresh
+    _in_graph(api, "alice").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="broker.invalid", port=1883)
+    )
+    _in_graph(api, "bob").save_node(
+        StreamingProperty(**_streaming_property("bob's"), propertyValue="untouched")
+    )
+    api.kg.set_graph_uri(api.workspaces["bob"])
+    monkeypatch.setattr(api.kg, "set_graph_uri", lambda uri: uri)
+    api.pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", api.pool)
+    return api
+
+
+def _post_alices_property(api):
+    response = api.client.post(
+        "/kg/streaming_property",
+        json=_streaming_property("alice's"),
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+    api.pool.drain()
+
+
 def _deliver(connector, payload):
     """Deliver an MQTT message as paho's network thread does."""
     message = types.SimpleNamespace(
@@ -343,54 +386,61 @@ def _deliver(connector, payload):
     connector._on_message(connector.client, None, message)
 
 
-def _stored_value(api, user):
-    node = _in_graph(api, user).load_node_by_uri(PROPERTY)
-    assert isinstance(node, StreamingProperty), user
-    return node.propertyValue
+def _node(api, user, uri):
+    return _in_graph(api, user).load_node_by_uri(uri)
 
 
-def test_an_mqtt_write_lands_in_the_workspace_the_property_belongs_to(fresh):
-    """Alice's property keeps writing to Alice's workspace after Bob's
-    request selected his; Bob's node with the same URI is left alone."""
-    api = fresh
-    _save_mqtt_connection(api, "alice")
-    response = api.client.post(
-        "/kg/streaming_property",
-        json=_streaming_property("alice's"),
-        headers=_auth(api, "alice"),
-    )
-    assert response.status_code == 200, response.text
+def _in_workspace(api, user, uri):
+    graph = api.kg_service.dataset.graph(URIRef(api.workspaces[user]))
+    return (URIRef(uri), None, None) in graph
+
+
+def test_an_mqtt_write_lands_in_the_workspace_the_property_belongs_to(elsewhere):
+    """Alice's property is saved, finds its connection and writes its values
+    in Alice's workspace while the shared connector is on Bob's; Bob's node
+    with the same URI is left alone."""
+    api = elsewhere
+
+    _post_alices_property(api)
+
+    assert str(_node(api, "alice", PROPERTY).propertyDescription) == "alice's"
     connector = api.connectors.connections[CONNECTION]
     assert api.connectors.properties[PROPERTY].connector is connector
-    # Bob has a node with the same URI in his own workspace (not running).
-    _in_graph(api, "bob").save_node(
-        StreamingProperty(**_streaming_property("bob's"), propertyValue="untouched")
-    )
 
-    # Bob's request is the last one: it selects his graph on the shared
-    # connector.
-    me = api.client.get("/users/me/", headers=_auth(api, "bob"))
-    assert me.status_code == 200, me.text
-    assert api.kg.get_graph_uri() == api.workspaces["bob"]
-
+    connector._on_connect(connector.client, None, None, 0)
     _deliver(connector, {"temperature": 21.5})
 
-    assert str(_stored_value(api, "alice")) == "21.5"
-    assert str(_stored_value(api, "bob")) == "untouched"
+    assert str(_node(api, "alice", PROPERTY).propertyValue) == "21.5"
+    assert _node(api, "alice", CONNECTION).isConnected is True
+    bob_node = _node(api, "bob", PROPERTY)
+    assert str(bob_node.propertyValue) == "untouched"
+    assert str(bob_node.propertyDescription) == "bob's"
+    assert not _in_workspace(api, "bob", CONNECTION)
 
 
-def test_the_property_keeps_the_graph_it_was_created_for(fresh):
-    """The runtime property holds a connector bound to the creating request's
-    workspace, not the shared connector."""
-    api = fresh
-    _save_mqtt_connection(api, "alice")
-    response = api.client.post(
-        "/kg/streaming_property",
-        json=_streaming_property("alice's"),
-        headers=_auth(api, "alice"),
-    )
-    assert response.status_code == 200, response.text
+def test_a_failed_cold_start_marks_the_connection_in_its_own_workspace(elsewhere):
+    """The property starts its connection; the broker cannot be reached, and
+    the connection is marked as not connected where it is stored, not copied
+    into the workspace the shared connector is on."""
+    api = elsewhere
+    FakeMQTTClient.unreachable = True
 
-    prop = api.connectors.properties[PROPERTY]
-    assert prop.kg_connector is not api.kg
-    assert prop.kg_connector.get_graph_uri() == api.workspaces["alice"]
+    _post_alices_property(api)
+
+    assert _node(api, "alice", CONNECTION).isConnected is False
+    assert not _in_workspace(api, "bob", CONNECTION)
+
+
+def test_the_property_keeps_the_graph_it_was_created_for(elsewhere):
+    """The runtime property and its connection hold a connector bound to the
+    creating request's workspace, not the shared connector."""
+    api = elsewhere
+
+    _post_alices_property(api)
+
+    for runtime in (
+        api.connectors.properties[PROPERTY],
+        api.connectors.connections[CONNECTION],
+    ):
+        assert runtime.kg_connector is not api.kg
+        assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
