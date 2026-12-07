@@ -46,6 +46,13 @@ def _is_dev_user_file(path: str) -> bool:
     return os.path.realpath(path) == os.path.realpath(DEV_USER_PATH)
 
 
+def _names_its_key(key: str, user) -> bool:
+    """Whether the account-file entry *user* has *key* as its ``username``.
+    Tokens carry the entry's ``username``, so an entry under another key would
+    log in as that other account."""
+    return isinstance(user, dict) and user.get("username") == key
+
+
 class SigningKeyError(RuntimeError):
     """The token signing key could not be read from or stored in the vault."""
 
@@ -181,8 +188,16 @@ class InMemoryAuthService(AuthService):
         not by their username, which may be personal data."""
         if not isinstance(self.users_db, dict):
             return
-        for position, user in enumerate(self.users_db.values(), 1):
-            if not self._has_usable_hash(user):
+        for position, (key, user) in enumerate(self.users_db.items(), 1):
+            if not _names_its_key(key, user):
+                logger.warning(
+                    "Account number %d in %s has a username that differs from "
+                    "its key in the file (or none) and cannot log in. Make "
+                    "both the same (README: 'Add a user')",
+                    position,
+                    self.USER_PATH,
+                )
+            elif not self._has_usable_hash(user):
                 logger.warning(
                     "Account number %d in %s has no valid password hash and "
                     "cannot log in. Put a hash made by password_hash.py in its "
@@ -219,13 +234,15 @@ class InMemoryAuthService(AuthService):
         return self.pwd_context.hash(password)
 
     def get_user(self, db, username: str):
-        if username in db:
-            user_dict = db[username]
-            return UserInDB(**user_dict)
+        """The account stored under *username*; None if there is none or its
+        ``username`` differs from the key, which would let a login under one
+        name get a token for another."""
+        if username in db and _names_its_key(username, db[username]):
+            return UserInDB(**db[username])
 
     # TODO: replace by real database
     def authenticate_user(self, fake_db, username: str, password: str):
-        if username not in fake_db:
+        if username not in fake_db or not _names_its_key(username, fake_db[username]):
             return False
         if not self._has_usable_hash(fake_db[username]):
             # No hash, a placeholder or a damaged one: checked on the entry as

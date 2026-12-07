@@ -24,6 +24,7 @@ import types
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from passlib.context import CryptContext
 from rdflib import Dataset
@@ -45,6 +46,7 @@ from sindit.knowledge_graph.graph_model import KG_NS, AbstractAsset
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 
 FIRST, SECOND, UNIQUE = "a.b", "a_b", "carol"
+ALIAS = "zed"  # a unique username whose stored workspace is FIRST's graph
 PASSWORD = "only-for-this-test"
 NODE = "http://example.org/test#first-users-asset"
 
@@ -160,6 +162,41 @@ def test_stored_graph_uri_is_owned_by_its_account(registry_path):
         service.get_current_workspace(User(username="y"))
 
 
+def test_later_account_with_a_stored_uri_of_the_owner_is_refused(registry_path):
+    """The owner comes first; a later account whose own graph name is free
+    but whose stored workspace selects the owner's graph is refused."""
+    _write_registry(registry_path, [("x", "x"), ("z", "x")])
+    service = WorkspaceService()
+    assert service.get_current_workspace(User(username="x")).uri == (
+        f"{KG_NS}x/DefaultWorkspace"
+    )
+    for call in (
+        service.get_current_workspace,
+        service.list_workspaces,
+        lambda user: service.create_workspace(user, "Plant"),
+    ):
+        with pytest.raises(UsernameCollisionError):
+            call(User(username="z"))
+
+
+@pytest.mark.parametrize(
+    "stored",
+    ["plant/DefaultWorkspace", f"  {KG_NS}plant/DefaultWorkspace"],
+    ids=["relative", "leading-space"],
+)
+def test_stored_uri_claims_the_graph_the_api_selects(registry_path, stored):
+    """A relative URI is read relative to KG_NS and an absolute one is
+    stripped (SINDITKGConnector.set_graph_uri, the API's .strip()), so both
+    select <KG_NS>plant/...: an account named "plant" is refused."""
+    registry_path.write_text(
+        json.dumps({"x": {"W": {"name": "W", "uri": stored, "is_default": True}}})
+    )
+    service = WorkspaceService()
+    service.get_current_workspace(User(username="x"))
+    with pytest.raises(UsernameCollisionError):
+        service.get_current_workspace(User(username="plant"))
+
+
 def test_concurrent_first_uses_do_not_both_succeed(registry_path):
     """The first account pauses inside its registry write until the second
     one waits for the lock; the second is then refused."""
@@ -230,6 +267,33 @@ def test_in_memory_accounts_that_collide_are_reported(tmp_path, monkeypatch, cap
         assert name not in caplog.text
 
 
+def test_in_memory_entry_under_another_key_cannot_log_in(tmp_path, monkeypatch, caplog):
+    """An entry whose username differs from its key would get a token for
+    that other account: it cannot log in and is reported by position."""
+    context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+    other_password = "another-test-password"
+    accounts = {
+        UNIQUE: {"username": UNIQUE, "hashed_password": context.hash(PASSWORD)},
+        "eve": {"username": UNIQUE, "hashed_password": context.hash(other_password)},
+        "frank": {"hashed_password": context.hash(other_password)},
+    }
+    user_file = tmp_path / "user.json"
+    user_file.write_text(json.dumps(accounts))
+    monkeypatch.setenv("USER_PATH", str(user_file))
+    monkeypatch.setenv("SECRET_KEY", secrets.token_hex(32))
+
+    with caplog.at_level("WARNING", logger=in_memory.logger.name):
+        service = InMemoryAuthService(vault=FsVault(str(tmp_path / "vault")))
+    assert "Account number 2 " in caplog.text and "Account number 3 " in caplog.text
+    assert "Account number 1 " not in caplog.text
+    for name in ("eve", "frank"):
+        with pytest.raises(HTTPException) as error:
+            service.create_access_token(name, other_password)
+        assert error.value.status_code == 401
+    token = service.create_access_token(UNIQUE, PASSWORD).access_token
+    assert service.verify_token(token).username == UNIQUE
+
+
 # ---------------------------------------------------------------- routes
 
 # Modules imported fresh here, and restored afterwards.
@@ -275,7 +339,7 @@ def api(tmp_path_factory):
         json.dumps(
             {
                 u: {"username": u, "hashed_password": hashed}
-                for u in (FIRST, SECOND, UNIQUE)
+                for u in (FIRST, SECOND, UNIQUE, ALIAS)
             }
         )
     )
@@ -310,7 +374,7 @@ def api(tmp_path_factory):
 
             client = TestClient(app)
             tokens = {}
-            for user in (FIRST, SECOND, UNIQUE):
+            for user in (FIRST, SECOND, UNIQUE, ALIAS):
                 response = client.post(
                     "/token", data={"username": user, "password": PASSWORD}
                 )
@@ -387,6 +451,25 @@ def test_route_first_and_unique_accounts_keep_working(api, first_users_node):
         "/kg/node", params={"node_uri": NODE}, headers=_auth(api.tokens[UNIQUE])
     )
     assert response.status_code == 404  # not in carol's graph
+
+
+def test_route_alias_with_a_stored_uri_of_the_owner_is_refused(
+    api, first_users_node, monkeypatch
+):
+    """A later account whose stored default workspace is the first account's
+    graph (a registry written before the fix) gets 403, and no query reaches
+    the graph store."""
+    registry = dict(api.workspaces.workspaces)
+    registry[ALIAS] = {
+        "Shared": {"name": "Shared", "uri": first_users_node, "is_default": True}
+    }
+    monkeypatch.setattr(api.workspaces, "workspaces", registry)
+    calls = api.kg_service.calls
+    response = api.client.get(
+        "/kg/node", params={"node_uri": NODE}, headers=_auth(api.tokens[ALIAS])
+    )
+    assert response.status_code == 403
+    assert api.kg_service.calls == calls
 
 
 class FakeKeycloak:
