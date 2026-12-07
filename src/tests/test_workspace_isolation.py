@@ -2909,3 +2909,138 @@ def test_a_cancelled_writer_keeps_the_lock_until_its_route_has_ended():
 
     asyncio.run(run())
     assert order == ["first ended", "second"]
+
+
+# Node updates refresh running observers (B3.3, BE-18): ``POST /kg/node``
+# rebuilds the runtime of a connection, property or AI node whose settings it
+# changes, in the caller's workspace.
+
+NEW_TOPIC = "factory/line-2/temperature"
+
+
+def _update(api, user, body):
+    response = api.client.post("/kg/node", json=body, headers=_auth(api, user))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"result": True}
+
+
+def _deliver_on(connector, topic, payload):
+    message = types.SimpleNamespace(
+        topic=topic, payload=json.dumps(payload).encode("utf-8")
+    )
+    connector._on_message(connector.client, None, message)
+
+
+@pytest.fixture
+def streaming(fresh):
+    """Alice and Bob each run an MQTT connection (accepted by the broker)
+    with a streaming property on TOPIC, under the same URIs."""
+    api = fresh
+    for user in USERS:
+        _post(api, user, "/kg/connection", _mqtt_connection(f"{user}.invalid"))
+        _post(api, user, "/kg/streaming_property", _streaming_property(f"{user}'s"))
+        _broker_answers(api.connectors.connections[_key(api, user, CONNECTION)].client)
+    api.connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    api.prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    api.bob_prop = api.connectors.properties[_key(api, "bob", PROPERTY)]
+    assert api.prop.topic == TOPIC and api.prop.connector is api.connector
+    return api
+
+
+def test_changing_the_mqtt_topic_with_a_node_update_takes_effect(streaming):
+    """Alice changes her property's topic in the edit panel; values come from
+    the new topic at once, not from the old one, without a restart of the
+    connection. Bob's property with the same URI keeps its topic."""
+    api = streaming
+
+    _update(api, "alice", {"uri": PROPERTY, "streamingTopic": NEW_TOPIC})
+
+    prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    assert prop is not api.prop and prop.topic == NEW_TOPIC
+    assert prop.connector is api.connector
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is api.connector
+    assert NEW_TOPIC in api.connector.client.subscribed
+    _deliver_on(api.connector, NEW_TOPIC, {"temperature": 2})
+    _deliver_on(api.connector, TOPIC, {"temperature": 1})
+    assert str(_node(api, "alice", PROPERTY).propertyValue) == "2"
+    assert api.connectors.properties[_key(api, "bob", PROPERTY)] is api.bob_prop
+    assert api.bob_prop.topic == TOPIC
+
+
+def test_changing_the_streaming_path_with_a_node_update_takes_effect(streaming):
+    api = streaming
+
+    _update(api, "alice", {"uri": PROPERTY, "streamingPath": "humidity"})
+
+    _deliver_on(api.connector, TOPIC, {"temperature": 1, "humidity": 55})
+    assert str(_node(api, "alice", PROPERTY).propertyValue) == "55"
+
+
+def test_a_descriptive_node_update_keeps_the_running_runtimes(streaming):
+    """Only the label, descriptions and the like change: nothing is
+    rebuilt or restarted."""
+    api = streaming
+
+    _update(api, "alice", {"uri": PROPERTY, "label": "t", "propertyDescription": "d"})
+    _update(api, "alice", {"uri": CONNECTION, "connectionDescription": "broker"})
+
+    assert api.connectors.properties[_key(api, "alice", PROPERTY)] is api.prop
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is api.connector
+    assert not api.connector.retired
+
+
+def test_changing_the_broker_with_a_node_update_restarts_the_connection(streaming):
+    """Alice moves her connection to another host; a connector for it
+    replaces the running one and her property is attached to it. Bob's
+    connection with the same URI keeps running."""
+    api = streaming
+    bob_connector = api.connectors.connections[_key(api, "bob", CONNECTION)]
+
+    _update(api, "alice", {"uri": CONNECTION, "host": "moved.invalid"})
+
+    new = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    assert new is not api.connector and new.host == "moved.invalid"
+    assert api.connector.retired
+    assert api.connectors.properties[_key(api, "alice", PROPERTY)].connector is new
+    assert api.connectors.connections[_key(api, "bob", CONNECTION)] is bob_connector
+    assert not bob_connector.retired and bob_connector.host == "bob.invalid"
+
+
+def test_clearing_the_connection_with_a_node_update_detaches_the_property(streaming):
+    api = streaming
+
+    _update(api, "alice", {"uri": PROPERTY, "propertyConnection": None})
+
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+    assert PROPERTY not in api.connector._observers
+
+
+def test_changing_the_endpoint_with_a_node_update_rebuilds_the_invoker(ai):
+    """Alice changes her deployment's endpoint; a new invoker for it runs
+    her inference property. Bob's deployment keeps its invoker."""
+    api = ai
+    for user in USERS:
+        assert _post_prediction(api, user).status_code == 200
+    old = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    bob_invoker = api.setup_ai.ai_model_invokers[_key(api, "bob", DEPLOYMENT)]
+
+    _update(api, "alice", {"uri": DEPLOYMENT, "endpointUrl": "http://moved.invalid"})
+
+    new = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    assert new is not old and str(new.deployment_node.endpointUrl) == (
+        "http://moved.invalid"
+    )
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    assert prop.connector is new
+    assert api.setup_ai.ai_model_invokers[_key(api, "bob", DEPLOYMENT)] is (bob_invoker)
+
+
+def test_clearing_the_deployment_with_a_node_update_detaches_the_ai_property(ai):
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    deployment = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+
+    _update(api, "alice", {"uri": PREDICTION, "inferenceDeployment": None})
+
+    assert _key(api, "alice", PREDICTION) not in api.setup_ai.ai_inference_properties
+    assert deployment._observers == {}

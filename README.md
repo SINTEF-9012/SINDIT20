@@ -189,6 +189,10 @@ An S3 object property (`POST /kg/s3_object`) refers to an object (`bucket`, `key
 
 ---
 
+### Updating nodes
+
+`POST /kg/node` changes only the keys given. When it changes a setting of a connection, a property, an AI deployment or an AI inference property (for example an MQTT topic or streaming path, an S3 bucket, a host or an endpoint), the running connector, property or AI invoker is rebuilt from the stored node, as if the node had been saved with its create endpoint; a connection's properties move to the new connector. Changing only the label, descriptions, name, semantic ID or unit restarts nothing. Only the node named by `uri` is refreshed, not nodes nested in the body.
+
 ### Streaming property paths
 A streaming (MQTT) property's `streamingPath` says which value of a JSON message the property reads. It is a lookup path, never code:
 

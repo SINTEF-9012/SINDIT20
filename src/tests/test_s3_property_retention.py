@@ -386,6 +386,39 @@ def test_refreshing_after_a_connection_change_keeps_the_object(fresh):
     assert new.connector is _registered(api.connectors.connections, CONNECTION_B)
 
 
+def test_changing_the_bucket_with_a_node_update_takes_effect(stored):
+    """BE-18 (B3.3): ``POST /kg/node`` changes the property's bucket; the
+    running property is rebuilt for the new bucket, on the same connection,
+    and its URL points there. The object in the old bucket is kept."""
+    api = stored
+    FakeS3Client.objects.add(("other-bucket", KEY))
+
+    _post(api, "/kg/node", {"uri": PROPERTY, "bucket": "other-bucket"})
+
+    new = _registered(api.connectors.properties, PROPERTY)
+    assert new is not api.prop and new.bucket == "other-bucket"
+    assert new.connector is api.connection_a
+    assert api.connection_a._observers == {PROPERTY: new}
+    assert "/other-bucket/" in new.value
+    assert "/other-bucket/" in _stored_node(api)["propertyValue"]
+    _object_kept()
+
+
+def test_a_descriptive_node_update_keeps_the_running_property(stored):
+    """BE-18 (B3.3): changing only the label and description does not rebuild
+    the running property."""
+    api = stored
+
+    _post(
+        api,
+        "/kg/node",
+        {"uri": PROPERTY, "label": "renamed", "propertyDescription": "edited"},
+    )
+
+    assert _registered(api.connectors.properties, PROPERTY) is api.prop
+    assert _stored_node(api)["propertyDescription"] == "edited"
+
+
 def test_deleting_the_property_node_keeps_the_object(stored):
     """Deleting the property removes the reference, not the file (there is
     no option to delete the file through SINDIT)."""

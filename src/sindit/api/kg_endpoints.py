@@ -14,6 +14,8 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
     remove_deployment_invoker,
     remove_inference_property_node,
+    update_deployment_invoker,
+    update_inference_property_node,
 )
 from sindit.connectors.setup_connectors import (
     remove_connection_node,
@@ -588,6 +590,11 @@ def update_node(
 
     **Note**: To create new nodes, use the "create node" endpoints instead.
 
+    Changing a setting of a connection, property or AI node (anything but
+    its label, descriptions, name, semantic ID, unit, value or status)
+    rebuilds its running connector, property or AI invoker from the stored
+    node, as saving it with its create endpoint does.
+
     **Examples**:
 
     1. **Overwrite existing properties** (e.g., label and description):
@@ -617,10 +624,78 @@ def update_node(
     try:
         result = workspace.kg.update_node(node, overwrite=overwrite)
         if result:
+            _refresh_runtime(node, workspace)
             return {"result": result}
     except Exception as e:
         logger.error(f"Error updating node {node}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# Keys whose values no runtime (connector, property, AI invoker) reads when it
+# is built: descriptions, and the values and status the runtimes write
+# themselves. Changing only these rebuilds nothing.
+_DESCRIPTIVE_KEYS = frozenset(
+    {
+        "uri",
+        "class_uri",
+        "label",
+        "propertyName",
+        "propertyDescription",
+        "propertySemanticID",
+        "propertyUnit",
+        "propertyValue",
+        "propertyValueTimestamp",
+        "connectionDescription",
+        "isConnected",
+        "deploymentDescription",
+        "deployedToAsset",
+        "isActive",
+    }
+)
+
+
+def _refresh_runtime(node: dict, workspace: RequestWorkspace) -> None:
+    """After ``POST /kg/node`` changed a setting of a connection, property,
+    AI deployment or AI inference property, rebuild its runtime in the
+    caller's workspace from the node as stored, as the create endpoints do
+    (BE-18). Only the node named by ``uri`` is refreshed."""
+    settings = set(node) - _DESCRIPTIVE_KEYS
+    if not settings:
+        return
+    stored = workspace.kg.load_node_by_uri(node["uri"])
+    if stored is None or not settings & set(type(stored).mapping or {}):
+        return  # keys the update ignored
+    username = workspace.user.username
+    if isinstance(stored, AIInferenceProperty):
+        update_inference_property_node(
+            stored, replace=True, username=username, kg_connector=workspace.kg
+        )
+    elif isinstance(stored, AbstractAssetProperty):
+        update_property_node(
+            stored,
+            replace=True,
+            async_start=True,
+            username=username,
+            kg_connector=workspace.kg,
+            reload=True,
+        )
+    elif isinstance(stored, Connection):
+        update_connection_node(
+            stored,
+            replace=True,
+            async_start=True,
+            username=username,
+            kg_connector=workspace.kg,
+            reload=True,
+        )
+    elif isinstance(stored, AIModelDeployment):
+        update_deployment_invoker(
+            stored,
+            replace=True,
+            username=username,
+            kg_connector=workspace.kg,
+            reload=True,
+        )
 
 
 async def get_streaming_property(
