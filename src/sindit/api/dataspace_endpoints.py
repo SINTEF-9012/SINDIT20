@@ -18,7 +18,8 @@ from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
     dataspace_lock,
-    dataspace_ownership_unknown,
+    forget_dataspace,
+    legacy_callback_candidates,
     load_dataspaces_for_current_graph,
     remove_dataspace_node,
     start_all_dataspaces,
@@ -286,6 +287,7 @@ def delete_dataspace_management(
         except Exception as e:
             logger.error(f"Error deleting dataspace node {node_uri}: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+        forget_dataspace(ws.uri, node_uri)
     return {"result": result}
 
 
@@ -519,29 +521,17 @@ def dataspace_node_callback(
     starting its workspace's dataspaces waits for that (BE-21).
     """
     workspace_uri = workspace_uri or None
-    connector = _callback_connector(dataspace_uri, workspace_uri, x_api_key)
-    # Not running yet, or found without a workspace (another workspace still
+    # Not running yet, or named without a workspace (another workspace still
     # starting may run the same dataspace URI): wait for the startup's first
-    # attempt (BE-21), answer 503 if it has not ended, and look again.
-    look_again = connector is None or workspace_uri is None
-    if look_again and _startup.waiting(workspace_uri):
-        _startup.wait_for(workspace_uri, CALLBACK_STARTUP_WAIT)
+    # attempt (BE-21), and answer 503 if it has not ended.
+    if workspace_uri is None or not dataspace_connectors.get(
+        _connector_key(workspace_uri, dataspace_uri)
+    ):
         if _startup.waiting(workspace_uri):
-            raise HTTPException(
-                status_code=503,
-                detail="Dataspaces are still starting; try again",
-                headers={"Retry-After": "30"},
-            )
-    if look_again:
-        connector = _callback_connector(dataspace_uri, workspace_uri, x_api_key)
-    if workspace_uri is None and dataspace_ownership_unknown(dataspace_uri):
-        # A workspace whose dataspaces could not be listed, or where one with
-        # this URI did not start, may own it: do not choose (BE-21).
-        raise HTTPException(
-            status_code=503,
-            detail="Dataspaces are still starting; try again",
-            headers={"Retry-After": "30"},
-        )
+            _startup.wait_for(workspace_uri, CALLBACK_STARTUP_WAIT)
+            if _startup.waiting(workspace_uri):
+                raise _starting()
+    connector = _callback_connector(dataspace_uri, workspace_uri, x_api_key)
     if connector is None:
         raise HTTPException(
             status_code=404,
@@ -582,19 +572,26 @@ def _management_lock(ws: RequestWorkspace, payload: DataspaceManagement):
     return dataspace_lock(ws.uri, str(payload.uri))
 
 
+def _starting() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail="Dataspaces are still starting; try again",
+        headers={"Retry-After": "30"},
+    )
+
+
 def _callback_connector(dataspace_uri: str, workspace_uri: str | None, key: str | None):
     """The running connector a callback is for. Without ``workspace_uri``
     (older offers), the dataspace URI alone; if several workspaces run a
     dataspace with that URI, only the one whose callback key is ``key`` is
     chosen, and none if that is not exactly one: registration order never
-    decides (BE-21)."""
+    decides. While a workspace may have that dataspace without running it
+    (not listed, or not started), it raises 503 instead (BE-21)."""
     if workspace_uri:
         return dataspace_connectors.get(_connector_key(workspace_uri, dataspace_uri))
-    matches = [
-        c
-        for k, c in list(dataspace_connectors.items())
-        if k.endswith(f"::{dataspace_uri}")
-    ]
+    matches = legacy_callback_candidates(dataspace_uri)
+    if matches is None:
+        raise _starting()
     if len(matches) <= 1:
         return matches[0] if matches else None
     keyed = []

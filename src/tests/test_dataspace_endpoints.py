@@ -1665,3 +1665,71 @@ def test_test_connection_waits_for_another_change_of_the_dataspace(fresh):
     request.join(timeout=10)
     assert responses[0].status_code == 200, responses[0].text
     assert responses[0].json() == {"healthy": True}
+
+
+def test_callback_without_workspace_is_refused_while_a_listed_one_starts(
+    fresh, monkeypatch
+):
+    """Bob's dataspaces were listed on a retry, but his dataspace with the
+    same URI and key is not running yet: an older offer's callback is not
+    served from Alice's meanwhile."""
+    api = fresh
+    dataspace_uri = EX + "listed-on-retry"
+    _store_published_dataspace(api, dataspace_uri)
+    _store_published_dataspace(
+        api, dataspace_uri, user="bob", endpoint="http://bobs-retry.invalid"
+    )
+    monkeypatch.setattr(api.setup_dataspace, "STARTUP_RETRY_DELAYS", (0,))
+    real = api.kg_service.graph_query
+    error_pages = [1]
+
+    def graph_query(query, accept):
+        if (
+            "SELECT DISTINCT ?node" in query
+            and api.workspaces["bob"] in query
+            and error_pages[0]
+        ):
+            error_pages[0] -= 1
+            return "Service Unavailable\n"
+        return real(query, accept)
+
+    monkeypatch.setattr(api.kg_service, "graph_query", graph_query)
+    vault = api.user_vault("bob")
+    vault.storeSecret(CALLBACK_KEY_PATH, api.callback_keys["alice"])
+    entered, release = _block_health_check(monkeypatch, "http://bobs-retry.invalid")
+    try:
+        with TestClient(api.app):
+            assert entered.wait(10)  # Bob's retry, after his listing
+            assert error_pages == [0]
+            startup = api.ds_endpoints._startup
+            assert startup.first_attempts[api.workspaces["alice"]].wait(10)
+            legacy = _callback_as(api, "alice", dataspace_uri, workspace=False)
+            assert legacy.status_code == 503
+            release.set()
+            _join_startup(api)
+            legacy = _callback_as(api, "alice", dataspace_uri, workspace=False)
+            assert legacy.status_code == 404  # the key names no single one
+    finally:
+        release.set()
+        vault.storeSecret(CALLBACK_KEY_PATH, api.callback_keys["bob"])
+
+
+def test_deleting_a_dataspace_that_never_started_frees_its_uri(fresh):
+    api = fresh
+    dataspace_uri = EX + "never-started"
+    _store_published_dataspace(api, dataspace_uri, sinditCallbackKeyPath="not/in/vault")
+    _store_published_dataspace(api, dataspace_uri, user="bob")
+    for user in USERS:
+        api.client.get("/dataspace", headers=_auth(api, user))
+    assert _callback_as(api, "bob", dataspace_uri, workspace=False).status_code == (503)
+
+    response = api.client.delete(
+        "/dataspace/management",
+        params={"uri": dataspace_uri},
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+
+    legacy = _callback_as(api, "bob", dataspace_uri, workspace=False)
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["label"] == "bob's"

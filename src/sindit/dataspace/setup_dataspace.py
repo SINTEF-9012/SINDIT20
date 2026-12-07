@@ -79,9 +79,35 @@ def dataspace_ownership_unknown(dataspace_uri: str) -> bool:
     dataspace did not start. A callback that names no workspace must not be
     resolved then (BE-21)."""
     with _lock:
-        return bool(_unlisted_workspaces) or any(
-            str(dataspace_uri) in uris for uris in _not_started.values()
-        )
+        return _ownership_unknown(str(dataspace_uri))
+
+
+def _ownership_unknown(dataspace_uri: str) -> bool:
+    """:func:`dataspace_ownership_unknown`; call with ``_lock`` held."""
+    return bool(_unlisted_workspaces) or any(
+        dataspace_uri in uris for uris in _not_started.values()
+    )
+
+
+def legacy_callback_candidates(dataspace_uri: str) -> list | None:
+    """The running connectors of every workspace with a dataspace
+    ``dataspace_uri``, for a callback that names no workspace; ``None`` while
+    :func:`dataspace_ownership_unknown`. Both are read in one step, so a
+    start finishing meanwhile cannot make an incomplete list look complete
+    (BE-21)."""
+    suffix = f"::{dataspace_uri}"
+    with _lock:
+        if _ownership_unknown(str(dataspace_uri)):
+            return None
+        return [c for k, c in dataspace_connectors.items() if k.endswith(suffix)]
+
+
+def forget_dataspace(workspace_uri: str, node_uri: str) -> None:
+    """Forget a dataspace whose node was deleted: it no longer counts as not
+    started (which would hold up callbacks that name no workspace)."""
+    with _lock:
+        _not_started.get(workspace_uri, set()).discard(str(node_uri))
+        _incomplete.discard(_connector_key(workspace_uri, str(node_uri)))
 
 
 def _record_started(workspace_uri: str, node_uri: str, gone: bool = False) -> None:
@@ -299,7 +325,8 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
         return False
     with _lock:
         _incomplete.discard(key)
-        _not_started.get(key.split("::", 1)[0], set()).discard(str(node_uri))
+        # Not running now; :func:`forget_dataspace` once its node is deleted.
+        _not_started.setdefault(key.split("::", 1)[0], set()).add(str(node_uri))
     try:
         connector.stop()
     except Exception as e:  # noqa: BLE001
@@ -493,6 +520,12 @@ def _start_dataspaces(
         if uris is None:
             _unlisted_workspaces.add(current_graph)
         else:
+            # Listed but not running yet counts as not started until each is
+            # started, before the workspace stops counting as unlisted.
+            pending = _not_started.setdefault(current_graph, set())
+            for node_uri in uris:
+                if _connector_key(current_graph, node_uri) not in dataspace_connectors:
+                    pending.add(node_uri)
             _unlisted_workspaces.discard(current_graph)
     if uris is None:
         return None
