@@ -174,8 +174,9 @@ All endpoints require OAuth2 authentication token.
 - `POST /kg/asset`, `/kg/connection`, `/kg/timeseries_property`, etc. - Create entities
 - `POST /kg/node` - Update a node (PATCH-style). If it changes the stored value of a setting of a connection or property (any key but `label`, descriptions, `propertyName`, `propertySemanticID`, `propertyUnit`, values, status: `_DESCRIPTIVE_KEYS` in `kg_endpoints.py`; `update_node(changed_keys=...)` reports what changed), the node's runtime is rebuilt from the stored node in the caller's workspace, as its create endpoint does (BE-18); a changed S3 object reference clears the old URL in the same graph update (`clear_when_changed`). Nested nodes in the body and AI nodes are not refreshed. An MQTT property without a topic gets no runtime; a topic filter no attached property uses any more is unsubscribed
 - `DELETE /kg/node` - Delete by URI
-- `GET /kg/stream` - SSE streaming for real-time properties
+- `GET /kg/stream` - A stream of JSON chunks (not SSE), one per new value of a streaming, timeseries or AI inference property
 - `GET /kg/advanced_search_node` - Search with filters
+- The node routes (`/kg/node`, `/kg/nodes`, `/kg/nodes_by_type`, advanced search) answer with one union of every node class, `AnyNode` in `kg_endpoints.py`; a class added to `NodeURIClassMapping` goes there too
 
 **Workspace (`/workspace/*`):** Multi-tenant workspace management
 - A workspace graph URI is `<KG_NS><graph_name(username)>/<workspace>`; `graph_name` (`authentication/workspace_service.py`) replaces every character other than a letter, digit or `-` with `-`, so distinct usernames can share it. The account that first gets a workspace owns the name (`graph_name_owners`, derived from the registry, no stored field); `WorkspaceService` refuses any other account with `UsernameCollisionError`, checked under the registry lock, and `get_current_active_user` answers 403 on every route (BE-13, decision 5). Logs name refused accounts by `account_ref` (SHA-256 prefix), never by username.
@@ -309,7 +310,7 @@ Stages:
 1. Create model in `graph_model.py` extending appropriate base
 2. Add to `NodeURIClassMapping`
 3. Add API endpoint in `kg_endpoints.py`
-4. Add to response model unions
+4. Add to the response union `AnyNode` in `kg_endpoints.py` (a test checks it)
 
 ### Adding a New Relationship Type
 1. Create class in `relationship_model.py`
