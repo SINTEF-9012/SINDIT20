@@ -181,6 +181,9 @@ Each node published through a dataspace (`POST /dataspace/publish`) is one EDC a
 
 ---
 
+### S3 connections
+An S3 connection (`POST /kg/connection`, `"type": "s3"`) needs an access key id (`username`) and a secret access key (`passwordPath`, a path in the owner's vault). Without either, the connection is not started and is stored as not connected; there are no default credentials. `configuration.secure` (`true`/`false`) decides whether the connection uses TLS, on any port; when it is not set, TLS is used for port 443 or a host given as `https://...`. A host given as `https://...` always uses TLS, and one given as `http://...` with `secure` true is refused. A property checks whether its object exists by looking up its key, so it finds the object in a bucket of any size; if that check fails for another reason than "not found" (for example, access denied), the property keeps its URL and the check is repeated at the connection's next URL refresh.
+
 ### S3 object properties
 An S3 object property (`POST /kg/s3_object`) refers to an object (`bucket`, `key`) in the storage of its S3 connection. SINDIT never deletes that object: re-saving the property, refreshing it or all properties (also with `replace=true`), moving it to another connection and deleting the property node (`DELETE /kg/node`) leave the object in the bucket. Delete it in the S3 storage itself when it is no longer needed. While the object does not exist yet, the property holds an upload URL, and the backend checks every 10 seconds whether the file has arrived; then it switches to a download URL. Re-saving a property that waits for an upload keeps that check running.
 

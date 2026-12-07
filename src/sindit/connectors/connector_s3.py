@@ -20,10 +20,12 @@ class S3Connector(Connector):
     Parameters:
         host: str: S3 server hostname
         port: int: S3 server port
-        access_key_id: str: S3 access key id
-        secret_access_key: str: S3 secret access key
+        access_key_id: str: S3 access key id (required)
+        secret_access_key: str: S3 secret access key (required)
         region_name: str: S3 region name (optional)
-        secure: bool: Use HTTPS if True, HTTP if False (default: False)
+        secure: bool: Use HTTPS if True, HTTP if False, on any port. If None,
+            HTTPS for port 443 or an https:// host. An https:// host always
+            uses HTTPS; an http:// host with secure=True is refused.
         expiration: int: Expiration time in seconds for the presigned url
         uri: str: URI of the connector (identifier for the connector instance)
     """
@@ -34,15 +36,24 @@ class S3Connector(Connector):
         self,
         host: str = "localhost",
         port: int = 9000,
-        access_key_id: str = "minioadmin",
-        secret_access_key: str = "minioadmin",
+        access_key_id: str = None,
+        secret_access_key: str = None,
         region_name: str = None,
-        secure: bool = False,
+        secure: bool | None = None,
         expiration: int = 3600,
         uri: str = None,
         kg_connector: SINDITKGConnector = None,
     ):
         super().__init__()
+        # No default credentials (BE-38): without them boto3 would use the
+        # server's own credential chain, and MinIO's root defaults were used
+        # before.
+        if not access_key_id or not secret_access_key:
+            raise ValueError(
+                "An S3 connection needs an access key id (username) and a "
+                "secret access key (passwordPath)"
+            )
+        self.client = None
         self.thread = None
         self._stop_event = threading.Event()
         self.region_name = region_name
@@ -54,8 +65,20 @@ class S3Connector(Connector):
             except ValueError:
                 port = 0
 
-        # if port is 443 set secure to True.
-        secure = True if port == 443 or host.startswith("https://") else False
+        # The configured flag decides, on any port (BE-45); only when it is
+        # not set is TLS inferred from port 443 or an https:// host. A scheme
+        # in the host never weakens it: https:// always uses TLS, and an
+        # http:// host with secure=True is refused instead of sent in clear.
+        if host.startswith("https://"):
+            secure = True
+        elif host.startswith("http://"):
+            if secure:
+                raise ValueError("secure is true, but the host is an http:// URL")
+            secure = False
+        elif secure is None:
+            secure = port == 443
+        else:
+            secure = bool(secure)
         self.secure = secure
         # Construct endpoint URL with proper protocol scheme
         # Check if host already contains protocol
@@ -85,14 +108,8 @@ class S3Connector(Connector):
             else:
                 self.endpoint_url = f"{protocol}://{host}:{port}"
         # Set the s3 connection secrets
-        if access_key_id is None:
-            self.__access_key_id = "minioadmin"
-        else:
-            self.__access_key_id = access_key_id
-        if secret_access_key is None:
-            self.__secret_access_key = "minioadmin"
-        else:
-            self.__secret_access_key = secret_access_key
+        self.__access_key_id = access_key_id
+        self.__secret_access_key = secret_access_key
         # Set the URI of this instance of the connector
         if uri is not None:
             self.uri = uri
@@ -127,6 +144,9 @@ class S3Connector(Connector):
         logger.debug(f"Endpoint URL: {self.endpoint_url}")
         logger.debug(f"Region: {self.region_name}")
         logger.debug(f"Secure: {self.secure}")
+        # A stopped connector can be started again: its URL refresh thread
+        # must not see the previous stop (BE-43).
+        self._stop_event.clear()
 
         self.client = boto3.client(
             "s3",
@@ -180,6 +200,22 @@ class S3Connector(Connector):
         """
         response = self.client.list_objects_v2(Bucket=bucket)
         return response
+
+    def object_exists(self, bucket: str, key: str) -> bool:
+        """
+        Whether ``key`` exists in ``bucket``, looked up directly (BE-44).
+        False if the object or the bucket does not exist; any other error
+        (access denied, the server unreachable) is raised.
+        """
+        try:
+            self.client.head_object(Bucket=bucket, Key=key)
+        except ClientError as e:
+            code = str(e.response.get("Error", {}).get("Code", ""))
+            status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status == 404 or code in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
+        return True
 
     def get_object(self, bucket: str, key: str):
         """
@@ -325,12 +361,12 @@ class S3ConnectorBuilder(ObjectBuilder):
         **kwargs,
     ) -> S3Connector:
         region_name = None
-        secure = False
+        secure = None  # not set: inferred from the port or host
         expiration = 3600
         if configuration is not None:
             if "region_name" in configuration:
                 region_name = configuration.get("region_name")
-            if "secure" in configuration:
+            if configuration.get("secure") not in (None, ""):
                 secure = configuration.get("secure") in [True, "true", "True", "1", 1]
             if "expiration" in configuration:
                 try:

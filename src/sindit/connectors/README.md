@@ -55,7 +55,13 @@ This will spin up a docker container with minio. The container exposes the 9000 
 Using the S3Connector:
 ```python
 from connectors.s3_connector import S3Connector
-s3 = S3Connector(host="http://localhost", port=9000)
+# An access key id and a secret access key are required (no defaults).
+s3 = S3Connector(
+    host="http://localhost",
+    port=9000,
+    access_key_id="<access key id>",
+    secret_access_key="<secret access key>",
+)
 s3.start(no_update_connection_status=True)
 s3.create_bucket('my-bucket')
 
@@ -98,7 +104,7 @@ Minimal configuration for a s3 service running locally on http protocol:
 }
 ```
 
-Example configuration for a s3 service running on https (secure is true if port = 443):
+Example configuration for a s3 service running on https. `secure` decides TLS on any port (for example a MinIO with TLS on port 9443); when it is not set, TLS is used for port 443 or an `https://` host:
 ```json
 {
   "uri": "http://example.com/connection/s3/minio-cloud",

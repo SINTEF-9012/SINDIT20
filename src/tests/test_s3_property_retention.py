@@ -30,6 +30,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 from passlib.context import CryptContext
 from rdflib import Dataset
@@ -51,6 +52,8 @@ CONNECTION_A, CONNECTION_B = EX + "connection-a", EX + "connection-b"
 PROPERTY = EX + "s3-property"
 BUCKET, KEY, OTHER_KEY = "bucket", "reports/report.pdf", "reports/other.pdf"
 A_SECRET_PATH = "s3/connection-a"
+# The secret of every connection saved without another passwordPath.
+SHARED_SECRET_PATH = "s3/shared"
 ONTOLOGY = Path(__file__).parents[2] / "GraphDB" / "graph_model" / "SINDITKG.ttl"
 
 # Modules imported fresh here, and restored afterwards.
@@ -97,7 +100,7 @@ class FakeS3Client:
 
     objects: set = set()
     deleted: list = []
-    # (entered, release): the next listing sets ``entered`` and waits for
+    # (entered, release): the next key lookup sets ``entered`` and waits for
     # ``release``, to hold an upload check halfway.
     gate = None
 
@@ -110,14 +113,18 @@ class FakeS3Client:
     def create_bucket(self, Bucket):
         return {}
 
-    def list_objects_v2(self, Bucket):
+    def head_object(self, Bucket, Key):
         gate, FakeS3Client.gate = FakeS3Client.gate, None
         if gate is not None:
             entered, release = gate
             entered.set()
             release.wait()
-        keys = [{"Key": k} for b, k in sorted(self.objects) if b == Bucket]
-        return {"Contents": keys} if keys else {}
+        if (Bucket, Key) not in self.objects:
+            raise ClientError(
+                {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+                "HeadObject",
+            )
+        return {}
 
     def generate_presigned_url(self, operation, Params, ExpiresIn):
         return f"https://s3.invalid/{operation}/{Params['Bucket']}/{Params['Key']}"
@@ -245,6 +252,8 @@ def fresh(api):
             api.vault.deleteSecret(A_SECRET_PATH)
 
     reset()
+    if api.vault.resolveSecret(SHARED_SECRET_PATH) is None:
+        api.vault.storeSecret(SHARED_SECRET_PATH, secrets.token_hex(16))
     yield api
     reset()
 
@@ -257,7 +266,8 @@ def _post(api, path, body=None, **params):
 
 def _save_connection(api, uri, **fields):
     body = {"uri": uri, "type": "s3", "host": f"{uri[-1]}.s3.invalid", "port": 9000}
-    _post(api, "/kg/connection", {**body, "username": "access-id", **fields})
+    credentials = {"username": "access-id", "passwordPath": SHARED_SECRET_PATH}
+    _post(api, "/kg/connection", {**body, **credentials, **fields})
     connector = _registered(api.connectors.connections, uri)
     assert connector.client is not None  # started with the fake client
     return connector

@@ -946,6 +946,18 @@ def test_a_connection_whose_status_cannot_be_stored_either_is_an_error(
 
 
 CONNECTION_TYPES = ("mqtt", "influxdb", "postgresql", "s3")
+S3_SECRET_PATH = "b31b/s3-secret"
+
+
+def _credentials(kind, username="alice"):
+    """The credentials a connection of ``kind`` needs to be built: an S3
+    connection has no default access key or secret (BE-38)."""
+    if kind != "s3":
+        return {}
+    vault = sys.modules["sindit.initialize_vault"].vault_service.get_vault(username)
+    if vault.resolveSecret(S3_SECRET_PATH) is None:
+        vault.storeSecret(S3_SECRET_PATH, secrets.token_hex(16))
+    return {"username": "access-id", "passwordPath": S3_SECRET_PATH}
 
 
 @pytest.mark.parametrize("kind", CONNECTION_TYPES)
@@ -968,6 +980,7 @@ def test_a_connection_writes_its_status_to_its_workspace_after_a_switch(
             "host": "alice.invalid",
             "port": 1,
             "configuration": {"dbname": "d"},  # needed by PostgreSQL
+            **_credentials(kind),
         },
         headers=_auth(api, "alice"),
     )
@@ -1856,9 +1869,8 @@ def test_replacing_a_connection_by_another_type_stops_the_old_one(fresh, monkeyp
         type(old), "stop", lambda self, **kw: stopped.append(self), raising=True
     )
 
-    _post(
-        api, "alice", "/kg/connection", {**_mqtt_connection("s3.invalid"), "type": "s3"}
-    )
+    s3_body = {**_mqtt_connection("s3.invalid"), "type": "s3", **_credentials("s3")}
+    _post(api, "alice", "/kg/connection", s3_body)
 
     new = api.connectors.connections[_key(api, "alice", CONNECTION)]
     assert isinstance(new, s3) and started == [new]

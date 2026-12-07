@@ -200,21 +200,15 @@ class S3Property(Property):
 
     def _key_exists(self, connector: S3Connector) -> bool:
         """
-        Check if the key/object exists in the S3 storage
+        Check if the key/object exists in the S3 storage: a lookup of the
+        key itself, whatever the size of the bucket (BE-44). An error other
+        than "not found" is raised, so the property is not offered for an
+        upload over an object that may exist.
         """
         if self.connector is not None:
             s3_connector: S3Connector = connector
-            try:
-                response = s3_connector.list_objects(bucket=self.bucket)
-                try:
-                    content = response["Contents"]
-                    if self.key in [x["Key"] for x in content]:
-                        return True
-                except KeyError:
-                    return False
-            except Exception:
-                logger.debug("Bucket does probably not exist")
-                return False
+            return s3_connector.object_exists(bucket=self.bucket, key=self.key)
+        return False
 
     def attach(self, connector: S3Connector) -> None:
         """
@@ -329,8 +323,17 @@ class S3Property(Property):
             logger.debug(f"Bucket does not exist, creating bucket for {self.uri}")
             s3_connector.create_bucket(self.bucket)
 
-        # Check if file exists
-        if not self._key_exists(s3_connector):
+        # Check if file exists. If that cannot be told, nothing changes: no
+        # upload URL for an object that may exist; the connector's next
+        # refresh tries again.
+        try:
+            exists = self._key_exists(s3_connector)
+        except Exception as e:
+            logger.error(
+                f"Could not check whether the object of {self.uri} exists: {e}"
+            )
+            return
+        if not exists:
             # File not uploaded yet - generate upload URL
             logger.debug(f"Key does not exist, generating upload URL for {self.uri}")
             self._generate_upload_url(s3_connector)
