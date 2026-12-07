@@ -273,8 +273,12 @@ def create_connector(
     kg_connector: SINDITKGConnector | None = None,
 ) -> Connector:
     """Build the runtime connector for ``node``. ``kg_connector`` is the
-    connector bound to the node's workspace (see ``update_property_node``),
-    used for its status writes; without it the shared connector is used."""
+    connector of the node's workspace (see ``update_property_node``); the
+    runtime gets a connector bound to its graph for its status writes and
+    failed starts, for its whole life. Without it, the shared connector's
+    current graph is used: callers not migrated yet (B2.1) read ``node``
+    through the shared connector just before, so that is the node's graph
+    (BE-01)."""
     kg = kg_connector if kg_connector is not None else sindit_kg_connector
     password = None
     token = None
@@ -298,7 +302,7 @@ def create_connector(
             username=node.username,
             password=password,
             uri=node_uri,
-            kg_connector=kg,
+            kg_connector=kg.for_graph(kg.get_graph_uri()),
             token=token,
             configuration=node.configuration,
         )
@@ -340,8 +344,8 @@ def update_connection_node(
         async_start: If True, start the connector in a background thread
         kg_connector: The KG connector bound to the node's workspace. A new
             connector writes its status through it, also when its start
-            fails. Without it, the shared connector is used (callers not
-            migrated yet, B2.1).
+            fails. Without it, the new connector is bound to the shared
+            connector's current graph (callers not migrated yet, B2.1).
 
     Returns:
         The connector instance (may not be started yet if async_start=True),
@@ -409,14 +413,19 @@ def update_connection_node(
 
 def _mark_start_failed(connector: Connector) -> None:
     """Mark ``connector``'s stored connection as not connected: only its
-    status, through the connector's own KG connector, so in the workspace the
-    runtime that tried to connect belongs to. The node of the request that
-    asked for the start is not written: the runtime reused for its URI may
-    belong to another workspace until B2.2 (BE-12), and a shared KG
-    connector may point at another workspace by the time a queued start
-    fails (BE-01)."""
+    status, through the connector's own KG connector, which is bound to the
+    workspace the runtime was created for (``update_connection_node``). The
+    node of the request that asked for the start is not written: the runtime
+    reused for its URI may belong to another workspace until B2.2 (BE-12),
+    and the shared KG connector may point at another workspace by the time a
+    queued start fails (BE-01)."""
+    connector.is_connected = False
     try:
-        connector.update_connection_status(False)
+        # Only the isConnected predicate, in one update: no other value of
+        # the stored node is read or written back.
+        connector.kg_connector.update_node(
+            {"uri": str(connector.uri), "isConnected": False}
+        )
     except Exception as e:
         logger.error(f"Could not mark connector {connector.uri} as not connected: {e}")
 

@@ -505,3 +505,40 @@ def test_a_queued_retry_failing_after_a_graph_change_keeps_both_connections(
     alice_connection = _node(api, "alice", CONNECTION)
     assert str(alice_connection.host) == "broker.invalid"
     assert alice_connection.isConnected is False
+
+
+def test_a_legacy_connection_start_failing_after_a_graph_change(elsewhere):
+    """A connection saved through ``POST /kg/connection`` (a route not
+    migrated yet, which uses the shared connector) keeps the graph it was
+    saved in. Its queued start fails after another request moved the shared
+    connector to Bob's graph, where a connection with the same URI and other
+    settings is stored: only Alice's status changes."""
+    api = elsewhere
+    _in_graph(api, "bob").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
+    )
+    select = SINDITKGConnector.set_graph_uri  # the fixture holds the shared one
+    select(api.kg, api.workspaces["alice"])
+    response = api.client.post(
+        "/kg/connection",
+        json={
+            "uri": CONNECTION,
+            "type": "mqtt",
+            "host": "broker.invalid",
+            "port": 1883,
+        },
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+    assert api.pool.queued  # the start waits in the pool
+    select(api.kg, api.workspaces["bob"])
+    FakeMQTTClient.unreachable = True
+    api.pool.drain()
+
+    bob_connection = _node(api, "bob", CONNECTION)
+    assert str(bob_connection.host) == "bob.invalid"
+    assert int(bob_connection.port) == 1884
+    assert bob_connection.isConnected is None
+    alice_connection = _node(api, "alice", CONNECTION)
+    assert str(alice_connection.host) == "broker.invalid"
+    assert alice_connection.isConnected is False
