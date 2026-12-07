@@ -11,6 +11,7 @@ route tests reuse the in-memory API of test_workspace_isolation.py.
 """
 
 import logging
+import re
 import types
 
 import pandas as pd
@@ -21,7 +22,10 @@ import sindit.connectors.connector_postgresql as connector_postgresql
 import tests.test_workspace_isolation as isolation
 from sindit.connectors.connector_factory import connector_factory, property_factory
 from sindit.connectors.connector_influxdb import InfluxDBConnector
-from sindit.connectors.connector_postgresql import PostgreSQLConnector
+from sindit.connectors.connector_postgresql import (
+    PostgreSQLConnector,
+    check_read_query,
+)
 from sindit.connectors.property_influxdb import InfluxDBProperty
 from sindit.connectors.property_postgresql import PostgreSQLProperty
 from sindit.knowledge_graph.graph_model import DatabaseProperty, TimeseriesProperty
@@ -35,8 +39,10 @@ EX = "http://example.org/b3-7a#"
 CONNECTION = EX + "postgresql-connection"
 PROPERTY = EX + "temperature"
 QUERY = "SELECT temperature FROM readings ORDER BY ts DESC LIMIT 1"
-# What the connector sends around a property's query.
-CONTROL = ("BEGIN READ ONLY", "ROLLBACK", "DISCARD ALL")
+# What the connector sends before and after a query.
+BEFORE = ["BEGIN READ ONLY", "SET LOCAL standard_conforming_strings = on"]
+AFTER = ["ROLLBACK", "DISCARD ALL"]
+CONTROL = (*BEFORE, *AFTER)
 
 
 class FakeCursor:
@@ -63,6 +69,9 @@ class FakeCursor:
 
     def fetchall(self):
         return self._rows
+
+    def fetchmany(self, size):
+        return self._rows[:size]
 
     def close(self):
         pass
@@ -169,7 +178,7 @@ def test_a_postgresql_property_with_only_a_query_is_created_and_polled(database)
     assert isinstance(prop, PostgreSQLProperty)
     assert prop.connector is connector
     connector.notify()
-    assert db.executed == ["BEGIN READ ONLY", QUERY, "ROLLBACK", "DISCARD ALL"]
+    assert db.executed == [*BEFORE, QUERY, *AFTER]
     assert float(_node(api, "alice", PROPERTY).propertyValue) == 21.5
 
 
@@ -212,8 +221,8 @@ def test_a_refused_or_failing_query_resets_the_session(db, message, caplog):
 
     assert value is None
     assert message in caplog.text
-    assert db.executed[0] == "BEGIN READ ONLY"
-    assert db.executed[-2:] == ["ROLLBACK", "DISCARD ALL"]
+    assert db.executed[:2] == BEFORE
+    assert db.executed[-2:] == AFTER
 
 
 def test_identifiers_win_over_a_query():
@@ -229,7 +238,78 @@ def test_identifiers_win_over_a_query():
 
     assert prop.query is None
     assert _polled(prop, _postgresql(db)) == 21.5
-    assert db.executed == ["SELECT f FROM t"]
+    assert db.executed == [*BEFORE, "SELECT f FROM t", *AFTER]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        QUERY,
+        QUERY + " ;  ",
+        "-- latest\nSELECT 'a;b' AS \"x;y\" /* ; /* nested */ ; */ FROM t;",
+        "SELECT 'it''s $5' FROM t",
+        "WITH r AS (SELECT * FROM t) SELECT max(v) FROM r",
+        "(SELECT 1)",
+        "select*from t",
+    ],
+)
+def test_one_read_query_is_accepted(query):
+    assert check_read_query(query) == query
+
+
+@pytest.mark.parametrize(
+    "query, message",
+    [
+        ("SELECT 1; DELETE FROM t", "one statement"),
+        ("COMMIT; SELECT 1", "one statement"),
+        ("COMMIT", "read query"),
+        ("SELECT 1 -- x\n; SET search_path = x", "one statement"),
+        ("SELECT 'a' /* ; */; DROP TABLE t", "one statement"),
+        ("SELECT E'\\''; DELETE FROM t; --'", "backslash"),
+        ("SELECT 'a\\'; DELETE FROM t", "backslash"),
+        ("SELECT $x$; DELETE FROM t; $x$", "$"),
+        ("SELECT foo$bar FROM t", "$"),
+        ("SELECT 'a", "unterminated"),
+        ("SELECT 1 /* /* */ ; DELETE FROM t", "unterminated"),
+        ("DELETE FROM t", "read query"),
+        ("  ", "empty"),
+    ],
+)
+def test_other_queries_are_refused(query, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        check_read_query(query)
+
+
+def test_a_property_with_several_statements_is_not_built_and_logged(caplog):
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        prop = _build(
+            "postgresql", _database_property(query="SELECT 1; COMMIT; DELETE FROM t")
+        )
+
+    assert prop is None
+    assert PROPERTY in caplog.text and "one statement" in caplog.text
+
+
+def test_identifier_conditions_cannot_add_a_statement(caplog):
+    """The identifier path's query is checked too: a condition value cannot
+    end the read-only transaction (selectors are parameterised in B3.7b)."""
+    db = FakeDatabase()
+    prop = _build(
+        "postgresql",
+        _database_property(
+            propertyIdentifiers={
+                "table": "t",
+                "field": "f",
+                "conditions": {"k": "x'; COMMIT; DELETE FROM t; --"},
+            }
+        ),
+    )
+
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        assert _polled(prop, _postgresql(db)) is None
+
+    assert db.executed == []
+    assert "one statement" in caplog.text
 
 
 def test_neither_query_nor_identifiers_is_not_built_and_logged(caplog):

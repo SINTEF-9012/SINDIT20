@@ -4,7 +4,10 @@ from datetime import datetime
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.knowledge_graph.graph_model import DatabaseProperty
 from sindit.util.log import logger
-from sindit.connectors.connector_postgresql import PostgreSQLConnector
+from sindit.connectors.connector_postgresql import (
+    PostgreSQLConnector,
+    check_read_query,
+)
 from sindit.connectors.connector_factory import ObjectBuilder, property_factory
 
 
@@ -128,6 +131,14 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
                 query = node.query
                 query = str(query).strip() if query is not None else ""
                 if query:
+                    try:
+                        check_read_query(query)
+                    except ValueError as e:
+                        logger.error(
+                            f"Node {uri} has an unusable query ({e}), "
+                            "cannot create PostgreSQLProperty."
+                        )
+                        return None
                     return PostgreSQLProperty(
                         uri=uri, query=query, kg_connector=kg_connector
                     )
