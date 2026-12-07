@@ -503,29 +503,31 @@ def test_a_url_written_during_a_resave_lands_only_on_its_own_object(
     check = threading.Thread(target=api.poller._check_uploads)
 
     def hold_poller(name, reads):
-        real = getattr(api.kg, name)
+        # On the class: the property and the route use connectors bound to
+        # the workspace (BE-01), not the shared one.
+        real = getattr(SINDITKGConnector, name)
 
-        def call(*args, **kwargs):
+        def call(self, *args, **kwargs):
             if threading.current_thread() is not check or poller_in_kg.is_set():
-                result = real(*args, **kwargs)
+                result = real(self, *args, **kwargs)
                 node = args[0] if args else None
                 if name == "save_node" and getattr(node, "key", None) == OTHER_KEY:
                     resaved.set()
                 return result
             if reads:  # hold the poller after it read the node
-                result = real(*args, **kwargs)
+                result = real(self, *args, **kwargs)
                 poller_in_kg.set()
                 release.wait()
                 return result
             poller_in_kg.set()  # hold the poller before it writes
             release.wait()
-            return real(*args, **kwargs)
+            return real(self, *args, **kwargs)
 
-        monkeypatch.setattr(api.kg, name, call)
+        monkeypatch.setattr(SINDITKGConnector, name, call)
 
     hold_poller("load_node_by_uri", reads=True)
     for write in ("save_node", "update_node", "update_node_if_matches"):
-        if hasattr(api.kg, write):  # update_node_if_matches is new
+        if hasattr(SINDITKGConnector, write):  # update_node_if_matches is new
             hold_poller(write, reads=False)
     resave = threading.Thread(
         target=_post,

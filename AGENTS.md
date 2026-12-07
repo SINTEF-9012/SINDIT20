@@ -163,7 +163,7 @@ Observer pattern implementation for data source integration:
 - `delete_node()` - Remove nodes
 - `find_node_by_attribute()` - Advanced search
 - `get_relationships_by_node()` - Load relationships
-- Named graph support via `set_graph_uri()`
+- Named graph support: `for_graph(graph_uri)` returns a connector bound to one workspace graph for its whole life (its `set_graph_uri()` raises). Code that works on a workspace gets such a connector passed to it; the shared `sindit_kg_connector` still has a graph that every login selects, for code not migrated yet (BE-01, "B2 design" in docs/review-2026-12-fix-plan.md)
 
 ### 6. API Endpoints
 All endpoints require OAuth2 authentication token.
@@ -267,7 +267,7 @@ connector = connector_factory.create("influxdb", host=..., port=...)
 `SINDITKGConnector` abstracts SPARQL operations behind a clean interface.
 
 ### 4. Named Graph Isolation
-Multi-tenant support via named graphs - each workspace has its own graph URI.
+Multi-tenant support via named graphs - each workspace has its own graph URI. A route takes `workspace: RequestWorkspace = Depends(get_request_workspace)` (`api/authentication_endpoints.py`) and uses `workspace.kg`, bound to the caller's workspace; runtime objects (connectors, properties, AI invokers, dataspace connectors) get the bound connector of their workspace when they are created (`kg_connector`), so their writes never follow another request's graph. Migrated so far: `GET /kg/node`; the routes that build connectors and properties (`POST /kg/connection`, `/kg/*_property`, `/kg/file`, `/kg/s3_object`, `/kg/property_collection`, the refresh routes) pass `workspace.kg` to `setup_connectors`; the dataspace module. A failed connection start sets only the stored status (`SINDITKGConnector.set_connection_status`).
 
 ## SPARQL Queries
 Query templates in `knowledge_graph/queries/`:

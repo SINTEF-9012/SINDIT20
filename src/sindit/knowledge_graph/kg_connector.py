@@ -8,6 +8,7 @@ from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import 
 from sindit.knowledge_graph.graph_model import (
     GRAPH_MODEL,
     KG_NS,
+    Connection,
     NodeURIClassMapping,
 )
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
@@ -21,10 +22,11 @@ from sindit.knowledge_graph.sparql_values import (
     sparql_int,
     sparql_iri,
     sparql_literal,
+    sparql_term,
     sparql_triples,
     sparql_value,
 )
-from rdflib import RDF, XSD, BNode, Graph, URIRef
+from rdflib import RDF, XSD, BNode, Graph, Literal, URIRef
 
 # from initialize_connectors import update_connection_node, update_propery_node
 
@@ -38,6 +40,9 @@ insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
 delete_blank_objects_query_file = "knowledge_graph/queries/delete_blank_objects.sparql"
 update_if_matches_query_file = "knowledge_graph/queries/update_if_matches.sparql"
+set_connection_status_query_file = (
+    "knowledge_graph/queries/set_connection_status.sparql"
+)
 get_uris_by_class_uri_query_file = (
     "knowledge_graph/queries/get_uris_by_class_uri.sparql"
 )
@@ -68,9 +73,19 @@ def _read_query(query_file: str) -> str:
 
 
 class SINDITKGConnector:
+    """Reads and writes one workspace graph of the knowledge graph.
+
+    The shared instance (``initialize_kg_connectors.sindit_kg_connector``)
+    still has a graph that every login selects (``set_graph_uri``) for code
+    that has not been given a workspace yet (BE-01, until B2.1). An instance
+    from :meth:`for_graph` is bound to one graph for its whole life: pass it
+    to the code that works on that workspace ("B2 design" in
+    docs/review-2026-12-fix-plan.md)."""
+
     def __init__(self, kg_service: SemanticKGPersistenceService):
         self.__kg_service = kg_service
         self.__graph_uri = KG_NS.DefaultGraph
+        self.__bound = False
 
     def get_graph_uri(self):
         return str(self.__graph_uri)
@@ -86,6 +101,13 @@ class SINDITKGConnector:
         )
 
     def set_graph_uri(self, uri: str):
+        if self.__bound:
+            # A worker holding this connector must keep writing to the
+            # workspace it was created for (BE-01).
+            raise RuntimeError(
+                "This KG connector is bound to one workspace graph; use "
+                "for_graph() for another graph."
+            )
         try:
             # check if uri is valid, otherwise concat it with the default graph uri
             if not uri.startswith("http"):
@@ -98,11 +120,13 @@ class SINDITKGConnector:
 
     def for_graph(self, graph_uri: str) -> "SINDITKGConnector":
         """Return a connector on the same KG service that reads and writes
-        ``graph_uri`` only. Neither connector's graph changes the other's, so
-        code without a user request (e.g. the dataspace callback) can read a
-        workspace without switching the shared connector's graph."""
+        ``graph_uri`` only, for its whole life (``set_graph_uri`` refuses to
+        change it). Neither connector's graph changes the other's, so a
+        request or a background worker can use its own workspace whatever
+        graph the shared connector is set to."""
         scoped = SINDITKGConnector(self.__kg_service)
         scoped.set_graph_uri(graph_uri)
+        scoped.__bound = True
         return scoped
 
     def get_graph_uris(self):
@@ -799,6 +823,28 @@ class SINDITKGConnector:
         result = self.__kg_service.graph_update(query)
         if not result.ok:
             raise Exception(f"Failed to update the node. Reason: {result.content}")
+        return True
+
+    def set_connection_status(self, connection_uri: str, is_connected: bool):
+        """Set the stored ``isConnected`` of the connection
+        ``connection_uri`` in this graph, replacing every stored value.
+
+        One SPARQL update: no other value of the node is read or written, and
+        nothing is written unless the connection is stored in this graph when
+        the update runs."""
+        query = self._query(
+            set_connection_status_query_file,
+            node_uri=sparql_iri(str(connection_uri)),
+            status_predicate=sparql_iri(str(Connection.mapping["isConnected"])),
+            status=sparql_term(Literal(bool(is_connected))),
+            rdf_type=sparql_iri(str(RDF.type)),
+            connection_class=sparql_iri(str(Connection.CLASS_URI)),
+        )
+        result = self.__kg_service.graph_update(query)
+        if not result.ok:
+            raise Exception(
+                f"Failed to set the connection status. Reason: {result.content}"
+            )
         return True
 
     def save_node(
