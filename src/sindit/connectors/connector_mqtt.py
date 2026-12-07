@@ -123,6 +123,15 @@ class MQTTConnector(Connector):
         )
 
         try:
+            # paho also calls this for a refused connection (BE-55): the
+            # status is then "not connected", and nothing is subscribed.
+            refused = getattr(rc, "is_failure", None)
+            if refused is None:
+                refused = rc != 0
+            if refused:
+                self.update_connection_status(False)
+                return
+
             # Update the knowledge graph with the new value
             self.update_connection_status(True)
 

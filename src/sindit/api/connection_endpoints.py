@@ -3,6 +3,7 @@ from sindit.connectors.setup_connectors import (
     initialize_connections_and_properties,
     refresh_connection,
     refresh_property,
+    when_all_ended,
 )
 from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 
@@ -44,30 +45,6 @@ def _collecting(collected: list, refresh) -> None:
         refresh()
 
 
-def _when_ended(collected: list, done) -> None:
-    """Call ``done`` once every future in ``collected`` has ended, also those
-    added meanwhile (by the work of a future, before it ends). Waits through
-    the futures' callbacks: no thread is held while the work runs."""
-    lock = threading.Lock()
-    state = {"seen": 0, "pending": 0, "called": False}
-
-    def check(future=None):
-        with lock:
-            if future is not None:
-                state["pending"] -= 1
-            new = collected[state["seen"] :]
-            state["seen"] += len(new)
-            state["pending"] += len(new)
-            call = state["pending"] == 0 and not state["called"]
-            state["called"] = state["called"] or call
-        for item in new:
-            item.add_done_callback(check)
-        if call:
-            done()
-
-    check()
-
-
 def _refresh_task(key: tuple[str, str], name: str, refresh):
     """The background task running ``refresh``: the refresh counts as
     running until the work it queued or relies on has ended (connection
@@ -87,7 +64,7 @@ def _refresh_task(key: tuple[str, str], name: str, refresh):
         except Exception as e:
             logger.error(f"Error in {name}: {e}")
         finally:
-            _when_ended(queued, ended)
+            when_all_ended(queued, ended)
 
     return run
 

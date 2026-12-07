@@ -57,6 +57,8 @@ _queued_work: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 # The pending update of each property, (workspace, property URI) -> a future
 # resolved when it has ended, for a refresh that finds it under way.
 _property_updates: dict[tuple[str, str], Future] = {}
+# The same for the pending update of each connection.
+_connection_updates: dict[tuple[str, str], Future] = {}
 
 
 def _collect(future) -> None:
@@ -85,6 +87,42 @@ def collect_queued_work(collected: list[Future]):
         yield collected
     finally:
         _queued_work.reset(token)
+
+
+def when_all_ended(collected: list[Future], done) -> None:
+    """Call ``done`` once every future in ``collected`` has ended, also those
+    added meanwhile (by the work of a future, before it ends). Waits through
+    the futures' callbacks: no thread is held while the work runs."""
+    lock = threading.Lock()
+    state = {"seen": 0, "pending": 0, "called": False}
+
+    def check(future=None):
+        with lock:
+            if future is not None:
+                state["pending"] -= 1
+            new = collected[state["seen"] :]
+            state["seen"] += len(new)
+            state["pending"] += len(new)
+            call = state["pending"] == 0 and not state["called"]
+            state["called"] = state["called"] or call
+        for item in new:
+            item.add_done_callback(check)
+        if call:
+            done()
+
+    check()
+
+
+def _tracked(ended: Future, fn):
+    """Run ``fn``; resolve ``ended`` once it has returned and the work it
+    made has ended (its starts with their handshakes, its queued work), so a
+    request finding it under way can wait for all of it."""
+    work = []
+    try:
+        with collect_queued_work(work):
+            return fn()
+    finally:
+        when_all_ended(work, lambda: ended.set_result(None))
 
 
 # The requests that change a connection's or a property's runtime, in the
@@ -160,6 +198,7 @@ def update_property_node(
     """
     require_vault_owner(username)
     key = registry_key(kg_connector, node.uri)
+    # Resolved when this update and the work it made have ended.
     ended = Future()
     with _registry_lock:
         ticket = _property_tickets.take(key, supersede=replace)
@@ -171,8 +210,9 @@ def update_property_node(
     if ticket is None:
         logger.debug(f"Property {node.uri} is being updated already")
         return None
+    _collect(ended)
 
-    def _update():
+    def _update_once():
         try:
             # One update of a property at a time: an older one finishes (and,
             # superseded, gives way) before a newer one attaches.
@@ -185,7 +225,9 @@ def update_property_node(
             with _registry_lock:
                 if _property_updates.get(key) is ended:
                     del _property_updates[key]
-            ended.set_result(None)
+
+    def _update():
+        return _tracked(ended, _update_once)
 
     if not async_start:
         return _update()
@@ -555,17 +597,31 @@ def update_connection_node(
     """
     require_vault_owner(username)
     key = registry_key(kg_connector, node.uri)
-    ticket = _connection_tickets.take(key, supersede=replace)
-    if ticket is None:
-        # Another update of this connection is in progress and decides.
-        with _registry_lock:
+    # Resolved when this update and the start it made (with its handshake)
+    # have ended.
+    ended = Future()
+    with _registry_lock:
+        ticket = _connection_tickets.take(key, supersede=replace)
+        if ticket is None:
+            # Another update of this connection is in progress and decides;
+            # a refresh waits for it.
+            _collect(_connection_updates.get(key))
             return connections.get(key)
-    try:
-        return _update_connection(
-            key, ticket, node, replace, async_start, username, kg_connector, reload
-        )
-    finally:
-        _connection_tickets.release(key, ticket)
+        _connection_updates[key] = ended
+    _collect(ended)
+
+    def _update():
+        try:
+            return _update_connection(
+                key, ticket, node, replace, async_start, username, kg_connector, reload
+            )
+        finally:
+            _connection_tickets.release(key, ticket)
+            with _registry_lock:
+                if _connection_updates.get(key) is ended:
+                    del _connection_updates[key]
+
+    return _tracked(ended, _update)
 
 
 def _update_connection(
@@ -589,6 +645,9 @@ def _update_connection(
         with _registry_lock:
             connector: Connector = connections.get(key)
         if connector is not None:
+            # A start under way (its handshake included) decides whether it
+            # is connected: a refresh waits for it.
+            _collect(getattr(connector, "start_ended", None))
             if not connector.is_connected:
                 _start_connector(key, connector, async_start)
             return connector
@@ -669,9 +728,9 @@ def _start_connector(key, connector: Connector, async_start: bool) -> None:
     _collect(ended)
 
     def release():
-        if start_lock is not None:
-            start_lock.release()
-        _end_after_handshake(connector, ended)
+        # The start is reserved until its handshake has ended: a refresh
+        # meanwhile waits for it instead of restarting the connector.
+        _end_after_handshake(connector, ended, start_lock)
 
     if async_start:
         _start_connector_async(key, connector, release)
@@ -682,14 +741,21 @@ def _start_connector(key, connector: Connector, async_start: bool) -> None:
         release()
 
 
-def _end_after_handshake(connector: Connector, ended: Future) -> None:
-    """Resolve ``ended`` once the connector's handshake has ended (at once
-    for a connector without one, or whose start failed)."""
+def _end_after_handshake(connector: Connector, ended: Future, start_lock) -> None:
+    """Once the connector's handshake has ended (at once for a connector
+    without one, or whose start failed), release ``start_lock`` and resolve
+    ``ended``."""
+
+    def end(_=None):
+        if start_lock is not None:
+            start_lock.release()
+        ended.set_result(None)
+
     handshake = getattr(connector, "handshake", None)
     if isinstance(handshake, Future):
-        handshake.add_done_callback(lambda _: ended.set_result(None))
+        handshake.add_done_callback(end)
     else:
-        ended.set_result(None)
+        end()
 
 
 def _write_status(connector, is_connected: bool) -> None:
