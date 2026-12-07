@@ -228,10 +228,15 @@ class DataspaceConnector(Connector):
         workspace (an asset without a workspace does not count)."""
         return asset_belongs_to(asset, self.uri, self.sindit_workspace_uri, strict=True)
 
-    def unpublish_node(self, node_uri: str) -> bool:
+    def unpublish_node(self, node_uri: str, keep_agreements: bool = False) -> bool:
         """Delete the offer of ``node_uri`` if this dataspace node published
         it in this workspace; an asset with its id that anyone else
-        published, or none, is left alone (False)."""
+        published, or none, is left alone (False).
+
+        With ``keep_agreements``, contract agreements are never deleted: an
+        asset one references keeps existing without its contract definition
+        (no longer offered; False), and a failed contract-definition delete
+        raises ``EDCManagementClientError``."""
         asset_id = self._asset_id(node_uri)
         existing = self.client.get_asset(asset_id)
         if existing is None or not self._published_here(existing):
@@ -244,8 +249,13 @@ class DataspaceConnector(Connector):
             )
             return False
         cd_id = contract_definition_id_for(asset_id)
-        cd_deleted = self.client.delete_contract_definition(cd_id)
-        asset_deleted = self.client.delete_asset(asset_id)
+        if keep_agreements:
+            cd_deleted = self.client.delete_contract_definition(cd_id, strict=True)
+            outcome = self.client.delete_asset_unless_agreed(asset_id)
+            asset_deleted = outcome == "deleted"
+        else:
+            cd_deleted = self.client.delete_contract_definition(cd_id)
+            asset_deleted = self.client.delete_asset(asset_id)
         logger.info(
             "Unpublished SINDIT node %s " "(asset=%s, cd_deleted=%s, asset_deleted=%s)",
             node_uri,
@@ -254,6 +264,37 @@ class DataspaceConnector(Connector):
             asset_deleted,
         )
         return asset_deleted
+
+    def withdraw_offers(self, node_uris: Iterable[str]) -> list[str]:
+        """Withdraw this dataspace node's offers of ``node_uris`` in this
+        workspace, under the current ids and the ids before decision 4 (for
+        a dataspace that is deleted, BE-20). Offers published by another
+        dataspace node or workspace are left alone, and contract agreements
+        are never deleted: an asset one references is kept, no longer
+        offered (decision 11 is open). Returns the URIs whose offers may
+        still be in the EDC because an EDC request failed."""
+        failed = []
+        for node_uri in node_uris:
+            try:
+                self.unpublish_node(node_uri, keep_agreements=True)
+                legacy_id = legacy_edc_asset_id(node_uri)
+                existing = self.client.get_asset(legacy_id)
+                if (
+                    existing is not None
+                    and self._published_here(existing)
+                    and is_legacy_asset(existing)
+                    and self._retire_legacy_asset(legacy_id, None) is None
+                ):
+                    failed.append(node_uri)
+            except Exception as e:  # noqa: BLE001
+                logger.error(
+                    "Dataspace %s: offer of %s not withdrawn: %s",
+                    self.uri,
+                    node_uri,
+                    e,
+                )
+                failed.append(node_uri)
+        return failed
 
     # ------------------------------------------------------------------- sync
 

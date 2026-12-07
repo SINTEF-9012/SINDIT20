@@ -11,6 +11,7 @@ from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
+from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.dataspace.connector_dataspace import _extract_node_uris
 from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
@@ -21,13 +22,14 @@ from sindit.dataspace.setup_dataspace import (
     forget_dataspace,
     legacy_callback_candidates,
     load_dataspaces_for_current_graph,
-    remove_dataspace_node,
     start_all_dataspaces,
+    take_down_dataspace,
     update_dataspace_node,
 )
 from sindit.initialize_authentication import workspaceService
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
+from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
 from sindit.util.log import logger
 
 # Depth at which the callback serves a published node (the node and its direct
@@ -259,27 +261,30 @@ def create_dataspace_management(
 @app.delete("/dataspace/management", tags=["Dataspace"])
 def delete_dataspace_management(
     uri: str,
-    ws: RequestWorkspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Delete a DataspaceManagement node.
 
-    1. Stop and forget the in-process ``DataspaceConnector``.
+    1. Stop the dataspace's connector, if it runs, and withdraw its offers
+       (assets and contract definitions) of the nodes it publishes from the
+       EDC (BE-20). Only offers this dataspace published in this workspace
+       are withdrawn (B2.3b, decision 4); contract agreements are never
+       deleted: an asset one references stays, no longer offered. If the
+       EDC cannot be reached, the offers stay; the callback no longer serves
+       them once the node is gone.
     2. Delete the ``DataspaceManagement`` node from the knowledge graph.
 
-    The dataspace's offers (assets and contract definitions) stay in the EDC.
-    Asset ids now include the workspace and the dataspace (B2.3b, decision 4),
-    but offers published before that have ids derived from the node URI
-    alone, which another workspace's dataspace on the same EDC may share.
-    Cleanup on delete stays off until it is made safe (B3.4a, BE-20).
+    The workspace's other dataspaces are not loaded or synced by this route.
     """
-    ds_node = _get_dataspace_node_or_404(uri, ws)
-    node_uri = str(ds_node.uri)
+    # No lock is kept for unknown URIs.
+    node_uri = str(_get_dataspace_node_or_404(uri, ws).uri)
 
     # Under the dataspace's lock: a start that read the node before it is
     # deleted cannot install its connector afterwards (BE-21).
     with dataspace_lock(ws.uri, node_uri):
-        # 1) Stop the in-process connector and remove it from the registry.
-        remove_dataspace_node(node_uri, workspace_uri=ws.uri)
+        ds_node = _get_dataspace_node_or_404(node_uri, ws)
+        # 1) Stop the connector and withdraw the dataspace's offers.
+        take_down_dataspace(ds_node, ws.user.username, kg_connector=ws.kg)
 
         # 2) Delete the KG node.
         try:
@@ -322,65 +327,66 @@ def test_dataspace_connection(
 
 
 @app.post("/dataspace/publish", tags=["Dataspace"])
+@one_write_per_workspace
 def publish_nodes_to_dataspace(
     uri: str,
     payload: DataspacePublishRequest,
-    ws: RequestWorkspace = Depends(_load_dataspaces),
+    workspace: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
-    """Add nodes to ``dataspaceAssets`` and push them to the EDC.
+    """Publish nodes to the EDC and add them to ``dataspaceAssets``.
 
-    The list is mutated and persisted *before* the EDC is contacted so a
-    later call can sync the catalog from the KG, then we either reuse an
-    existing connector or build a new one. ``update_dataspace_node`` runs
-    an initial ``connector.sync(node)`` for freshly built connectors, which
-    already publishes everything in ``dataspaceAssets``; we avoid
-    re-publishing in that case to keep the response time predictable.
+    Every URI is checked first: it must be an absolute IRI of a node in the
+    caller's workspace. The valid ones are published; only those whose
+    publish succeeded are added to ``dataspaceAssets`` (BE-63). The response
+    lists the URIs ``requested``, those ``published``, and per URI that was
+    not published the reason, in ``failed`` (``"invalid URI"``, ``"not
+    found"``, ``"dataspace not running"`` or ``"EDC publish failed"``).
+
+    Runs after other writes in the workspace, so a node deleted meanwhile is
+    not added.
     """
+    ws = workspace
     # One change of this dataspace at a time (startup retries too, BE-21).
     _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     with dataspace_lock(ws.uri, uri):
         ds_node = _get_dataspace_node_or_404(uri, ws)
         try:
-            existing = list(ds_node.dataspaceAssets or [])
-            existing_uris = {
-                str(getattr(item, "uri", item)) for item in existing if item is not None
-            }
-            for node_uri in payload.node_uris:
-                if node_uri not in existing_uris:
-                    existing.append(URIRefNode(uri=node_uri))
-                    existing_uris.add(node_uri)
-            ds_node.dataspaceAssets = existing
-            ws.kg.save_node(ds_node)
+            nodes, failed = _nodes_to_publish(ws, payload.node_uris)
 
-            _key = _connector_key(ws.uri, str(ds_node.uri))
-            connector = dataspace_connectors.get(_key)
-            connector_was_built_now = False
-            if connector is None:
-                connector = update_dataspace_node(
-                    ds_node,
-                    replace=False,
-                    username=ws.user.username,
-                    kg_connector=ws.kg,
+            connector = None
+            if nodes:
+                connector = dataspace_connectors.get(
+                    _connector_key(ws.uri, str(ds_node.uri))
                 )
-                connector_was_built_now = connector is not None
+                if connector is None:
+                    connector = update_dataspace_node(
+                        ds_node,
+                        replace=False,
+                        username=ws.user.username,
+                        kg_connector=ws.kg,
+                    )
 
             published: list[str] = []
-            if connector is not None and not connector_was_built_now:
-                # Existing connector: explicitly publish the requested nodes.
-                # For a freshly built connector update_dataspace_node has
-                # already called connector.sync(ds_node), which iterates
-                # dataspaceAssets and publishes them; doing it again here would
-                # just be a no-op upsert.
-                for node_uri in payload.node_uris:
-                    node = ws.kg.load_node_by_uri(node_uri)
-                    if node is None:
-                        logger.warning("Node %s not found, skipping publish", node_uri)
-                        continue
+            for node_uri, node in nodes.items():
+                if connector is None:
+                    failed[node_uri] = "dataspace not running"
+                    continue
+                try:
                     connector.publish_node(node)
-                    published.append(node_uri)
-            elif connector_was_built_now:
-                published = list(payload.node_uris)
-            return {"requested": payload.node_uris, "published": published}
+                except Exception as e:  # noqa: BLE001
+                    logger.error(
+                        "Dataspace %s: publishing %s failed: %s", uri, node_uri, e
+                    )
+                    failed[node_uri] = "EDC publish failed"
+                    continue
+                published.append(node_uri)
+
+            _list_published(ws, ds_node, published, connector)
+            return {
+                "requested": payload.node_uris,
+                "published": published,
+                "failed": failed,
+            }
         except Exception as e:
             logger.error(f"Error publishing to dataspace {uri}: {e}")
             raise HTTPException(status_code=500, detail=str(e))
@@ -632,3 +638,45 @@ def _published_node_uris(workspace_kg, dataspace_uri: str) -> set[str]:
     if not isinstance(ds_node, DataspaceManagement):
         return set()
     return set(_extract_node_uris(ds_node.dataspaceAssets))
+
+
+def _nodes_to_publish(ws: RequestWorkspace, node_uris: list[str]):
+    """The nodes of ``node_uris`` in the caller's workspace, by URI (each
+    once), and the reason for each URI that is not one (BE-63). A failed
+    knowledge graph query raises."""
+    nodes: dict = {}
+    failed: dict[str, str] = {}
+    for node_uri in node_uris:
+        if node_uri in nodes or node_uri in failed:
+            continue
+        try:
+            sparql_iri(node_uri)
+        except InvalidSparqlValue:
+            failed[node_uri] = "invalid URI"
+            continue
+        try:
+            node = ws.kg.load_node_by_uri(node_uri)
+        except _NODE_ABSENT_ERRORS:
+            node = None
+        if node is None:
+            failed[node_uri] = "not found"
+        else:
+            nodes[node_uri] = node
+    return nodes, failed
+
+
+def _list_published(ws: RequestWorkspace, ds_node, published: list[str], connector):
+    """Add the URIs just ``published`` to the dataspace's published list. If
+    that cannot be saved, the offers of URIs that were not listed before are
+    withdrawn again (they would not be served) and the error is raised."""
+    listed = list(ds_node.dataspaceAssets or [])
+    listed_uris = set(_extract_node_uris(listed))
+    added = [u for u in published if u not in listed_uris]
+    if not added:
+        return
+    ds_node.dataspaceAssets = listed + [URIRefNode(uri=u) for u in added]
+    try:
+        ws.kg.save_node(ds_node)
+    except Exception:
+        connector.withdraw_offers(added)
+        raise

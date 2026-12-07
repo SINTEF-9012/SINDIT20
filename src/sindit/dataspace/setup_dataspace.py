@@ -15,7 +15,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from sindit.dataspace.connector_dataspace import DataspaceConnector
+from sindit.dataspace.connector_dataspace import DataspaceConnector, _extract_node_uris
 from sindit.initialize_vault import (
     UnresolvedSecret,
     require_vault_owner,
@@ -334,6 +334,52 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
     except Exception as e:  # noqa: BLE001
         logger.warning("Error stopping dataspace connector %s: %s", node_uri, e)
     return True
+
+
+def take_down_dataspace(
+    node: DataspaceManagement,
+    username: str | None,
+    *,
+    kg_connector: SINDITKGConnector,
+) -> list[str]:
+    """Stop the dataspace ``node`` of ``kg_connector``'s workspace and
+    withdraw its EDC offers of the nodes it lists, before its node is
+    deleted (BE-20). Call with the dataspace's lock held.
+
+    Only a registered connector is stopped; the workspace's other dataspaces
+    are neither loaded nor synced. If none runs (never started, or not yet
+    after a restart), the offers are withdrawn through a connector built from
+    the node and its owner's vault for this only: not started, not synced,
+    not registered. Only this dataspace node's offers in this workspace are
+    withdrawn, and contract agreements are kept
+    (:meth:`DataspaceConnector.withdraw_offers`). Returns the listed URIs
+    whose offers may still be in the EDC; the delete goes on regardless.
+    """
+    require_vault_owner(username)
+    workspace_uri = kg_connector.get_graph_uri()
+    node_uri = str(node.uri)
+    with _lock:
+        connector = dataspace_connectors.get(_connector_key(workspace_uri, node_uri))
+    if connector is not None:
+        remove_dataspace_node(node_uri, workspace_uri=workspace_uri)
+    listed = _extract_node_uris(getattr(node, "dataspaceAssets", None))
+    if not listed:
+        return []
+    if connector is None:
+        try:
+            connector = _build_connector_from_node(node, username, kg_connector)
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                "Dataspace %s: no connector to withdraw offers: %s", node_uri, e
+            )
+    if connector is None:
+        logger.warning(
+            "Dataspace %s deleted without withdrawing its %d EDC offer(s)",
+            node_uri,
+            len(listed),
+        )
+        return listed
+    return connector.withdraw_offers(listed)
 
 
 # --------------------------------------------------------------------- init
