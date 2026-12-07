@@ -2862,3 +2862,38 @@ def test_a_writer_that_stops_waiting_does_not_keep_the_lock(handed_over):
         await asyncio.wait_for(lock.acquire(), timeout=1)
 
     asyncio.run(run())
+
+
+def test_a_cancelled_writer_keeps_the_lock_until_its_route_has_ended():
+    """A request cancelled while its route runs in a worker: the next write
+    in the workspace starts only after that route has ended."""
+    from sindit.api.workspace_writes import one_write_per_workspace
+
+    entered, release = threading.Event(), threading.Event()
+    order = []
+
+    @one_write_per_workspace
+    def slow(workspace):
+        entered.set()
+        release.wait(timeout=MEET_TIMEOUT)
+        order.append("first ended")
+
+    @one_write_per_workspace
+    def next_write(workspace):
+        order.append("second")
+
+    async def run():
+        workspace = types.SimpleNamespace(uri=EX + "cancelled-writer")
+        first = asyncio.ensure_future(slow(workspace=workspace))
+        assert await asyncio.to_thread(entered.wait, MEET_TIMEOUT)
+        first.cancel()
+        await asyncio.wait({first}, timeout=0.2)
+        second = asyncio.ensure_future(next_write(workspace=workspace))
+        await asyncio.sleep(0.2)
+        assert order == []
+        release.set()
+        await asyncio.wait_for(second, timeout=MEET_TIMEOUT)
+        await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(run())
+    assert order == ["first ended", "second"]

@@ -91,11 +91,26 @@ def one_write_per_workspace(route):
     async def locked(*args, **kwargs):
         lock = workspace_write_lock(kwargs["workspace"].uri)
         await lock.acquire()
+        # The lock is released by whoever claims the route first: its worker
+        # when the route has ended (also if this request is cancelled
+        # meanwhile), or this request if it is cancelled before the worker
+        # started (the worker then does not run the route).
+        claim = threading.Lock()
+
+        def run():
+            if not claim.acquire(blocking=False):
+                return None
+            try:
+                return route(*args, **kwargs)
+            finally:
+                lock.release()
+
         try:
-            # Not cancellable: the lock is released when the route has ended.
-            return await run_in_threadpool(route, *args, **kwargs)
-        finally:
-            lock.release()
+            return await run_in_threadpool(run)
+        except BaseException:
+            if claim.acquire(blocking=False):
+                lock.release()
+            raise
 
     locked.one_write_per_workspace = True
     return locked
