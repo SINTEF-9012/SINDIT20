@@ -2508,3 +2508,112 @@ def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(fresh, monkeyp
     connector_b.thread.join(timeout=MEET_TIMEOUT)
     assert _refresh_running(api, "alice") is False
     assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+# Blocking calls (BE-24)
+
+# Routes that stay async: they do no blocking I/O (their dependencies run in
+# the thread pool).
+ASYNC_ROUTES = {
+    "/health/live",
+    "/health/ready",
+    "/users/me/",
+    "/connections/refresh",
+    "/connections/refresh/status",
+    "/ai_inference/refresh",
+}
+
+
+def _health_route(api):
+    """GET /health/live on the test app (run_sindit.py adds it to the real
+    one)."""
+    from sindit.api import health_endpoints
+
+    if not any(getattr(r, "path", None) == "/health/live" for r in api.app.routes):
+        api.app.add_api_route(
+            "/health/live", health_endpoints.get_live_status, status_code=204
+        )
+
+
+def test_routes_and_dependencies_with_blocking_calls_are_not_async(api):
+    """FastAPI runs ``def`` routes and dependencies in its thread pool, and
+    ``async def`` ones on the event loop that serves every request."""
+    from fastapi.routing import APIRoute
+
+    from sindit.api import authentication_endpoints as auth
+
+    async_routes = {
+        route.path
+        for route in api.app.routes
+        if isinstance(route, APIRoute) and inspect.iscoroutinefunction(route.endpoint)
+    }
+    assert async_routes <= ASYNC_ROUTES
+    for dependency in (
+        auth.get_current_user,
+        auth.get_request_workspace,
+        auth.get_current_active_user,
+        auth.login_for_access_token,
+    ):
+        assert not inspect.iscoroutinefunction(dependency), dependency
+
+
+@pytest.mark.parametrize("path", READS)
+def test_a_slow_graphdb_query_does_not_block_a_health_request(fresh, monkeypatch, path):
+    """While one request waits for GraphDB, another is answered."""
+    api = fresh
+    _seed(api)
+    _health_route(api)
+    entered, release = threading.Event(), threading.Event()
+    query = api.kg_service.graph_query
+
+    def slow(*args):
+        entered.set()
+        release.wait(timeout=4 * MEET_TIMEOUT)
+        return query(*args)
+
+    monkeypatch.setattr(api.kg_service, "graph_query", slow)
+    # One event loop serves every request, as uvicorn's does.
+    with TestClient(api.app) as client, ThreadPoolExecutor(2) as pool:
+        read = pool.submit(
+            client.get,
+            path,
+            params=_read_params(path, "alice"),
+            headers=_auth(api, "alice"),
+        )
+        try:
+            assert entered.wait(MEET_TIMEOUT)
+            health = pool.submit(client.get, "/health/live")
+            assert health.result(timeout=MEET_TIMEOUT).status_code == 204
+            assert not read.done()
+        finally:
+            release.set()
+        response = read.result(timeout=4 * MEET_TIMEOUT)
+        assert response.status_code == 200, response.text
+
+
+def test_a_slow_stream_query_leaves_the_event_loop_free(fresh):
+    """/kg/stream polls the node in the thread pool."""
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowKG:
+        def load_node_by_uri(self, uri):
+            entered.set()
+            release.wait(timeout=MEET_TIMEOUT)
+            return types.SimpleNamespace(
+                propertyValueTimestamp=1, model_dump_json=lambda indent: "{}"
+            )
+
+    async def first_chunk():
+        chunks = fresh.kg_endpoints.get_streaming_property(SlowKG(), NODE)
+        task = asyncio.ensure_future(chunks.__anext__())
+        try:
+            # This coroutine runs while the query waits.
+            assert await asyncio.to_thread(entered.wait, MEET_TIMEOUT)
+            assert not task.done()
+        finally:
+            release.set()
+        chunk = await task
+        await chunks.aclose()
+        return chunk
+
+    assert asyncio.run(first_chunk()) == "{}\n"

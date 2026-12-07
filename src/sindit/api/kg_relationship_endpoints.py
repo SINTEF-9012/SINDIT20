@@ -21,7 +21,7 @@ _relationship_adapter = TypeAdapter(RelationshipUnion)
 
 
 @app.get("/kg/relationship_types", tags=["Knowledge Graph"])
-async def get_all_relationship_types(
+def get_all_relationship_types(
     current_user: User = Depends(get_current_active_user),
 ) -> list:
     """
@@ -35,7 +35,7 @@ async def get_all_relationship_types(
 
 
 @app.post("/kg/relationship", tags=["Knowledge Graph"])
-async def create_relationship(
+def create_relationship(
     data: dict = Body(...),
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
@@ -57,7 +57,7 @@ async def create_relationship(
     response_model_exclude_none=True,
     response_model=List[RelationshipUnion],
 )
-async def get_relationship_by_node(
+def get_relationship_by_node(
     node_uri: str, workspace: RequestWorkspace = Depends(get_request_workspace)
 ):
     """
@@ -77,7 +77,7 @@ async def get_relationship_by_node(
     response_model_exclude_none=True,
     response_model=List[RelationshipUnion],
 )
-async def get_all_relationships(
+def get_all_relationships(
     workspace: RequestWorkspace = Depends(get_request_workspace),
     skip: int = 0,
     limit: int = 10,
@@ -93,7 +93,7 @@ async def get_all_relationships(
 
 
 @app.delete("/kg/relationship", tags=["Knowledge Graph"])
-async def delete_relationship(
+def delete_relationship(
     relationship_uri: str,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:

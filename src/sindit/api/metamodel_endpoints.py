@@ -11,7 +11,7 @@ from sindit.api.api import app
     "/metamodel/search_unit",
     tags=["Metamodel"],
 )
-async def search_unit(
+def search_unit(
     search_term: str, current_user: User = Depends(get_current_active_user)
 ):
     """
@@ -28,9 +28,7 @@ async def search_unit(
     "/metamodel/unit",
     tags=["Metamodel"],
 )
-async def get_unit_by_uri(
-    uri: str, current_user: User = Depends(get_current_active_user)
-):
+def get_unit_by_uri(uri: str, current_user: User = Depends(get_current_active_user)):
     """
     Get a unit in the meta-model based on its URI.
     """
@@ -45,7 +43,7 @@ async def get_unit_by_uri(
     "/metamodel/get_all_units",
     tags=["Metamodel"],
 )
-async def get_all_units(current_user: User = Depends(get_current_active_user)):
+def get_all_units(current_user: User = Depends(get_current_active_user)):
     """
     Get all units in the meta-model.
     Warning: This can be a large response.
@@ -61,7 +59,7 @@ async def get_all_units(current_user: User = Depends(get_current_active_user)):
     "/metamodel/get_data_type",
     tags=["Metamodel"],
 )
-async def get_all_data_type(
+def get_all_data_type(
     current_user: User = Depends(get_current_active_user),
 ):
     """

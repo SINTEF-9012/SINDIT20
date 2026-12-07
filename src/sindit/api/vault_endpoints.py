@@ -46,7 +46,7 @@ class StoreSecretRequest(BaseModel):
         500: STORAGE_ERROR,
     },
 )
-async def store_secret(
+def store_secret(
     payload: StoreSecretRequest | None = Body(None),
     secret_path: str
     | None = Query(

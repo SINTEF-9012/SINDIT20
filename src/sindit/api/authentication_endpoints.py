@@ -21,7 +21,7 @@ from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
 
-async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> User:
+def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> User:
     return authService.verify_token(token)
 
 
@@ -38,7 +38,7 @@ class RequestWorkspace:
     kg: SINDITKGConnector
 
 
-async def get_request_workspace(
+def get_request_workspace(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> RequestWorkspace:
     """Dependency: the active caller and their workspace, read once per
@@ -59,14 +59,14 @@ async def get_request_workspace(
     return RequestWorkspace(user=current_user, uri=kg.get_graph_uri(), kg=kg)
 
 
-async def get_current_active_user(
+def get_current_active_user(
     workspace: Annotated[RequestWorkspace, Depends(get_request_workspace)],
 ) -> User:
     return workspace.user
 
 
 @app.post("/token", tags=["Vault"])
-async def login_for_access_token(
+def login_for_access_token(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ) -> Token:
     access_token = authService.create_access_token(

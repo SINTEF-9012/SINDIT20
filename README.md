@@ -75,6 +75,8 @@ python run_test.py
 
 Go to localhost:7200 to configure graphdb
 
+Each GraphDB query and update waits at most `GRAPHDB_TIMEOUT` seconds (default 60) to connect and for an answer; past it, the call fails with a timeout error and is not retried.
+
 ### Local account
 With in-memory authentication (`USE_KEYCLOAK=False`, the default of `dev_environment_backend.env`), a local run reads its accounts from `src/sindit/environment_and_configuration/user.json`. That file is not in the repository (it is git-ignored): each developer creates their own. Without it the backend stops at startup with an error that names the file and these steps. (After pulling the change that removed the tracked file, git deletes the old file from your checkout; its development accounts had passwords known from the repository and are gone on purpose.)
 

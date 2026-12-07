@@ -30,7 +30,7 @@ DEFAULT_AI_DEPLOYMENT_DEPTH = 2
 
 
 @app.post("/ai_deployment/deployment", tags=["AI"])
-async def create_ai_deployment(
+def create_ai_deployment(
     node: AIModelDeployment,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -71,7 +71,7 @@ async def create_ai_deployment(
     response_model=AIModelDeployment,
     summary="Get AI Deployment",
 )
-async def get_ai_deployment(
+def get_ai_deployment(
     node_uri: str,
     depth: int = DEFAULT_AI_DEPLOYMENT_DEPTH,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -97,7 +97,7 @@ async def get_ai_deployment(
     response_model=list[AIModelDeployment],
     summary="Get all AI Deployments",
 )
-async def get_all_ai_deployments(
+def get_all_ai_deployments(
     depth: int = DEFAULT_AI_DEPLOYMENT_DEPTH,
     skip: int = 0,
     limit: int = 10,
