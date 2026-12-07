@@ -51,6 +51,24 @@ from sindit.connectors.streaming_path import (
 
 from sindit.api.api import app
 
+# Every node class the loaders build (``NodeURIClassMapping``, with the AI
+# classes): the answer of a route that returns nodes of any class. A class
+# missing here makes such a route fail when it finds one (BE-22).
+AnyNode = Union[
+    AIModelDeployment,
+    AIInferenceProperty,
+    AbstractAsset,
+    SINDITKG,
+    Connection,
+    AbstractAssetProperty,
+    DatabaseProperty,
+    StreamingProperty,
+    TimeseriesProperty,
+    File,
+    S3ObjectProperty,
+    PropertyCollection,
+]
+
 
 @app.get("/kg/node_types", tags=["Knowledge Graph"])
 def get_all_node_types(
@@ -70,20 +88,7 @@ def get_all_node_types(
     "/kg/node",
     tags=["Knowledge Graph"],
     response_model_exclude_none=True,
-    response_model=Union[
-        AIModelDeployment,
-        AIInferenceProperty,
-        AbstractAsset,
-        SINDITKG,
-        Connection,
-        AbstractAssetProperty,
-        DatabaseProperty,
-        StreamingProperty,
-        TimeseriesProperty,
-        File,
-        S3ObjectProperty,
-        PropertyCollection,
-    ],
+    response_model=AnyNode,
 )
 def get_node_by_uri(
     node_uri: str,
@@ -105,22 +110,7 @@ def get_node_by_uri(
     "/kg/nodes_by_type",
     tags=["Knowledge Graph"],
     response_model_exclude_none=True,
-    response_model=List[
-        Union[
-            AIModelDeployment,
-            AIInferenceProperty,
-            AbstractAsset,
-            SINDITKG,
-            Connection,
-            AbstractAssetProperty,
-            DatabaseProperty,
-            StreamingProperty,
-            TimeseriesProperty,
-            File,
-            S3ObjectProperty,
-            PropertyCollection,
-        ]
-    ],
+    response_model=List[AnyNode],
 )
 def get_nodes_by_type(
     type_uri: str,
@@ -147,22 +137,7 @@ def get_nodes_by_type(
     "/kg/nodes",
     tags=["Knowledge Graph"],
     response_model_exclude_none=True,
-    response_model=List[
-        Union[
-            AIModelDeployment,
-            AIInferenceProperty,
-            AbstractAsset,
-            SINDITKG,
-            Connection,
-            AbstractAssetProperty,
-            DatabaseProperty,
-            StreamingProperty,
-            TimeseriesProperty,
-            File,
-            S3ObjectProperty,
-            PropertyCollection,
-        ]
-    ],
+    response_model=List[AnyNode],
 )
 def get_all_nodes(
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -719,6 +694,10 @@ async def get_streaming_property(
         await asyncio.sleep(refresh_rate)
 
 
+# Properties whose value a background runtime updates (BE-61).
+_STREAMED_PROPERTIES = (StreamingProperty, TimeseriesProperty, AIInferenceProperty)
+
+
 @app.get("/kg/stream", tags=["Knowledge Graph"])
 def stream_property(
     node_uri: str,
@@ -726,11 +705,12 @@ def stream_property(
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """
-    Streams updates from a streaming or timeseries property node in the knowledge
-    graph.
+    Streams updates from a streaming, timeseries or AI inference property node
+    in the knowledge graph.
 
     This endpoint enters an **infinite loop**, continuously checking for updates
-    from a specified node (either a StreamingProperty or TimeseriesProperty) and
+    from a specified node (a StreamingProperty, TimeseriesProperty or
+    AIInferenceProperty) and
     streaming new data to the client in real time.
 
     **Important**: The client must handle this continuous stream of data, as the
@@ -740,7 +720,7 @@ def stream_property(
 
     Parameters:
     - node_uri (str): The URI of the node to stream. Must refer to a
-      StreamingProperty or TimeseriesProperty.
+      StreamingProperty, TimeseriesProperty or AIInferenceProperty.
     - refresh_rate (int): The interval in seconds at which the node's state is
       checked for updates. Defaults to 5 seconds, with a minimum refresh rate of
       1 second.
@@ -764,11 +744,10 @@ def stream_property(
         # Perform a pre-check to verify if the node exists
         # and is valid before starting the streaming response.
         node = workspace.kg.load_node_by_uri(node_uri)
-        if not isinstance(node, StreamingProperty) and not isinstance(
-            node, TimeseriesProperty
-        ):
+        if not isinstance(node, _STREAMED_PROPERTIES):
             raise ValueError(
-                f"Node {node_uri} is not a streaming or timeseries property"
+                f"Node {node_uri} is not a streaming, timeseries or"
+                " AI inference property"
             )
 
         # If the pre-check passes, then start the streaming response
@@ -790,20 +769,7 @@ def stream_property(
     "/kg/advanced_search_node",
     tags=["Knowledge Graph"],
     response_model_exclude_none=True,
-    response_model=List[
-        Union[
-            AbstractAsset,
-            SINDITKG,
-            Connection,
-            AbstractAssetProperty,
-            DatabaseProperty,
-            StreamingProperty,
-            TimeseriesProperty,
-            File,
-            S3ObjectProperty,
-            PropertyCollection,
-        ]
-    ],
+    response_model=List[AnyNode],
 )
 def advanced_search_node(
     type_uri: str = None,

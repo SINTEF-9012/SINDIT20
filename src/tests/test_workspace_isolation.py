@@ -44,6 +44,7 @@ import sys
 import threading
 import time
 import types
+import typing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -62,6 +63,7 @@ from sindit.knowledge_graph.graph_model import (
     AbstractAsset,
     Connection,
     DatabaseProperty,
+    NodeURIClassMapping,
     S3ObjectProperty,
     StreamingProperty,
     TimeseriesProperty,
@@ -1223,6 +1225,107 @@ def test_the_stream_generator_keeps_its_workspace(seeded):
             await chunks.aclose()
 
     assert json.loads(asyncio.run(first()))["propertyDescription"] == "alice's"
+
+
+# AI nodes in search and stream (BE-22, BE-61)
+
+NODE_ROUTES = ("/kg/node", "/kg/nodes", "/kg/nodes_by_type", "/kg/advanced_search_node")
+
+
+def _model_classes(annotation):
+    """The classes named in a response model (``List[Union[...]]``)."""
+    args = typing.get_args(annotation)
+    if not args:
+        return {annotation}
+    return set().union(*(_model_classes(arg) for arg in args))
+
+
+@pytest.mark.parametrize("path", NODE_ROUTES)
+def test_every_node_class_can_be_returned_by_the_node_routes(api, path):
+    """A route that loads nodes of any class lists every class the loader
+    can build (``NodeURIClassMapping``), else FastAPI rejects its answer."""
+    (route,) = [
+        r
+        for r in api.app.routes
+        if getattr(r, "path", None) == path and "GET" in r.methods
+    ]
+
+    missing = set(NodeURIClassMapping.values()) - _model_classes(route.response_model)
+
+    assert not missing, sorted(c.__name__ for c in missing)
+
+
+def _prediction(**values):
+    return AIInferenceProperty(
+        uri=PREDICTION,
+        label="alice's prediction",
+        responseField="predictions.0",
+        **values,
+    )
+
+
+@pytest.mark.parametrize(
+    "attribute, value, field",
+    [
+        ("deploymentDescription", "alice's deployment", "deploymentDescription"),
+        ("responseField", "predictions.0", "responseField"),
+    ],
+)
+def test_an_advanced_search_returns_matching_ai_nodes(seeded, attribute, value, field):
+    api = seeded
+    _in_graph(api, "alice").save_node(_prediction())
+
+    response = api.client.get(
+        "/kg/advanced_search_node",
+        params={"attribute": attribute, "attribute_value": value, "operator": "eq"},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 200, response.text
+    (node,) = response.json()
+    assert node[field] == value
+
+
+def _first_chunk(api, monkeypatch):
+    """Stop the route's generator, which loops until the client leaves,
+    after its first chunk."""
+    real = api.kg_endpoints.get_streaming_property
+
+    async def first_chunk(**kwargs):
+        chunks = real(**kwargs)
+        yield await chunks.__anext__()
+        await chunks.aclose()
+
+    monkeypatch.setattr(api.kg_endpoints, "get_streaming_property", first_chunk)
+
+
+def test_a_stream_accepts_an_inference_property(seeded, monkeypatch):
+    api = seeded
+    _in_graph(api, "alice").save_node(
+        _prediction(propertyValue="0.93", propertyValueTimestamp="2026-12-07T10:00:00")
+    )
+    _first_chunk(api, monkeypatch)
+
+    response = api.client.get(
+        "/kg/stream", params={"node_uri": PREDICTION}, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 200, response.text
+    node = json.loads(response.text)
+    assert (node["propertyValue"], node["responseField"]) == ("0.93", "predictions.0")
+
+
+def test_a_stream_still_refuses_a_node_that_is_no_streamed_property(
+    seeded, monkeypatch
+):
+    api = seeded
+    _first_chunk(api, monkeypatch)
+
+    response = api.client.get(
+        "/kg/stream", params={"node_uri": DEPLOYMENT}, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code >= 400
 
 
 def test_invoke_passes_the_callers_workspace(seeded, monkeypatch):
