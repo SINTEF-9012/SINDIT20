@@ -363,9 +363,9 @@ def update_connection_node(
             connector: Connector = connections[node_uri]
             if connector is not None and not connector.is_connected:
                 if async_start:
-                    _start_connector_async(connector, node)
+                    _start_connector_async(connector, node, kg)
                 else:
-                    _start_connector_sync(connector, node)
+                    _start_connector_sync(connector, node, kg)
             return connector
 
         connector = create_connector(node, username=username, kg_connector=kg)
@@ -384,9 +384,9 @@ def update_connection_node(
             connections[node_uri] = connector
 
             if async_start:
-                _start_connector_async(connector, node)
+                _start_connector_async(connector, node, kg)
             else:
-                _start_connector_sync(connector, node)
+                _start_connector_sync(connector, node, kg)
 
             return connector
     except UnresolvedSecret as e:
@@ -407,8 +407,13 @@ def update_connection_node(
     return None
 
 
-def _start_connector_sync(connector: Connector, node: Connection):
-    """Start connector synchronously."""
+def _start_connector_sync(
+    connector: Connector, node: Connection, kg: SINDITKGConnector
+):
+    """Start connector synchronously. If it fails, ``node`` is marked as not
+    connected through ``kg``, the connector of the workspace ``node`` was
+    read from: never another workspace's (the connector reused for the same
+    URI may belong to one until B2.2, BE-12)."""
     try:
         # Stop the connector first to ensure a fresh start
         try:
@@ -422,18 +427,14 @@ def _start_connector_sync(connector: Connector, node: Connection):
     except Exception as e:
         logger.error(f"Error starting connector {connector.uri}: {e}")
         node.isConnected = False
-        _connector_kg(connector).save_node(node)
+        kg.save_node(node)
 
 
-def _connector_kg(connector: Connector) -> SINDITKGConnector:
-    """The KG connector of the workspace ``connector`` was created for (the
-    shared one for connectors built without it)."""
-    kg = getattr(connector, "kg_connector", None)
-    return kg if kg is not None else sindit_kg_connector
-
-
-def _start_connector_async(connector: Connector, node: Connection):
-    """Start connector in a background thread."""
+def _start_connector_async(
+    connector: Connector, node: Connection, kg: SINDITKGConnector
+):
+    """Start connector in a background thread. A failed start is saved as in
+    ``_start_connector_sync``."""
     connector_uri = str(connector.uri)
 
     # Check if already running
@@ -463,7 +464,7 @@ def _start_connector_async(connector: Connector, node: Connection):
             )
             try:
                 node.isConnected = False
-                _connector_kg(connector).save_node(node)
+                kg.save_node(node)
             except Exception:
                 pass
         finally:

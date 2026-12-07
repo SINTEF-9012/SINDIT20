@@ -64,6 +64,7 @@ MEET_TIMEOUT = 5
 _FRESH = (
     "sindit.api.api",
     "sindit.api.authentication_endpoints",
+    "sindit.api.connection_endpoints",
     "sindit.api.kg_endpoints",
     "sindit.connectors.setup_connectors",
     "sindit.dataspace.setup_dataspace",
@@ -189,6 +190,7 @@ def api(tmp_path_factory):
         try:
             from sindit.api.api import app
             import sindit.api.authentication_endpoints  # noqa: F401 - /users/me/
+            import sindit.api.connection_endpoints  # noqa: F401 - refresh routes
             import sindit.api.kg_endpoints  # noqa: F401 - node routes
             import sindit.connectors.setup_connectors as setup_connectors
             from sindit.authentication.models import User
@@ -444,3 +446,27 @@ def test_the_property_keeps_the_graph_it_was_created_for(elsewhere):
     ):
         assert runtime.kg_connector is not api.kg
         assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
+
+
+def test_a_failed_retry_keeps_both_workspaces_connections(elsewhere):
+    """Bob's refresh meets Alice's disconnected connector registered under
+    the same connection URI (the registry is keyed by URI until B2.2, BE-12).
+    Its failed restart marks Bob's connection as not connected in Bob's
+    workspace and does not copy Bob's settings into Alice's."""
+    api = elsewhere
+    _post_alices_property(api)
+    _in_graph(api, "bob").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
+    )
+    FakeMQTTClient.unreachable = True
+
+    response = api.client.post("/connections/refresh", headers=_auth(api, "bob"))
+    assert response.status_code == 200, response.text
+    api.pool.drain()
+
+    alice_connection = _node(api, "alice", CONNECTION)
+    assert str(alice_connection.host) == "broker.invalid"
+    assert int(alice_connection.port) == 1883
+    bob_connection = _node(api, "bob", CONNECTION)
+    assert str(bob_connection.host) == "bob.invalid"
+    assert bob_connection.isConnected is False
