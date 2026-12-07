@@ -2421,6 +2421,30 @@ def test_creating_a_stored_dataspace_uri_is_refused_and_changes_nothing(fresh):
     assert api.registry[key] is running
 
 
+def test_a_refused_dataspace_create_starts_nothing(fresh):
+    """Round 1, finding 2: a stored dataspace whose connector does not run
+    (its workspace not loaded yet). The refused create neither starts nor
+    syncs it."""
+    api = fresh
+    dataspace_uri = EX + "stored-not-running"
+    _in_graph(api, api.workspaces["alice"]).save_node(
+        DataspaceManagement(
+            **_dataspace_body(dataspace_uri, sinditWorkspaceUri=api.workspaces["alice"])
+        )
+    )
+
+    response = api.client.post(
+        "/dataspace/management",
+        json=_dataspace_body(dataspace_uri),
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 409, response.text
+    assert api.registry == {}
+    assert FakeEDC.keys == [] and FakeEDC.health_checks == []
+    assert api.workspaces["alice"] not in api.loaded
+
+
 def test_a_dataspace_create_with_overwrite_replaces_it(fresh):
     """``overwrite=true`` saves the new settings and restarts the connector,
     as every save did before."""

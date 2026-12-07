@@ -26,8 +26,10 @@ Overwrite = Annotated[
 
 
 def node_exists_error(error: NodeExists) -> HTTPException:
-    """The 409 answer of a create route; ``detail`` names the URIs."""
-    return HTTPException(
-        status_code=409,
-        detail=f"{error}. Send overwrite=true to replace it.",
-    )
+    """The 409 answer of a create route; ``detail`` names the URIs and what
+    the caller can do."""
+    if error.replaceable:
+        advice = "Send overwrite=true to replace it."
+    else:
+        advice = "It is a node of another class: choose another URI."
+    return HTTPException(status_code=409, detail=f"{error}. {advice}")

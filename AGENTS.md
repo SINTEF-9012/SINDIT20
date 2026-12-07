@@ -171,7 +171,7 @@ All endpoints require OAuth2 authentication token.
 **Knowledge Graph (`/kg/*`):**
 - `GET /kg/nodes` - List all nodes (paginated)
 - `GET /kg/node` - Get node by URI
-- `POST /kg/asset`, `/kg/connection`, `/kg/timeseries_property`, etc. - Create entities. They only create (X-01, decision 3): a URI stored in the workspace, also of a node sent in full inside the body (not a `{"uri"}` reference), answers 409 and nothing is saved or started, unless `overwrite=true` (query) replaces it. `save_node(node, overwrite=False)` raises `NodeExists`; `api/create_only.py` has the parameter and the 409. Same for `POST /dataspace/management`; the AI create routes and `POST /kg/relationship` still replace.
+- `POST /kg/asset`, `/kg/connection`, `/kg/timeseries_property`, etc. - Create entities. They only create (X-01, decision 3): a URI with any triple in the workspace, also of a node sent in full inside the body (not a `{"uri"}` reference), answers 409 and nothing is saved or started, unless `overwrite=true` (query) replaces it. `SINDITKGConnector.check_new` and `save_node(node, overwrite=False)` raise `NodeExists` (`replaceable` false for a node of another class); check and write run under the workspace write lock (one backend process per repository); `api/create_only.py` has the parameter and the 409. Same for `POST /dataspace/management`; the AI create routes and `POST /kg/relationship` still replace.
 - `POST /kg/node` - Update a node (PATCH-style). If it changes the stored value of a setting of a connection or property (any key but `label`, descriptions, `propertyName`, `propertySemanticID`, `propertyUnit`, values, status: `_DESCRIPTIVE_KEYS` in `kg_endpoints.py`; `update_node(changed_keys=...)` reports what changed), the node's runtime is rebuilt from the stored node in the caller's workspace, as its create endpoint does (BE-18); a changed S3 object reference clears the old URL in the same graph update (`clear_when_changed`). Nested nodes in the body and AI nodes are not refreshed. An MQTT property without a topic gets no runtime; a topic filter no attached property uses any more is unsubscribed
 - `DELETE /kg/node` - Delete by URI
 - `GET /kg/stream` - A stream of JSON chunks (not SSE), one per new value of a streaming, timeseries or AI inference property
@@ -285,7 +285,7 @@ Query templates in `knowledge_graph/queries/`:
 - `load_node.sparql`, `load_nodes.sparql`
 - `delete_node.sparql`, `delete_nodes.sparql`, `delete_predicate_objects.sparql` (all values of one predicate, at write time)
 - `insert_data.sparql`, `insert_delete.sparql`
-- `get_uris_by_class_uri.sparql`
+- `get_uris_by_class_uri.sparql`, `node_has_triples.sparql` (create-only check)
 - `advanced_search_node.sparql`
 - `find_unit.sparql`, `get_all_units.sparql`
 

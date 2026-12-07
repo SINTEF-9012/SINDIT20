@@ -202,7 +202,7 @@ def get_all_dataspace_nodes(
 def create_dataspace_management(
     payload: DataspaceManagement,
     overwrite: Overwrite = False,
-    workspace: RequestWorkspace = Depends(_load_dataspaces),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Create a DataspaceManagement node and start its connector; with
     ``overwrite=true``, update one and restart its connector.
@@ -226,6 +226,17 @@ def create_dataspace_management(
     ``isActive`` is updated to reflect whether the EDC Management API is
     reachable.
     """
+    if not overwrite:
+        # Before the workspace's dataspaces are loaded: a refused request
+        # starts or syncs none of them (X-01).
+        try:
+            workspace.kg.check_new(payload)
+        except NodeExists as e:
+            raise node_exists_error(e)
+        except Exception as e:
+            logger.error(f"Error creating dataspace management node: {e}")
+            raise HTTPException(status_code=404, detail=str(e))
+    _load_dataspaces(workspace=workspace)
     # One change of this dataspace at a time (startup retries too, BE-21).
     with _management_lock(workspace, payload):
         try:

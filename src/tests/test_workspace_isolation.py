@@ -53,7 +53,8 @@ from fastapi.testclient import TestClient
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
 from passlib.context import CryptContext
-from rdflib import Dataset, URIRef
+from rdflib import RDFS, Dataset, URIRef
+from rdflib import Literal as RDFLiteral
 
 import sindit.connectors.connector_mqtt as connector_mqtt
 import sindit.knowledge_graph.kg_connector as kg_connector_module
@@ -3336,7 +3337,26 @@ def test_a_uri_stored_as_another_class_is_refused(fresh):
     )
 
     assert response.status_code == 409, response.text
+    assert "another class" in response.json()["detail"]
+    assert "overwrite" not in response.json()["detail"]
     assert isinstance(_node(api, "alice", NEW), AbstractAsset)
+
+
+def test_untyped_data_under_the_uri_is_refused_and_kept(fresh):
+    """Round 1, finding 1: data about the URI without a class (imported, for
+    example) would be deleted by the save as well."""
+    api = fresh
+    graph = api.kg_service.dataset.graph(URIRef(api.workspaces["alice"]))
+    graph.add((URIRef(NEW), RDFS.label, RDFLiteral("imported")))
+    before = _triples(api, "alice", NEW)
+
+    response = api.client.post(
+        "/kg/asset", json={"uri": NEW, "label": "sent"}, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 409, response.text
+    assert "overwrite=true" in response.json()["detail"]
+    assert _triples(api, "alice", NEW) == before
 
 
 def test_a_uri_stored_only_in_another_workspace_can_be_created(fresh):
@@ -3417,13 +3437,21 @@ def test_of_two_concurrent_creates_of_one_uri_only_one_succeeds(fresh):
         )
         statuses.append(response.status_code)
 
+    from sindit.api.workspace_writes import workspace_write_lock
+
+    lock = workspace_write_lock(api.workspaces["alice"])
     try:
         first = threading.Thread(target=create, args=("first",))
         first.start()
         assert held.wait(timeout=MEET_TIMEOUT)
         second = threading.Thread(target=create, args=("second",))
         second.start()
-        time.sleep(0.3)  # without the lock, the second would finish now
+        # The second request waits for the lock (without it, it would have
+        # checked and written by now).
+        deadline = time.monotonic() + MEET_TIMEOUT
+        while not lock._waiters and not statuses:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
         release.set()
         first.join(timeout=MEET_TIMEOUT)
         second.join(timeout=MEET_TIMEOUT)

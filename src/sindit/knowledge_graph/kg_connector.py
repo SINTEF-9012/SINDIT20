@@ -54,6 +54,7 @@ get_uris_by_classes_after_query_file = (
     "knowledge_graph/queries/get_uris_by_classes_after.sparql"
 )
 get_class_uri_by_uri_query_file = "knowledge_graph/queries/get_class_uri_by_uri.sparql"
+node_has_triples_query_file = "knowledge_graph/queries/node_has_triples.sparql"
 list_named_graphs_query_file = "knowledge_graph/queries/list_named_graphs.sparql"
 search_unit_query_file = "knowledge_graph/queries/find_unit.sparql"
 get_all_units_query_file = "knowledge_graph/queries/get_all_units.sparql"
@@ -87,11 +88,14 @@ class NodeNotFound(ValueError):
 
 class NodeExists(Exception):
     """A create-only save (``save_node(..., overwrite=False)``) found stored
-    nodes under URIs it would replace (X-01, decision 3); nothing was
-    written. ``uris``: those URIs."""
+    data under URIs it would replace (X-01, decision 3); nothing was
+    written. ``uris``: those URIs. ``replaceable``: false when one of them
+    is stored as a node of another class, which a save with overwrite
+    refuses too."""
 
-    def __init__(self, uris):
+    def __init__(self, uris, replaceable: bool = True):
         self.uris = sorted(uris)
+        self.replaceable = replaceable
         super().__init__("A node with this URI already exists: " + ", ".join(self.uris))
 
 
@@ -993,6 +997,49 @@ class SINDITKGConnector:
             raise Exception(f"Failed to set the node status. Reason: {result.content}")
         return True
 
+    @staticmethod
+    def _subjects(g: Graph) -> set:
+        """The subjects a save of ``g`` replaces, each checked to have a
+        class. Blank nodes (models saved without a uri) are new, so they have
+        no stored data to replace."""
+        subjects = {s for s, _, _ in g if not isinstance(s, BNode)}
+        for s in subjects:
+            if g.value(s, RDF.type) is None:
+                raise Exception(f"Node {s} has no class")
+        return subjects
+
+    def _stored_class(self, uri) -> str | None:
+        query = self._query(
+            get_class_uri_by_uri_query_file, node_uri=sparql_iri(str(uri))
+        )
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        df = pd.read_csv(StringIO(query_result), sep=",")
+        return df["class"][0] if len(df) > 0 else None
+
+    def _has_triples(self, uri) -> bool:
+        query = self._query(node_has_triples_query_file, node_uri=sparql_iri(str(uri)))
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        return len(pd.read_csv(StringIO(query_result), sep=",")) > 0
+
+    def check_new(self, node: RDFModel) -> None:
+        """Raise :class:`NodeExists` if the workspace graph holds any triple
+        about the node's URI or the URI of a node serialized with it, typed
+        or not (references to other nodes don't count): what a save would
+        replace (X-01). Callers that check and then save must hold the
+        workspace's write lock, so no other request of this backend writes
+        the URI in between."""
+        self._graph()
+        self._check_new(node.g())
+
+    def _check_new(self, g: Graph) -> None:
+        taken = sorted(s for s in self._subjects(g) if self._has_triples(s))
+        if taken:
+            replaceable = all(
+                self._stored_class(s) in (None, str(g.value(s, RDF.type)))
+                for s in taken
+            )
+            raise NodeExists((str(s) for s in taken), replaceable=replaceable)
+
     def save_node(
         self,
         node: RDFModel,
@@ -1005,12 +1052,7 @@ class SINDITKGConnector:
         Warning: This method will delete attributes of the nodes that are not
         serialized in the subgraph.
 
-        With ``overwrite=False`` it only creates: if a node is stored under
-        the URI of the node or of a node serialized with it (references to
-        other nodes don't count), it raises :class:`NodeExists` and writes
-        nothing (X-01). Callers that check and save must hold the
-        workspace's write lock, so no other request creates the node
-        between the check and the write.
+        With ``overwrite=False`` it only creates: see :meth:`check_new`.
         """
         # A workspace query: on the root this raises NoWorkspaceGraph before
         # anything is sent, also for a node without a URI (BE-01).
@@ -1019,33 +1061,21 @@ class SINDITKGConnector:
         g = node.g()
         # Checked and escaped term by term before any query is sent.
         data = sparql_triples(g)
-        # get the list of subject in g; blank nodes (models saved without a
-        # uri) are new, so they have no stored class or data to replace
-        subjects = set([s for s, _, _ in g if not isinstance(s, BNode)])
-        # Check the type of the subjects in the exising graph,
-        # if different return error
-        stored_classes = {}
-        for s in subjects:
-            if g.value(s, RDF.type) is None:
-                raise Exception(f"Node {s} has no class")
-
-            query = self._query(
-                get_class_uri_by_uri_query_file, node_uri=sparql_iri(str(s))
-            )
-            query_result = self.__kg_service.graph_query(query, "text/csv")
-            df = pd.read_csv(StringIO(query_result), sep=",")
-            if len(df) > 0:
-                stored_classes[s] = df["class"][0]
-        if not overwrite and stored_classes:
-            # A node is stored under the URI: a create never replaces it.
-            raise NodeExists(str(s) for s in stored_classes)
-        for s, class_uri in stored_classes.items():
-            node_class_uri = g.value(s, RDF.type)
-            if class_uri != str(node_class_uri):
-                raise Exception(
-                    f"Node {s} has a different class {node_class_uri} "
-                    f"than the one in the graph {class_uri}"
-                )
+        subjects = self._subjects(g)
+        if not overwrite:
+            # Nothing is stored under these URIs afterwards.
+            self._check_new(g)
+        else:
+            # Check the type of the subjects in the exising graph,
+            # if different return error
+            for s in subjects:
+                node_class_uri = g.value(s, RDF.type)
+                class_uri = self._stored_class(s)
+                if class_uri is not None and class_uri != str(node_class_uri):
+                    raise Exception(
+                        f"Node {s} has a different class {node_class_uri} "
+                        f"than the one in the graph {class_uri}"
+                    )
 
         subjects_str = " ".join(sparql_iri(str(s)) for s in subjects)
 
