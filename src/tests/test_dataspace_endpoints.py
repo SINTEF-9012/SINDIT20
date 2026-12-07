@@ -1082,9 +1082,7 @@ def test_callback_is_served_after_a_restart_without_a_user_request(fresh):
     _store_published_dataspace(api, dataspace_uri)
 
     with _start_backend(api):
-        response = _callback(
-            api, dataspace_uri, PUBLISHED, api.callback_keys["alice"]
-        )
+        response = _callback(api, dataspace_uri, PUBLISHED, api.callback_keys["alice"])
 
     assert response.status_code == 200, response.text
     assert response.json()["uri"] == PUBLISHED
@@ -1095,9 +1093,7 @@ def test_callback_is_served_after_a_restart_without_a_user_request(fresh):
     assert api.registry[f"{api.workspaces['alice']}::{dataspace_uri}"] is running
 
 
-def test_startup_tries_a_workspace_again_until_its_nodes_are_read(
-    fresh, monkeypatch
-):
+def test_startup_tries_a_workspace_again_until_its_nodes_are_read(fresh, monkeypatch):
     api = fresh
     dataspace_uri = EX + "graphdb-late"
     _store_published_dataspace(api, dataspace_uri)
@@ -1114,9 +1110,7 @@ def test_startup_tries_a_workspace_again_until_its_nodes_are_read(
     monkeypatch.setattr(SINDITKGConnector, "get_all_dataspace_nodes", not_yet)
 
     with _start_backend(api):
-        response = _callback(
-            api, dataspace_uri, PUBLISHED, api.callback_keys["alice"]
-        )
+        response = _callback(api, dataspace_uri, PUBLISHED, api.callback_keys["alice"])
 
     assert failures[api.workspaces["alice"]] == 0
     assert response.status_code == 200, response.text
@@ -1158,9 +1152,7 @@ def test_one_failing_dataspace_does_not_stop_the_others(fresh, monkeypatch):
     monkeypatch.setattr(api.setup_dataspace, "start_missing_dataspaces", counted)
 
     with _start_backend(api):
-        response = _callback(
-            api, dataspace_uri, PUBLISHED, api.callback_keys["alice"]
-        )
+        response = _callback(api, dataspace_uri, PUBLISHED, api.callback_keys["alice"])
 
     assert response.status_code == 200, response.text
     assert set(api.registry) == {f"{api.workspaces['alice']}::{dataspace_uri}"}
