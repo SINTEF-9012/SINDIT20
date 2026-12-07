@@ -149,7 +149,9 @@ async def create_dataspace_management(
         if result:
             # Always (re)start the connector; isActive is a system-maintained
             # status reflecting EDC reachability, not user intent.
-            update_dataspace_node(payload, replace=True, username=ws.user.username)
+            update_dataspace_node(
+                payload, replace=True, username=ws.user.username, kg_connector=ws.kg
+            )
         return {"result": result}
     except Exception as e:
         logger.error(f"Error creating dataspace management node: {e}")
@@ -198,7 +200,10 @@ async def test_dataspace_connection(
         connector = dataspace_connectors.get(_connector_key(ws.uri, str(node.uri)))
         if connector is None:
             connector = update_dataspace_node(
-                node, replace=False, username=ws.user.username
+                node,
+                replace=False,
+                username=ws.user.username,
+                kg_connector=ws.kg,
             )
         if connector is None:
             return {"healthy": False, "reason": "connector not started"}
@@ -243,7 +248,10 @@ async def publish_nodes_to_dataspace(
         connector_was_built_now = False
         if connector is None:
             connector = update_dataspace_node(
-                ds_node, replace=False, username=ws.user.username
+                ds_node,
+                replace=False,
+                username=ws.user.username,
+                kg_connector=ws.kg,
             )
             connector_was_built_now = connector is not None
 
@@ -311,7 +319,10 @@ async def sync_dataspace(
         connector = dataspace_connectors.get(_key)
         if connector is None:
             connector = update_dataspace_node(
-                ds_node, replace=False, username=ws.user.username
+                ds_node,
+                replace=False,
+                username=ws.user.username,
+                kg_connector=ws.kg,
             )
         if connector is None:
             raise HTTPException(
@@ -341,7 +352,10 @@ async def get_dataspace_catalog(
     connector = dataspace_connectors.get(_key)
     if connector is None:
         connector = update_dataspace_node(
-            ds_node, replace=False, username=ws.user.username
+            ds_node,
+            replace=False,
+            username=ws.user.username,
+            kg_connector=ws.kg,
         )
     if connector is None:
         raise HTTPException(status_code=400, detail="Dataspace connector is not active")

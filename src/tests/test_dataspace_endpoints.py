@@ -574,17 +574,19 @@ def test_a_dataspace_connector_writes_its_status_to_its_workspace_after_a_switch
     try:
         assert response.status_code == 200, response.text
         connector.update_connection_status(False)
+
+        # Checked before Bob switches back, which reloads his dataspaces.
+        alice_kg = _in_graph(api, api.workspaces["alice"])
+        alice_node = alice_kg.get_dataspace_node_by_uri(api.dataspace_uri)
+        assert alice_node.isActive is False
+        bob_node = bob_kg.get_dataspace_node_by_uri(api.dataspace_uri)
+        assert bob_node.isActive is True
+        assert str(bob_node.dataspaceDescription) == "bob's"
     finally:
         response = api.client.post(
             "/ws/switch", params={"workspace_name": home}, headers=_auth(api, "bob")
         )
         assert response.status_code == 200, response.text
-
-    alice_kg = _in_graph(api, api.workspaces["alice"])
-    assert alice_kg.get_dataspace_node_by_uri(api.dataspace_uri).isActive is False
-    bob_node = bob_kg.get_dataspace_node_by_uri(api.dataspace_uri)
-    assert bob_node.isActive is True
-    assert str(bob_node.dataspaceDescription) == "bob's"
 
 
 # ------------------------------------------------------------------- BE-27
@@ -790,7 +792,10 @@ def test_rebuild_without_username_raises(fresh, server_secret, username):
 
     with pytest.raises(api.vault.VaultOwnerRequired):
         api.setup_dataspace.update_dataspace_node(
-            node, replace=False, username=username
+            node,
+            replace=False,
+            username=username,
+            kg_connector=_in_graph(api, api.workspaces["alice"]),
         )
     with pytest.raises(api.vault.VaultOwnerRequired):
         api.setup_dataspace.load_dataspaces_for_current_graph(

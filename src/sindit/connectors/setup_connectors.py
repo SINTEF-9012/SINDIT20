@@ -399,15 +399,10 @@ def update_connection_node(
         logger.error(f"Error updating connection node {node.uri}: {e}")
 
         # Only the stored status, in the node's own workspace (``kg``), in one
-        # update; nothing is written for a node not stored there (BE-01).
+        # update; nothing is written for a node not stored there (BE-01). If
+        # that fails too, the error reaches the caller, as before.
         if node is not None:
-            try:
-                kg.set_connection_status(str(node.uri), False)
-            except Exception as status_error:
-                logger.error(
-                    f"Could not mark connection {node.uri} as not connected: "
-                    f"{status_error}"
-                )
+            kg.set_connection_status(str(node.uri), False)
 
     return None
 

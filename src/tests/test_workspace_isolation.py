@@ -431,6 +431,7 @@ def test_the_shared_connector_has_no_workspace_graph(fresh, monkeypatch):
         lambda: api.kg.load_node_by_uri(NODE),
         lambda: api.kg.load_nodes_by_class(str(AbstractAsset.CLASS_URI)),
         lambda: api.kg.save_node(AbstractAsset(uri=NODE, label="x")),
+        lambda: api.kg.save_node(AbstractAsset(label="no uri")),
         lambda: api.kg.delete_node(NODE),
         lambda: api.kg.set_connection_status(CONNECTION, False),
         lambda: api.kg.get_relationships_by_node(NODE),
@@ -474,7 +475,10 @@ SETUP_FUNCTIONS = (
             "invoke_and_update",
         )
     ]
-    + [("sindit.dataspace.setup_dataspace", "load_dataspaces_for_current_graph")]
+    + [
+        ("sindit.dataspace.setup_dataspace", name)
+        for name in ("update_dataspace_node", "load_dataspaces_for_current_graph")
+    ]
 )
 
 
@@ -862,6 +866,29 @@ def test_a_connection_that_cannot_be_built_is_marked_in_its_own_workspace(
     assert _statuses(api, "alice") == [False]
     assert str(_node(api, "alice", CONNECTION).host) == "alice.invalid"
     assert _statuses(api, "bob") == [True]
+    assert CONNECTION not in api.connectors.connections
+
+
+def test_a_connection_whose_status_cannot_be_stored_either_is_an_error(
+    fresh, monkeypatch
+):
+    """Building Alice's connector fails and so does storing its status: the
+    request reports the error instead of a saved connection, as before."""
+    api = fresh
+
+    def fails(*args, **kwargs):
+        raise RuntimeError("fails")
+
+    monkeypatch.setattr(api.connectors, "create_connector", fails)
+    monkeypatch.setattr(SINDITKGConnector, "set_connection_status", fails)
+
+    response = api.client.post(
+        "/kg/connection",
+        json={"uri": CONNECTION, "type": "mqtt", "host": "x.invalid", "port": 1},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 500, response.text
     assert CONNECTION not in api.connectors.connections
 
 

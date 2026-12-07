@@ -881,6 +881,9 @@ class SINDITKGConnector:
         Warning: This method will delete attributes of the nodes that are not
         serialized in the subgraph.
         """
+        # A workspace query: on the root this raises NoWorkspaceGraph before
+        # anything is sent, also for a node without a URI (BE-01).
+        self._graph()
 
         g = node.g()
         # Checked and escaped term by term before any query is sent.
