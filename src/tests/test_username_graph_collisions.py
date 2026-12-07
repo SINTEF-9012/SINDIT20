@@ -483,7 +483,7 @@ def test_route_keycloak_user_on_first_login(api, first_users_node, monkeypatch):
     """Keycloak cannot be told to refuse a username: SINDIT refuses it on the
     user's first request, and a unique Keycloak user gets a workspace."""
     keycloak = object.__new__(KeycloakAuthService)
-    keycloak.keycloak_openid = FakeKeycloak()
+    keycloak._client = FakeKeycloak
     monkeypatch.setattr(api.auth_endpoints, "authService", keycloak)
 
     response = api.client.get(

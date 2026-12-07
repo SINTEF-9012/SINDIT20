@@ -34,7 +34,7 @@ from sindit.initialize_authentication import workspaceService
         },
     },
 )
-async def get_workspace(
+def get_workspace(
     current_user: User = Depends(get_current_active_user),
 ) -> Workspace:
     """
@@ -74,7 +74,7 @@ async def get_workspace(
         },
     },
 )
-async def get_workspaces(
+def get_workspaces(
     current_user: User = Depends(get_current_active_user),
 ) -> list[Workspace]:
     """
@@ -111,7 +111,7 @@ async def get_workspaces(
         },
     },
 )
-async def switch_workspace(
+def switch_workspace(
     workspace_name: str,
     current_user: User = Depends(get_current_active_user),
 ):

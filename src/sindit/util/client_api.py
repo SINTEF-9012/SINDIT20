@@ -4,11 +4,27 @@ from typing import Dict
 
 import requests
 from requests.exceptions import RequestException as ReqExc
+from urllib3.exceptions import ReadTimeoutError
 from sindit.util.log import logger
 
 # FAST_API_HOST = get_environment_variable("FAST_API_HOST")
 # FAST_API_PORT = get_environment_variable_int("FAST_API_PORT")
 # API_URI = f"http://{FAST_API_HOST}:{FAST_API_PORT}"
+
+
+# Seconds to wait for a connection and for each answer when a caller passes
+# no ``timeout`` (requests waits forever without one, BE-25).
+DEFAULT_TIMEOUT = 300
+
+
+def _timed_out(error: ReqExc) -> bool:
+    """Whether ``error`` is a timeout. requests raises a timeout while
+    reading the body (after the headers arrived) as a ``ConnectionError``
+    wrapping urllib3's ``ReadTimeoutError``."""
+    return isinstance(error, requests.Timeout) or (
+        isinstance(error, requests.ConnectionError)
+        and any(isinstance(arg, ReadTimeoutError) for arg in error.args)
+    )
 
 
 class ClientAPI:
@@ -155,7 +171,10 @@ class ClientAPI:
         range_limit = retries + 1 if retries >= 0 else 9 * 10**23
         for i in range(range_limit):
             try:
-                return requests.patch(self.api_uri + relative_path, **kwargs)
+                return requests.patch(
+                    self.api_uri + relative_path,
+                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
+                )
             except ReqExc:
                 self._handle_request_exception(i)
 
@@ -182,7 +201,10 @@ class ClientAPI:
         for i in range(range_limit):
             try:
                 return requests.put(
-                    self.api_uri + relative_path, data=data, json=json, **kwargs
+                    self.api_uri + relative_path,
+                    data=data,
+                    json=json,
+                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
                 )
             except ReqExc:
                 self._handle_request_exception(i)
@@ -193,6 +215,7 @@ class ClientAPI:
         data: Dict = None,
         json: Dict = None,
         retries: int = -1,
+        retry_timeouts: bool = True,
         **kwargs,
     ):
         """Post request. Returns the response body text
@@ -201,6 +224,8 @@ class ClientAPI:
         relative_path (str): _description_
         retries: how often to retry if the call failed.
             Negative numbners mean (about) unlimited.
+        retry_timeouts: if False, a request past its timeout raises
+            ``requests.Timeout`` instead of being retried.
             data (Dict, optional): _description_. Defaults to None.
             json (Dict, optional): _description_. Defaults to None.
 
@@ -210,14 +235,21 @@ class ClientAPI:
         for i in range(range_limit):
             try:
                 response = requests.post(
-                    self.api_uri + relative_path, data=data, json=json, **kwargs
+                    self.api_uri + relative_path,
+                    data=data,
+                    json=json,
+                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
                 )
                 # text = response.text
                 # print(response.status_code)
                 # if text[0] == '"' and text[-1] == '"':
                 #    text = text[1:-1]S
                 return response
-            except ReqExc:
+            except ReqExc as e:
+                if not retry_timeouts and _timed_out(e):
+                    if isinstance(e, requests.Timeout):
+                        raise
+                    raise requests.ReadTimeout(*e.args, request=e.request) from e
                 self._handle_request_exception(i)
 
     def delete(self, relative_path: str, retries: int = -1, **kwargs):
@@ -234,7 +266,10 @@ class ClientAPI:
         range_limit = retries + 1 if retries >= 0 else 9 * 10**23
         for i in range(range_limit):
             try:
-                response = requests.delete(self.api_uri + relative_path, **kwargs)
+                response = requests.delete(
+                    self.api_uri + relative_path,
+                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
+                )
                 # text = response.text
                 # if text[0] == '"' and text[-1] == '"':
                 #    text = text[1:-1]

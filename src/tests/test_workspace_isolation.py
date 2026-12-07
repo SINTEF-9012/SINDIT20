@@ -42,6 +42,7 @@ import json
 import secrets
 import sys
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -275,6 +276,21 @@ def api(tmp_path_factory):
                         delattr(sys.modules[parent], child)
                 else:
                     setattr(sys.modules[parent], child, value)
+
+
+@pytest.fixture
+def unordered_writes(monkeypatch):
+    """Write routes of one workspace may overlap, as without
+    ``one_write_per_workspace``: for tests of the runtime registries' own
+    ordering (tickets), which also orders refreshes and queued starts that
+    take no route lock."""
+    from sindit.api import workspace_writes
+
+    monkeypatch.setattr(
+        workspace_writes,
+        "workspace_write_lock",
+        lambda uri: workspace_writes.WorkspaceWriteLock(),
+    )
 
 
 @pytest.fixture
@@ -1795,7 +1811,9 @@ def test_a_slow_failing_refresh_leaves_a_newer_save_alone(fresh, monkeypatch):
     assert _node(api, "alice", CONNECTION).isConnected is True
 
 
-def test_a_property_attached_while_its_connection_is_replaced(fresh, monkeypatch):
+def test_a_property_attached_while_its_connection_is_replaced(
+    fresh, monkeypatch, unordered_writes
+):
     """Finding 4: Alice's connection is replaced while her property is being
     attached to it. The property ends attached to, and registered with, the
     connection that is registered."""
@@ -2453,7 +2471,9 @@ def test_a_refresh_waits_for_a_connection_update_under_way(fresh, monkeypatch):
     assert _node(api, "alice", CONNECTION).isConnected is True
 
 
-def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(fresh, monkeypatch):
+def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(
+    fresh, monkeypatch, unordered_writes
+):
     """Round 3, finding 2: save A of Alice's connection is still building
     when save B installs and starts its connector; B's broker has not
     answered yet. A default refresh (A still holds its ticket) is running
@@ -2508,3 +2528,372 @@ def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(fresh, monkeyp
     connector_b.thread.join(timeout=MEET_TIMEOUT)
     assert _refresh_running(api, "alice") is False
     assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+# Blocking calls (BE-24)
+
+# Routes that stay async: they do no blocking I/O (their dependencies run in
+# the thread pool).
+ASYNC_ROUTES = {
+    "/health/live",
+    "/health/ready",
+    "/users/me/",
+    "/connections/refresh",
+    "/connections/refresh/status",
+    "/ai_inference/refresh",
+}
+
+
+def _health_route(api):
+    """GET /health/live on the test app (run_sindit.py adds it to the real
+    one)."""
+    from sindit.api import health_endpoints
+
+    if not any(getattr(r, "path", None) == "/health/live" for r in api.app.routes):
+        api.app.add_api_route(
+            "/health/live", health_endpoints.get_live_status, status_code=204
+        )
+
+
+def _async_routes(source):
+    """The paths of the ``async def`` routes declared in ``source``."""
+    import ast
+
+    paths = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.AsyncFunctionDef):
+            for decorator in node.decorator_list:
+                if (
+                    isinstance(decorator, ast.Call)
+                    and isinstance(decorator.func, ast.Attribute)
+                    and isinstance(decorator.func.value, ast.Name)
+                    and decorator.func.value.id == "app"
+                ):
+                    paths.add(decorator.args[0].value)
+    return paths
+
+
+def test_routes_and_dependencies_with_blocking_calls_are_not_async(api):
+    """FastAPI runs ``def`` routes and dependencies in its thread pool, and
+    ``async def`` ones on the event loop that serves every request. Read
+    from the source of every API module, also those this test's app does not
+    load."""
+    from sindit.api import authentication_endpoints as auth
+
+    api_modules = Path(kg_connector_module.__file__).parents[1] / "api"
+    async_routes = set()
+    for module in api_modules.glob("*.py"):
+        async_routes |= _async_routes(module.read_text())
+    assert "/health/live" in async_routes  # the check finds async routes
+    assert async_routes <= ASYNC_ROUTES
+    for dependency in (
+        auth.get_current_user,
+        auth.get_request_workspace,
+        auth.get_current_active_user,
+        auth.login_for_access_token,
+    ):
+        assert not inspect.iscoroutinefunction(dependency), dependency
+
+
+@pytest.mark.parametrize("path", READS)
+def test_a_slow_graphdb_query_does_not_block_a_health_request(fresh, monkeypatch, path):
+    """While one request waits for GraphDB, another is answered."""
+    api = fresh
+    _seed(api)
+    _health_route(api)
+    entered, release = threading.Event(), threading.Event()
+    query = api.kg_service.graph_query
+
+    def slow(*args):
+        entered.set()
+        release.wait(timeout=4 * MEET_TIMEOUT)
+        return query(*args)
+
+    monkeypatch.setattr(api.kg_service, "graph_query", slow)
+    # One event loop serves every request, as uvicorn's does.
+    with TestClient(api.app) as client, ThreadPoolExecutor(2) as pool:
+        read = pool.submit(
+            client.get,
+            path,
+            params=_read_params(path, "alice"),
+            headers=_auth(api, "alice"),
+        )
+        try:
+            assert entered.wait(MEET_TIMEOUT)
+            health = pool.submit(client.get, "/health/live")
+            assert health.result(timeout=MEET_TIMEOUT).status_code == 204
+            assert not read.done()
+        finally:
+            release.set()
+        response = read.result(timeout=4 * MEET_TIMEOUT)
+        assert response.status_code == 200, response.text
+
+
+def test_a_slow_stream_query_leaves_the_event_loop_free(fresh):
+    """/kg/stream polls the node in the thread pool."""
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowKG:
+        def load_node_by_uri(self, uri):
+            entered.set()
+            release.wait(timeout=MEET_TIMEOUT)
+            return types.SimpleNamespace(
+                propertyValueTimestamp=1, model_dump_json=lambda indent: "{}"
+            )
+
+    async def first_chunk():
+        chunks = fresh.kg_endpoints.get_streaming_property(SlowKG(), NODE)
+        task = asyncio.ensure_future(chunks.__anext__())
+        try:
+            # This coroutine runs while the query waits.
+            assert await asyncio.to_thread(entered.wait, MEET_TIMEOUT)
+            assert not task.done()
+        finally:
+            release.set()
+        chunk = await task
+        await chunks.aclose()
+        return chunk
+
+    assert asyncio.run(first_chunk()) == "{}\n"
+
+
+def test_concurrent_keycloak_logins_each_get_their_own_user(monkeypatch):
+    """Token checks run in worker threads at the same time; python-keycloak's
+    ``userinfo`` sets the bearer token on its client's shared headers, so
+    each thread has its own client."""
+    import sindit.authentication.keycloak as keycloak
+
+    class HeaderSettingOpenID:
+        """Sends ``userinfo`` with the bearer token set on its headers, as
+        ``KeycloakOpenID`` does; both calls are in flight together."""
+
+        meet = threading.Barrier(len(USERS), timeout=MEET_TIMEOUT)
+
+        def __init__(self, **settings):
+            self.headers = {}
+
+        def userinfo(self, token):
+            self.headers["Authorization"] = token
+            self.meet.wait()
+            return {"preferred_username": self.headers.pop("Authorization")}
+
+    for name in ("SERVER_URL", "CLIENT_ID", "REALM", "CLIENT_SECRET"):
+        monkeypatch.setenv(f"KEYCLOAK_{name}", "test")
+    monkeypatch.setattr(keycloak, "KeycloakOpenID", HeaderSettingOpenID)
+    service = keycloak.KeycloakAuthService()
+
+    with ThreadPoolExecutor(len(USERS)) as pool:
+        users = list(pool.map(service.verify_token, USERS))
+
+    assert [user.username for user in users] == list(USERS)
+
+
+@pytest.fixture
+def held_write(fresh, monkeypatch):
+    """Alice's ``POST /kg/node`` held in its first GraphDB update; yields
+    the GraphDB calls since it was held, the client, a pool for more
+    requests, and ``release`` (which also checks the held write's answer)."""
+    api = fresh
+    _seed(api)
+    entered, release = threading.Event(), threading.Event()
+    query, update = api.kg_service.graph_query, api.kg_service.graph_update
+    calls = []
+
+    def recorded_query(*args):
+        calls.append("query")
+        return query(*args)
+
+    def held_update(*args):
+        calls.append("update")
+        if not entered.is_set():
+            entered.set()
+            release.wait(timeout=4 * MEET_TIMEOUT)
+        return update(*args)
+
+    monkeypatch.setattr(api.kg_service, "graph_query", recorded_query)
+    monkeypatch.setattr(api.kg_service, "graph_update", held_update)
+    with TestClient(api.app) as client, ThreadPoolExecutor(16) as pool:
+        write = pool.submit(
+            client.post,
+            "/kg/node",
+            json={"uri": NODE, "label": "alice's new label"},
+            headers=_auth(api, "alice"),
+        )
+
+        def released():
+            release.set()
+            response = write.result(timeout=4 * MEET_TIMEOUT)
+            assert response.status_code == 200, response.text
+
+        try:
+            assert entered.wait(MEET_TIMEOUT)
+            calls.clear()
+            yield types.SimpleNamespace(
+                calls=calls, client=client, pool=pool, release=released
+            )
+        finally:
+            if not release.is_set():
+                released()
+
+
+def test_writes_in_one_workspace_run_one_at_a_time(held_write, fresh):
+    """A delete of the node Alice is saving waits until the save has ended,
+    so the node ends deleted, not half saved."""
+    held = held_write
+    delete = held.pool.submit(
+        held.client.delete,
+        "/kg/node",
+        params={"node_uri": NODE},
+        headers=_auth(fresh, "alice"),
+    )
+    with pytest.raises(TimeoutError):
+        delete.result(timeout=0.5)
+    assert held.calls == []
+
+    held.release()
+    assert delete.result(timeout=MEET_TIMEOUT).status_code == 200
+    with pytest.raises(kg_connector_module.NodeNotFound):
+        _in_graph(fresh, "alice").load_node_by_uri(NODE)
+
+
+def test_writes_waiting_for_a_workspace_hold_no_worker_thread(held_write, fresh):
+    """Alice's writes queued behind her held one wait on the event loop:
+    Bob's read still gets a worker thread, with only four in the pool."""
+    import anyio
+
+    held = held_write
+
+    def four_threads():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 4
+
+    held.client.portal.call(four_threads)
+    waiting = [
+        held.pool.submit(
+            held.client.post,
+            "/kg/node",
+            json={"uri": NODE, "label": f"alice's label {n}"},
+            headers=_auth(fresh, "alice"),
+        )
+        for n in range(6)
+    ]
+    time.sleep(0.5)  # they reach the lock
+
+    read = held.pool.submit(
+        held.client.get,
+        "/kg/node",
+        params={"node_uri": NODE},
+        headers=_auth(fresh, "bob"),
+    )
+    try:
+        assert read.result(timeout=MEET_TIMEOUT).status_code == 200
+        assert not any(write.done() for write in waiting)
+    finally:
+        held.release()
+    for write in waiting:
+        assert write.result(timeout=MEET_TIMEOUT).status_code == 200
+
+
+def test_a_write_in_another_workspace_is_not_held(held_write, fresh):
+    held = held_write
+    delete = held.pool.submit(
+        held.client.delete,
+        "/kg/node",
+        params={"node_uri": NODE},
+        headers=_auth(fresh, "bob"),
+    )
+    assert delete.result(timeout=MEET_TIMEOUT).status_code == 200
+    with pytest.raises(kg_connector_module.NodeNotFound):
+        _in_graph(fresh, "bob").load_node_by_uri(NODE)
+
+
+# Routes that change a workspace's graph or runtimes (workspace_writes.py).
+WRITE_ROUTES = {
+    ("DELETE", "/kg/node"),
+    ("POST", "/kg/node"),
+    ("POST", "/kg/sindit_kg"),
+    ("POST", "/kg/asset"),
+    ("POST", "/kg/connection"),
+    ("POST", "/kg/asset_property"),
+    ("POST", "/kg/database_property"),
+    ("POST", "/kg/streaming_property"),
+    ("POST", "/kg/timeseries_property"),
+    ("POST", "/kg/file"),
+    ("POST", "/kg/s3_object"),
+    ("POST", "/kg/property_collection"),
+    ("POST", "/kg/relationship"),
+    ("DELETE", "/kg/relationship"),
+    ("POST", "/ai_deployment/deployment"),
+    ("POST", "/ai_inference/property"),
+    ("POST", "/ai_inference/invoke"),
+}
+
+
+def test_every_write_route_holds_its_workspace_lock(api):
+    from fastapi.routing import APIRoute
+
+    locked = {
+        (method, route.path)
+        for route in api.app.routes
+        if isinstance(route, APIRoute)
+        and getattr(route.endpoint, "one_write_per_workspace", False)
+        for method in route.methods
+    }
+    assert locked == WRITE_ROUTES
+
+
+@pytest.mark.parametrize("handed_over", [False, True])
+def test_a_writer_that_stops_waiting_does_not_keep_the_lock(handed_over):
+    """A request cancelled while it waits (the client went away), also
+    when the lock was being handed to it, leaves the lock free."""
+    from sindit.api.workspace_writes import WorkspaceWriteLock
+
+    async def run():
+        lock = WorkspaceWriteLock()
+        await lock.acquire()
+        waiter = asyncio.ensure_future(lock.acquire())
+        await asyncio.sleep(0)
+        if handed_over:
+            lock.release()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        if not handed_over:
+            lock.release()
+        await asyncio.wait_for(lock.acquire(), timeout=1)
+
+    asyncio.run(run())
+
+
+def test_a_cancelled_writer_keeps_the_lock_until_its_route_has_ended():
+    """A request cancelled while its route runs in a worker: the next write
+    in the workspace starts only after that route has ended."""
+    from sindit.api.workspace_writes import one_write_per_workspace
+
+    entered, release = threading.Event(), threading.Event()
+    order = []
+
+    @one_write_per_workspace
+    def slow(workspace):
+        entered.set()
+        release.wait(timeout=MEET_TIMEOUT)
+        order.append("first ended")
+
+    @one_write_per_workspace
+    def next_write(workspace):
+        order.append("second")
+
+    async def run():
+        workspace = types.SimpleNamespace(uri=EX + "cancelled-writer")
+        first = asyncio.ensure_future(slow(workspace=workspace))
+        assert await asyncio.to_thread(entered.wait, MEET_TIMEOUT)
+        first.cancel()
+        await asyncio.wait({first}, timeout=0.2)
+        second = asyncio.ensure_future(next_write(workspace=workspace))
+        await asyncio.sleep(0.2)
+        assert order == []
+        release.set()
+        await asyncio.wait_for(second, timeout=MEET_TIMEOUT)
+        await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(run())
+    assert order == ["first ended", "second"]

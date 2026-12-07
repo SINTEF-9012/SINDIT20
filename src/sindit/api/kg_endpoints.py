@@ -2,12 +2,14 @@ import asyncio
 from typing import Union, List
 from fastapi import HTTPException, Depends, Query
 from fastapi.responses import StreamingResponse
+from fastapi.concurrency import run_in_threadpool
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     User,
     get_current_active_user,
     get_request_workspace,
 )
+from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
     remove_deployment_invoker,
@@ -51,7 +53,7 @@ from sindit.api.api import app
 
 
 @app.get("/kg/node_types", tags=["Knowledge Graph"])
-async def get_all_node_types(
+def get_all_node_types(
     current_user: User = Depends(get_current_active_user),
 ) -> list:
     """
@@ -83,7 +85,7 @@ async def get_all_node_types(
         PropertyCollection,
     ],
 )
-async def get_node_by_uri(
+def get_node_by_uri(
     node_uri: str,
     depth: int = 1,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -120,7 +122,7 @@ async def get_node_by_uri(
         ]
     ],
 )
-async def get_nodes_by_type(
+def get_nodes_by_type(
     type_uri: str,
     depth: int = 1,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -162,7 +164,7 @@ async def get_nodes_by_type(
         ]
     ],
 )
-async def get_all_nodes(
+def get_all_nodes(
     workspace: RequestWorkspace = Depends(get_request_workspace),
     depth: int = 1,
     skip: int = 0,
@@ -179,7 +181,8 @@ async def get_all_nodes(
 
 
 @app.delete("/kg/node", tags=["Knowledge Graph"])
-async def delete_node(
+@one_write_per_workspace
+def delete_node(
     node_uri: str, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
     """
@@ -223,7 +226,8 @@ async def delete_node(
 
 # SINDITKG
 @app.post("/kg/sindit_kg", tags=["Knowledge Graph"])
-async def create_sindit_kg(
+@one_write_per_workspace
+def create_sindit_kg(
     node: SINDITKG, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
     """
@@ -246,7 +250,8 @@ async def create_sindit_kg(
 
 
 @app.post("/kg/asset", tags=["Knowledge Graph"])
-async def create_asset(
+@one_write_per_workspace
+def create_asset(
     node: AbstractAsset, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
     """
@@ -268,7 +273,8 @@ async def create_asset(
 
 
 @app.post("/kg/connection", tags=["Knowledge Graph"])
-async def create_connection(
+@one_write_per_workspace
+def create_connection(
     node: Connection,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -311,7 +317,8 @@ async def create_connection(
 
 # AbstractAssetProperty
 @app.post("/kg/asset_property", tags=["Knowledge Graph"])
-async def create_asset_property(
+@one_write_per_workspace
+def create_asset_property(
     node: AbstractAssetProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -344,7 +351,8 @@ async def create_asset_property(
 
 # DatabaseProperty
 @app.post("/kg/database_property", tags=["Knowledge Graph"])
-async def create_database_property(
+@one_write_per_workspace
+def create_database_property(
     node: DatabaseProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -388,7 +396,8 @@ def _check_streaming_paths(node) -> None:
 
 # StreamingProperty
 @app.post("/kg/streaming_property", tags=["Knowledge Graph"])
-async def create_streaming_property(
+@one_write_per_workspace
+def create_streaming_property(
     node: StreamingProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -423,7 +432,8 @@ async def create_streaming_property(
 
 # TimeseriesProperty
 @app.post("/kg/timeseries_property", tags=["Knowledge Graph"])
-async def create_timeseries_property(
+@one_write_per_workspace
+def create_timeseries_property(
     node: TimeseriesProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -456,7 +466,8 @@ async def create_timeseries_property(
 
 # File
 @app.post("/kg/file", tags=["Knowledge Graph"], deprecated=True)
-async def create_file(
+@one_write_per_workspace
+def create_file(
     node: File,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -492,7 +503,8 @@ async def create_file(
 
 # S3 File object
 @app.post("/kg/s3_object", tags=["Knowledge Graph"])
-async def create_s3_object(
+@one_write_per_workspace
+def create_s3_object(
     node: S3ObjectProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -525,7 +537,8 @@ async def create_s3_object(
 
 
 @app.post("/kg/property_collection", tags=["Knowledge Graph"])
-async def create_property_collection(
+@one_write_per_workspace
+def create_property_collection(
     node: PropertyCollection,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
@@ -560,7 +573,8 @@ async def create_property_collection(
 
 
 @app.post("/kg/node", tags=["Knowledge Graph"])
-async def update_node(
+@one_write_per_workspace
+def update_node(
     node: dict,
     overwrite: bool = True,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -622,7 +636,9 @@ async def get_streaming_property(
     pre_timestamp = None
 
     while True:
-        node = kg.load_node_by_uri(node_uri)
+        # A GraphDB query blocks: run it in the thread pool, not on the
+        # event loop that serves every other request (BE-24).
+        node = await run_in_threadpool(kg.load_node_by_uri, node_uri)
 
         cur_timestamp = node.propertyValueTimestamp
 
@@ -634,7 +650,7 @@ async def get_streaming_property(
 
 
 @app.get("/kg/stream", tags=["Knowledge Graph"])
-async def stream_property(
+def stream_property(
     node_uri: str,
     refresh_rate: int = 5,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -719,7 +735,7 @@ async def stream_property(
         ]
     ],
 )
-async def advanced_search_node(
+def advanced_search_node(
     type_uri: str = None,
     attribute: str = None,
     attribute_value: str = Query(
