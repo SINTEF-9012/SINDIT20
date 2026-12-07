@@ -15,7 +15,6 @@ Secrets are never printed: a failing check names the file and key or the
 gitleaks rule only, never the value.
 """
 
-import base64
 import json
 import os
 import re
@@ -32,6 +31,10 @@ GITLEAKS_CONFIG = REPO / ".gitleaks.toml"
 TELEGRAF_DIR = REPO / "ruuvitag" / "telegraf.d"
 TOYFACTORY_CONF = "ruuvitag/telegraf.d/toyfactory.telegraf.conf"
 DEV_ENV = "src/sindit/environment_and_configuration/dev_environment_backend.env"
+# A SonarQube project badge token in a badge link (read-only, public by design).
+SONAR_BADGE_TOKEN = re.compile(
+    r"/api/project_badges/measure\?[^\"]*token=(sqb_[0-9a-z]+)"
+)
 
 # Keys in a Telegraf configuration that hold a credential.
 CREDENTIAL_KEY = re.compile(r"token|password|secret", re.IGNORECASE)
@@ -49,9 +52,15 @@ GITLEAKS_V8_ALLOWLIST_KEYS = {
 }
 
 
+# Characters that spell none of gitleaks' stop words: gitleaks does not report a
+# secret that contains one (such as "http" or "md5"), so a random token made of
+# arbitrary letters would make the scanner checks flaky.
+TOKEN_ALPHABET = "bcdfgjkqvyzBCDFGJKQVYZ123456789-_"
+
+
 def _random_token():
-    """A token shaped like an InfluxDB API token (URL-safe base64, 64 bytes)."""
-    return base64.urlsafe_b64encode(secrets.token_bytes(64)).decode()
+    """A random token of an InfluxDB token's length (88 characters)."""
+    return "".join(secrets.choice(TOKEN_ALPHABET) for _ in range(86)) + "=="
 
 
 def _credential_values(node, where=""):
@@ -113,28 +122,28 @@ def test_gitleaks_allowlist_exempts_no_file():
     assert not allowlist.get("stopwords")
 
 
-def test_gitleaks_allowlist_covers_only_badge_links():
+def test_gitleaks_allowlist_covers_only_badge_tokens():
+    # Every check computes a boolean first, so a failure prints no README line
+    # and no token.
     allowlist = _allowlist()
-    assert allowlist.get("regexTarget") == "line"
+    target_is_secret = allowlist.get("regexTarget", "") in ("", "secret")
+    assert target_is_secret, "patterns must match the found secret, not its line"
     patterns = [re.compile(pattern) for pattern in allowlist.get("regexes", [])]
-    assert len(patterns) == 1
-    badge_lines = [
-        line
-        for line in (REPO / "README.md").read_text().splitlines()
-        if "project_badges" in line
-    ]
-    assert badge_lines, "the README's badge links are gone; drop the exception"
-    # Booleans only, so no line is printed.
-    assert [bool(patterns[0].search(line)) for line in badge_lines] == [True] * len(
-        badge_lines
+    one_pattern = len(patterns) == 1
+    assert one_pattern, "expected exactly one allowlist pattern"
+    badge_tokens = SONAR_BADGE_TOKEN.findall((REPO / "README.md").read_text())
+    has_badges = bool(badge_tokens)
+    assert has_badges, "the README's badge links are gone; drop the exception"
+    all_badges_match = all(patterns[0].search(token) for token in badge_tokens)
+    assert all_badges_match, "the pattern does not match the README's badge tokens"
+    others = (
+        _random_token(),
+        "sqb_" + secrets.token_hex(20) + "x",
+        "squ_" + secrets.token_hex(20),
+        "prefix_sqb_" + secrets.token_hex(20),
     )
-    token = _random_token()
-    for line in (
-        f'    token = "{token}"',
-        f"INFLUX_TOKEN={token}",
-        f"https://example.org/api/project_badges/measure?token={token}",
-    ):
-        assert not patterns[0].search(line), "the exception covers a plain token"
+    covers_other = any(patterns[0].search(token) for token in others)
+    assert not covers_other, "the exception covers a token that is not a badge token"
 
 
 # --- gitleaks itself, as the pre-commit hook runs it -------------------------
@@ -154,7 +163,7 @@ def _scan_staged(tmp_path, files):
     """Stage `files` ({relative path: text}) in a new git repository and run the
     hook's command on them. Returns the findings as (rule, file) pairs."""
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     git = ["git", "-c", "init.defaultBranch=main", "-C", str(repo)]
     subprocess.run([*git, "init", "-q"], check=True)
     for relative, text in files.items():
@@ -204,8 +213,9 @@ def test_gitleaks_passes_committed_ruuvitag_files(tmp_path):
         text=True,
         check=True,
     ).stdout.split("\0")
-    files = {path: (REPO / path).read_text() for path in tracked if path}
-    assert TOYFACTORY_CONF in files
+    paths = [path for path in tracked if path]
+    assert TOYFACTORY_CONF in paths
+    files = {path: (REPO / path).read_text() for path in paths}
     findings = _scan_staged(tmp_path, files)
     assert findings == []
 
@@ -226,6 +236,21 @@ def test_gitleaks_passes_top_level_readme(tmp_path):
     ],
 )
 def test_gitleaks_allowlist_does_not_cover(tmp_path, path, line):
+    """A literal token is flagged in files that were exempt before."""
     text = (REPO / path).read_text() + line.format(token=_random_token())
     findings = _scan_staged(tmp_path, {path: text})
     assert [file for _, file in findings] == [path]
+
+
+@needs_gitleaks
+def test_gitleaks_flags_token_on_a_badge_line(tmp_path):
+    """The badge exception covers the badge token only, not its line."""
+    badge = (
+        '<img src="https://kubikk-ekkolodd.sintef.cloud/api/project_badges/'
+        f'measure?project=SINDIT&metric=coverage&token=sqb_{secrets.token_hex(20)}"'
+    )
+    alone = _scan_staged(tmp_path / "alone", {"README.md": badge + ">\n"})
+    assert alone == []
+    shared = badge + f' data-token="{_random_token()}">\n'
+    findings = _scan_staged(tmp_path / "shared", {"README.md": shared})
+    assert [file for _, file in findings] == ["README.md"]
