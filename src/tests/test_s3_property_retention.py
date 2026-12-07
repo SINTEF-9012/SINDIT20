@@ -475,6 +475,47 @@ def test_the_old_url_is_cleared_in_the_update_that_changes_the_bucket(fresh):
     )
 
 
+def _url_writer(api, kg, url):
+    """Runs ``graph_update`` after writing ``url`` as the property's value,
+    as the S3 refresher may between the PATCH's read and its write."""
+    real_update = api.kg_service.graph_update
+
+    def update(query):
+        api.kg_service.graph_update = real_update  # once
+        kg.update_node({"uri": PROPERTY, "propertyValue": url})
+        return real_update(query)
+
+    return update
+
+
+def test_a_url_written_before_the_bucket_change_lands_is_cleared(fresh):
+    """BE-18 (B3.3): a URL for the old object published between the PATCH's
+    read and its write is deleted too, and a PATCH that sends the old URL
+    with the new bucket does not store it again."""
+    api = fresh
+    kg = api.kg.for_graph(EX + "graph")
+    kg.save_node(S3ObjectProperty(uri=PROPERTY, bucket=BUCKET, key=KEY))
+    clear = {
+        S3ObjectProperty: (
+            {"bucket"},
+            {"propertyValue", "propertyValueTimestamp", "urlMode"},
+        )
+    }
+
+    with mock.patch.object(
+        api.kg_service, "graph_update", _url_writer(api, kg, "https://s3.invalid/late")
+    ):
+        kg.update_node({"uri": PROPERTY, "bucket": "other"}, clear_when_changed=clear)
+    assert kg.load_node_by_uri(PROPERTY).propertyValue is None
+
+    kg.update_node(
+        {"uri": PROPERTY, "bucket": "third", "propertyValue": "https://s3.invalid/old"},
+        clear_when_changed=clear,
+    )
+    node = kg.load_node_by_uri(PROPERTY)
+    assert str(node.bucket) == "third" and node.propertyValue is None
+
+
 def test_a_descriptive_node_update_keeps_the_running_property(stored):
     """BE-18 (B3.3): changing only the label and description does not rebuild
     the running property."""

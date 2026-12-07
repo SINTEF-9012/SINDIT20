@@ -281,7 +281,7 @@ Routes and dependencies that call GraphDB, Keycloak, EDC, a model endpoint or th
 ## SPARQL Queries
 Query templates in `knowledge_graph/queries/`:
 - `load_node.sparql`, `load_nodes.sparql`
-- `delete_node.sparql`, `delete_nodes.sparql`
+- `delete_node.sparql`, `delete_nodes.sparql`, `delete_predicate_objects.sparql` (all values of one predicate, at write time)
 - `insert_data.sparql`, `insert_delete.sparql`
 - `get_uris_by_class_uri.sparql`
 - `advanced_search_node.sparql`
