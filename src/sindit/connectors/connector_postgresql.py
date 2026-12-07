@@ -65,10 +65,7 @@ class PostgreSQLConnector(Connector):
                 user=self.user,
                 password=self.password,
             )
-            # Properties only read; a read-only session makes a property's
-            # query (X-02) that would write fail. The database account's
-            # grants are what limit it, not this.
-            self.connection.set_session(readonly=True, autocommit=True)
+            self.connection.autocommit = True
             logger.info(f"Connector {self.uri} successfully connected to PostgreSQL")
 
             self.update_connection_status(True)
@@ -113,18 +110,41 @@ class PostgreSQLConnector(Connector):
         return result
 
     def query_first_row(self, query_str):
-        """Execute an SQL query and fetch its first row only.
+        """Run a property's own SQL query (X-02) and fetch its first row.
+
+        The query runs in a read-only transaction that is rolled back, and
+        the session is reset afterwards (``DISCARD ALL``), whatever the
+        query did: settings, temporary tables or a transaction it left open
+        do not reach the next property's query. The database account's
+        grants are what limit the query, not this.
 
         Returns:
             tuple: The column names and the first row (None without rows).
+
+        Raises:
+            ValueError: if the query returns no result set (not a read
+                query) or several columns with the same name.
         """
         if not self.connection:
             raise ConnectionError("PostgreSQL connection is not active.")
 
-        with self.connection.cursor() as cursor:
-            cursor.execute(query_str)
-            columns = [column[0] for column in cursor.description or ()]
-            row = cursor.fetchone() if cursor.description is not None else None
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("BEGIN READ ONLY")
+                cursor.execute(query_str)
+                if cursor.description is None:
+                    raise ValueError("The query returns no rows: not a read query")
+                columns = [column[0] for column in cursor.description]
+                if len(set(columns)) != len(columns):
+                    raise ValueError(
+                        "The query returns several columns with the same name; "
+                        "give them distinct names with AS"
+                    )
+                row = cursor.fetchone()
+        finally:
+            with self.connection.cursor() as cursor:
+                cursor.execute("ROLLBACK")
+                cursor.execute("DISCARD ALL")
         return columns, row
 
     def update_property(self):

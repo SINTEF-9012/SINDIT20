@@ -134,17 +134,18 @@ class InfluxDBPropertyBuilder(ObjectBuilder):
             identifiers = node.timeseriesIdentifiers
             if not isinstance(identifiers, dict):
                 identifiers = {}
-            # Selectors may be left out (BE-48): org (then the client's is
-            # used) and one of measurement and field. Without a bucket the
-            # property would read the bucket another property set last.
+            # Selectors may be left out (BE-48): measurement, and org (then
+            # the connection's is used). The value is read from the field's
+            # column, so a field is needed; without a bucket the property
+            # would read the bucket another property set last.
             measurement = identifiers.get("measurement")
             field = identifiers.get("field")
             org = identifiers.get("org")
             bucket = identifiers.get("bucket")
-            if not bucket or not (measurement or field):
+            if not bucket or not field:
                 logger.error(
-                    f"Node {uri} needs a bucket and a measurement or field in "
-                    "its timeseriesIdentifiers, cannot create InfluxDBProperty"
+                    f"Node {uri} needs a bucket and a field in its "
+                    "timeseriesIdentifiers, cannot create InfluxDBProperty"
                 )
                 return None
 

@@ -185,8 +185,8 @@ class Property(ABC):
 
                 if isinstance(value, dict):
                     node_value = {}
-                    for key, value in value.items():
-                        node_value[key] = RDFModel.reverse_to_type(value, data_type)
+                    for key, item in value.items():
+                        node_value[key] = RDFModel.reverse_to_type(item, data_type)
                 else:
                     node_value = RDFModel.reverse_to_type(value, data_type)
 
@@ -203,8 +203,10 @@ class Property(ABC):
                 except Exception as e:
                     logger.error(f"Failed to save node {uri} to KG: {e}")
 
+            # Values may be personal data: only their type is logged.
             logger.debug(
-                f"Property {uri} updated with value {value}, " f"timestamp {timestamp}"
+                f"Property {uri} updated with a {type(value).__name__} value, "
+                f"timestamp {timestamp}"
             )
 
             self.value = value

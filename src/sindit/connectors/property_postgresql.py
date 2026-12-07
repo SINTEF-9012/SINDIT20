@@ -78,12 +78,8 @@ class PostgreSQLProperty(Property):
                     self.value = result_row[0]
 
                 # Log and update value in the knowledge graph
-                logger.debug(
-                    (
-                        f"Property {self.uri} updated with value {self.value}, "
-                        f"timestamp {self.timestamp}"
-                    )
-                )
+                # Values may be personal data: not logged.
+                logger.debug(f"Property {self.uri} updated, timestamp {self.timestamp}")
 
                 self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
             else:
@@ -101,7 +97,7 @@ class PostgreSQLProperty(Property):
         else:
             self.value = {column: value for column, value in zip(columns, row)}
         logger.debug(
-            f"Property {self.uri} updated with value {self.value}, "
+            f"Property {self.uri} updated ({len(row)} columns), "
             f"timestamp {self.timestamp}"
         )
         self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
@@ -119,15 +115,6 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
         Build a PostgreSQLProperty instance.
         """
         if isinstance(node, DatabaseProperty):
-            # The canvas sends only a query (X-02); a query wins over
-            # identifiers.
-            query = node.query
-            query = str(query).strip() if query is not None else ""
-            if query:
-                return PostgreSQLProperty(
-                    uri=uri, query=query, kg_connector=kg_connector
-                )
-
             property_identifiers = node.propertyIdentifiers
             if not isinstance(property_identifiers, dict):
                 property_identifiers = {}
@@ -136,6 +123,14 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
             conditions = property_identifiers.get("conditions")
 
             if table is None or field is None:
+                # The canvas sends only a query (X-02). Nodes with table and
+                # field read them as before, also if they have a query.
+                query = node.query
+                query = str(query).strip() if query is not None else ""
+                if query:
+                    return PostgreSQLProperty(
+                        uri=uri, query=query, kg_connector=kg_connector
+                    )
                 logger.error(
                     f"Node {uri} has no query and is missing table or field "
                     "identifiers, cannot create PostgreSQLProperty."
