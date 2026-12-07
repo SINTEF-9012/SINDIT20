@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 import threading
@@ -34,6 +35,80 @@ class WorkspaceRegistryError(RuntimeError):
             "restart."
         )
         self.path = path
+
+
+class UsernameCollisionError(Exception):
+    """Another account owns the workspace graph name the username maps to, or
+    a graph one of the account's stored workspaces selects (BE-13, decision
+    5). The message names neither account."""
+
+    def __init__(self):
+        super().__init__(
+            "This account's username maps to the same workspace graph name as "
+            "another account's (letters, digits and '-' are kept, every other "
+            "character becomes '-'), or one of its workspaces uses another "
+            "account's graph, so it cannot use SINDIT. Ask an administrator to "
+            "give this account a different username."
+        )
+
+
+def graph_name(username: str) -> str:
+    """The part of *username*'s workspace graph URIs that names the user: every
+    character other than a letter, a digit or ``-`` becomes ``-``.
+
+    Distinct usernames can give the same name ("a.b" and "a_b" give "a-b"):
+    the name belongs to the account that used it first, and the others are
+    refused (:class:`UsernameCollisionError`)."""
+    return "".join(c if c.isalnum() or c == "-" else "-" for c in username)
+
+
+def account_ref(username: str) -> str:
+    """A short reference to *username* for the log, which may be shared: the
+    first 12 hex digits of its SHA-256 (README: 'Usernames and workspace
+    graphs')."""
+    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
+
+
+def effective_graph_uri(uri: str) -> str:
+    """The graph a stored workspace URI selects, read as the API reads it:
+    stripped, and relative to ``KG_NS`` unless it starts with ``http``
+    (``SINDITKGConnector.set_graph_uri``)."""
+    uri = uri.strip()
+    return uri if uri.startswith("http") else str(KG_NS) + uri
+
+
+def _uri_claim(uri: str) -> str:
+    """What a stored workspace URI claims: the user part (graph name) of a
+    graph ``<KG_NS><name>/<workspace>``, or the whole graph URI for any other
+    form. Graph names have no spaces, so the two kinds cannot be confused."""
+    effective = effective_graph_uri(uri)
+    prefix = str(KG_NS)
+    rest = effective[len(prefix) :]
+    if effective.startswith(prefix) and "/" in rest:
+        return rest.split("/", 1)[0]
+    return f"graph {effective}"
+
+
+def _claims(username: str, user_workspaces: dict) -> list[str]:
+    """The graph names (and other graphs) an account uses: its own graph name
+    and what each of its stored workspace URIs claims."""
+    return [graph_name(username)] + [
+        _uri_claim(str(ws.get("uri", ""))) for ws in user_workspaces.values()
+    ]
+
+
+def graph_name_owners(workspaces: dict) -> dict[str, str]:
+    """Which account owns each claim (:func:`_claims`) of the registry
+    *workspaces*.
+
+    The registry keeps accounts in the order they first got a workspace, so
+    when two accounts claim the same name (a registry written before BE-13 was
+    fixed) the earlier one owns it."""
+    owners: dict[str, str] = {}
+    for username, user_workspaces in workspaces.items():
+        for claim in _claims(username, user_workspaces):
+            owners.setdefault(claim, username)
+    return owners
 
 
 def _load_registry(path: str) -> dict:
@@ -78,6 +153,13 @@ class WorkspaceService:
     file that cannot be read or parsed raises :class:`WorkspaceRegistryError`
     instead of being treated as empty. Changes are serialised by a lock, and a
     change that cannot be saved is not kept in memory either.
+
+    A workspace graph URI holds the username in the form :func:`graph_name`
+    gives, which distinct usernames can share. The account that first got a
+    workspace owns that name; every other account that maps to it is refused
+    with :class:`UsernameCollisionError` (BE-13, decision 5), checked and
+    claimed under the same lock, so of two concurrent first requests only one
+    gets the name. Existing graphs keep their names.
     """
 
     def __init__(self):
@@ -93,6 +175,11 @@ class WorkspaceService:
             else os.path.join(_base, _workspace_path)
         )
         self._lock = threading.RLock()
+        # Graph name owners, computed for the registry dict they belong to.
+        self._owners: dict[str, str] = {}
+        self._owners_of: dict | None = None
+        # Refused accounts already logged, so that each is logged once.
+        self._refusals_logged: set[str] = set()
 
         try:
             self.workspaces = _load_registry(self.WORKSPACE_PATH)
@@ -103,9 +190,64 @@ class WorkspaceService:
             )
             write_private_file(self.WORKSPACE_PATH, b"{}")
             self.workspaces = {}
+        self._report_stored_collisions()
+
+    def _graph_name_owners(self) -> dict[str, str]:
+        """The owners of the current registry's graph names. Every change
+        replaces ``self.workspaces`` with a new dict, so they are computed
+        again only after a change. Call with the lock held."""
+        if self._owners_of is not self.workspaces:
+            self._owners = graph_name_owners(self.workspaces)
+            self._owners_of = self.workspaces
+        return self._owners
+
+    def _report_stored_collisions(self) -> None:
+        """Log the accounts of the loaded registry that share a graph name with
+        an earlier account (stored before BE-13 was fixed): they are refused
+        from now on. Logged by reference, not by username."""
+        refused = [
+            username for username in self.workspaces if self._is_refused(username)
+        ]
+        if refused:
+            logger.warning(
+                "%d account(s) in the workspace registry %s share a workspace "
+                "graph name or graph with an earlier account and are refused "
+                "(account refs: %s). Their workspaces stay in the file "
+                "and their graphs are unchanged (README: 'Usernames and "
+                "workspace graphs')",
+                len(refused),
+                self.WORKSPACE_PATH,
+                ", ".join(account_ref(username) for username in refused),
+            )
+            self._refusals_logged.update(refused)
+
+    def _is_refused(self, username: str) -> bool:
+        """Whether another account owns *username*'s graph name or a graph
+        one of its stored workspaces selects. Call with the lock held."""
+        owners = self._graph_name_owners()
+        claims = _claims(username, self.workspaces.get(username, {}))
+        return any(owners.get(claim, username) != username for claim in claims)
+
+    def _check_graph_name(self, username: str) -> None:
+        """Raise :class:`UsernameCollisionError` if *username* is refused
+        (:meth:`_is_refused`). Call with the lock held."""
+        if not self._is_refused(username):
+            return
+        if username not in self._refusals_logged:
+            self._refusals_logged.add(username)
+            logger.warning(
+                "Refused account ref %s: its workspace graph name or one of its "
+                "workspaces' graphs belongs to another account (BE-13)",
+                account_ref(username),
+            )
+        raise UsernameCollisionError()
 
     def create_workspace(self, user: User, workspace_name: str) -> Workspace:
+        """Make *workspace_name* the user's current workspace, creating it if
+        needed. Raises :class:`UsernameCollisionError` if the account is
+        refused (another account owns its graph name)."""
         with self._lock:
+            self._check_graph_name(user.username)
             workspaces = copy.deepcopy(self.workspaces)
             if user.username not in workspaces:
                 workspaces[user.username] = {}
@@ -124,9 +266,7 @@ class WorkspaceService:
             workspace_name = "".join(
                 c if c.isalnum() or c in ("-") else "-" for c in workspace_name
             )
-            username = "".join(
-                c if c.isalnum() or c in ("-") else "-" for c in user.username
-            )
+            username = graph_name(user.username)
 
             # Set the new workspace as default, unset other workspaces as default
             for ws in workspaces[user.username].values():
@@ -161,7 +301,11 @@ class WorkspaceService:
         self.workspaces = workspaces
 
     def get_current_workspace(self, user: User) -> Workspace:
+        """The user's current workspace; a new user gets ``DefaultWorkspace``.
+        Raises :class:`UsernameCollisionError` if the account is refused
+        (another account owns its graph name)."""
         with self._lock:
+            self._check_graph_name(user.username)
             if user.username in self.workspaces:
                 workspace_dict = self.workspaces[user.username]
                 # Query for the default workspace, otherwise return the first one
@@ -181,6 +325,7 @@ class WorkspaceService:
 
     def list_workspaces(self, user: User) -> list[Workspace]:
         with self._lock:
+            self._check_graph_name(user.username)
             if user.username in self.workspaces:
                 return [
                     Workspace(**ws) for ws in self.workspaces[user.username].values()

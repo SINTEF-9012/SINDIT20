@@ -8,6 +8,7 @@ from sindit.util.environment_and_configuration import (
 )
 import base64
 from sindit.authentication.authentication_service import AuthService
+from sindit.authentication.workspace_service import graph_name
 import jwt
 import os
 from passlib.context import CryptContext
@@ -43,6 +44,13 @@ def user_file_path() -> str:
 
 def _is_dev_user_file(path: str) -> bool:
     return os.path.realpath(path) == os.path.realpath(DEV_USER_PATH)
+
+
+def _names_its_key(key: str, user) -> bool:
+    """Whether the account-file entry *user* has *key* as its ``username``.
+    Tokens carry the entry's ``username``, so an entry under another key would
+    log in as that other account."""
+    return isinstance(user, dict) and user.get("username") == key
 
 
 class SigningKeyError(RuntimeError):
@@ -139,6 +147,7 @@ class InMemoryAuthService(AuthService):
                 logger.error("Error decoding JSON from %s", self.USER_PATH)
                 self.users_db = {}
             self._warn_about_unusable_hashes()
+            self._warn_about_graph_name_collisions()
         elif _is_dev_user_file(self.USER_PATH):
             # A local run: the development accounts are no longer in the
             # repository, and an empty file would only make every login fail.
@@ -179,13 +188,42 @@ class InMemoryAuthService(AuthService):
         not by their username, which may be personal data."""
         if not isinstance(self.users_db, dict):
             return
-        for position, user in enumerate(self.users_db.values(), 1):
-            if not self._has_usable_hash(user):
+        for position, (key, user) in enumerate(self.users_db.items(), 1):
+            if not _names_its_key(key, user):
+                logger.warning(
+                    "Account number %d in %s has a username that differs from "
+                    "its key in the file (or none) and cannot log in. Make "
+                    "both the same (README: 'Add a user')",
+                    position,
+                    self.USER_PATH,
+                )
+            elif not self._has_usable_hash(user):
                 logger.warning(
                     "Account number %d in %s has no valid password hash and "
                     "cannot log in. Put a hash made by password_hash.py in its "
                     "hashed_password (README: 'Add a user')",
                     position,
+                    self.USER_PATH,
+                )
+
+    def _warn_about_graph_name_collisions(self):
+        """Report accounts whose usernames map to the same workspace graph name
+        (BE-13): only the one that uses SINDIT first gets workspaces, the
+        others are refused (403). Named by position in the file."""
+        if not isinstance(self.users_db, dict):
+            return
+        positions: dict[str, list[int]] = {}
+        for position, username in enumerate(self.users_db, 1):
+            positions.setdefault(graph_name(username), []).append(position)
+        for shared in positions.values():
+            if len(shared) > 1:
+                logger.warning(
+                    "Accounts number %s in %s have usernames that map to the "
+                    "same workspace graph name: only the first of them to use "
+                    "SINDIT gets workspaces, the others are refused. Give the "
+                    "others different usernames (README: 'Usernames and "
+                    "workspace graphs')",
+                    ", ".join(str(position) for position in shared),
                     self.USER_PATH,
                 )
 
@@ -196,13 +234,15 @@ class InMemoryAuthService(AuthService):
         return self.pwd_context.hash(password)
 
     def get_user(self, db, username: str):
-        if username in db:
-            user_dict = db[username]
-            return UserInDB(**user_dict)
+        """The account stored under *username*; None if there is none or its
+        ``username`` differs from the key, which would let a login under one
+        name get a token for another."""
+        if username in db and _names_its_key(username, db[username]):
+            return UserInDB(**db[username])
 
     # TODO: replace by real database
     def authenticate_user(self, fake_db, username: str, password: str):
-        if username not in fake_db:
+        if username not in fake_db or not _names_its_key(username, fake_db[username]):
             return False
         if not self._has_usable_hash(fake_db[username]):
             # No hash, a placeholder or a damaged one: checked on the entry as

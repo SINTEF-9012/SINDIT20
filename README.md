@@ -157,6 +157,13 @@ Tokens are signed with `SECRET_KEY` from the environment. Without it, the backen
 - Several replicas must share one key: set `SECRET_KEY`, or store the key in the vault before starting them, since replicas that start together against an empty vault can each generate their own.
 - **Upgrading a deployment that ran without `SECRET_KEY` on a build that logged the generated key** (any build before this change): delete the `SECRET_KEY` entry from the global vault before starting the new version, even if you now set `SECRET_KEY`: setting the variable only bypasses the stored key, and a later start without it would reuse the logged one.
 
+#### Usernames and workspace graphs
+Each user's workspaces are named graphs whose URI holds the username, with every character other than a letter, a digit or `-` replaced by `-`: `a.b`, `a_b` and `a b` all give `a-b`. The account that gets a workspace first (its first authenticated request, with in-memory authentication or Keycloak) owns that name. Any other account whose username maps to the same name is refused on every route that needs a login with 403 and a message asking for a different username; it never reaches the owner's graphs. Existing graphs keep their names, and the account that owns a name keeps working.
+
+- With Keycloak, SINDIT cannot refuse such a username when it is created: rename the refused user in Keycloak (or give them a new account). With in-memory authentication, the backend warns at startup about accounts in `USER_PATH` that map to the same name, by their position in the file; give the others different usernames.
+- The log names a refused account by a reference, not by its username: the first 12 hex digits of the SHA-256 of the username (`printf %s 'a_b' | sha256sum | cut -c1-12`). At startup, the backend also logs the references of accounts in the workspace file that already share a name with an earlier account (stored before this check): the earlier one keeps the graphs, the later ones are refused, and their entries stay in the file. An account is also refused if one of its stored workspaces selects a graph that an earlier account uses.
+- **Upgrading:** the order of the accounts in `WORKSPACE_PATH` decides which account keeps a shared name, so keep the file as it is (do not sort or reorder it). Accounts that already shared a graph have both written to it, and the account that keeps the graph can still read what the other wrote, whether or not the refused one is renamed (a rename does not move data). So before starting the upgraded backend for users, an administrator looks in the workspace file for accounts whose usernames map to the same name (the startup warning also gives their references) and reviews those graphs in GraphDB, moving or removing what the refused user put there; until then, keep the backend from serving the account that keeps the graph.
+
 ---
 
 ### Secret paths of connections, dataspaces and AI deployments
@@ -206,5 +213,7 @@ Add an entry with that hash to the file, then restart the backend:
     }
 }
 ```
+
+The key of an entry and its `username` must be the same: an entry whose `username` differs (or is missing) cannot log in, and the backend names it by its position in a startup warning.
 
 ---
