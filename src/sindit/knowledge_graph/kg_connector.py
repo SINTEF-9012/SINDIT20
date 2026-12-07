@@ -590,23 +590,17 @@ class SINDITKGConnector:
         )
         return nodes
 
-    def load_all_nodes(
+    def list_node_uris(
         self,
         uri_class_mapping: dict = NodeURIClassMapping,
-        depth: int = 1,
         skip: int = 0,
         limit: int = 10,
         strict: bool = False,
-    ) -> list:
-        """
-        Page across nodes from all classes in
-        uri_class_mapping using a single SELECT with OFFSET/LIMIT,
-        then hydrate them in one batch with _load_nodes_optimized.
-
-        With ``strict``, an answer that is not a node list (such as an error
-        page from GraphDB) raises ``ValueError`` instead of reading as no
-        nodes.
-        """
+    ) -> list[str]:
+        """URIs of the nodes of all classes in ``uri_class_mapping``, ordered,
+        one page (OFFSET/LIMIT). With ``strict``, an answer that is not a node
+        list (such as an error page from GraphDB) raises ``ValueError``
+        instead of reading as no nodes."""
         # Build class VALUES list
         class_uris = " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
 
@@ -626,8 +620,23 @@ class SINDITKGConnector:
 
         if df.empty:
             return []
+        return df["node"].tolist()
 
-        node_uris = df["node"].tolist()
+    def load_all_nodes(
+        self,
+        uri_class_mapping: dict = NodeURIClassMapping,
+        depth: int = 1,
+        skip: int = 0,
+        limit: int = 10,
+    ) -> list:
+        """
+        Page across nodes from all classes in
+        uri_class_mapping using a single SELECT with OFFSET/LIMIT,
+        then hydrate them in one batch with _load_nodes_optimized.
+        """
+        node_uris = self.list_node_uris(uri_class_mapping, skip=skip, limit=limit)
+        if not node_uris:
+            return []
 
         # Hydrate in a single roundtrip
         created_individuals = {}
@@ -1071,10 +1080,16 @@ class SINDITKGConnector:
         uri_class_mapping: dict = DataspaceURIClassMapping,
         skip: int = 0,
         limit: int = 10,
-        strict: bool = False,
     ) -> list:
         return self.load_all_nodes(
-            uri_class_mapping=uri_class_mapping, skip=skip, limit=limit, strict=strict
+            uri_class_mapping=uri_class_mapping, skip=skip, limit=limit
+        )
+
+    def get_dataspace_node_uris(self, skip: int = 0, limit: int = 10) -> list[str]:
+        """URIs of the dataspace nodes, ordered, one page; an answer that is
+        not a node list raises (``list_node_uris`` with ``strict``)."""
+        return self.list_node_uris(
+            DataspaceURIClassMapping, skip=skip, limit=limit, strict=True
         )
 
     def get_dataspace_node_by_uri(

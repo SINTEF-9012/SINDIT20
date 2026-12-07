@@ -19,7 +19,11 @@ from typing import Any, Iterable
 
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
-from sindit.dataspace.edc_client import EDCManagementClient, EDCManagementClientError
+from sindit.dataspace.edc_client import (
+    EDCAssetOwnedElsewhere,
+    EDCManagementClient,
+    EDCManagementClientError,
+)
 from sindit.dataspace.edc_mapping import (
     DEFAULT_PUBLIC_POLICY_ID,
     asset_belongs_to,
@@ -81,6 +85,9 @@ class DataspaceConnector(Connector):
             auth_type=auth_type,
             auth_key=auth_key,
         )
+        # Whether the last ``sync`` did everything it set out to do; False
+        # after any EDC or knowledge-graph error it logged (BE-21).
+        self.last_sync_complete = False
 
     # ------------------------------------------------------------------ status
 
@@ -250,7 +257,7 @@ class DataspaceConnector(Connector):
 
     # ------------------------------------------------------------------- sync
 
-    def _ensure_public_policy(self) -> None:
+    def _ensure_public_policy(self) -> bool:
         """Idempotently (re)create the SINDIT public policy in the EDC.
 
         Contract definitions reference ``sindit-public-policy`` by id; if the
@@ -270,6 +277,8 @@ class DataspaceConnector(Connector):
                 self.uri,
                 e,
             )
+            return False
+        return True
 
     def sync(self, dataspace_node: Any) -> dict[str, int]:
         """Reconcile the EDC catalog with ``dataspace_node.dataspaceAssets``.
@@ -290,13 +299,16 @@ class DataspaceConnector(Connector):
           workspace) are left. Nothing is done twice, so every sync can run
           it (see README, "Dataspace offers").
         A connector without a workspace changes nothing (``ValueError``).
-        Returns a small summary dict for logging / API responses.
+        Returns a small summary dict for logging / API responses; errors are
+        logged and leave ``last_sync_complete`` False (an asset that another
+        dataspace or workspace owns does not: syncing again cannot change it).
         """
         if not self.sindit_workspace_uri:
             raise ValueError(
                 f"Dataspace {self.uri} has no workspace; not syncing its EDC"
             )
-        self._ensure_public_policy()
+        self.last_sync_complete = False
+        complete = self._ensure_public_policy()
 
         local_uris = _extract_node_uris(
             getattr(dataspace_node, "dataspaceAssets", None)
@@ -310,6 +322,7 @@ class DataspaceConnector(Connector):
         except EDCManagementClientError as e:
             logger.error("Failed to list assets during sync of %s: %s", self.uri, e)
             remote_assets = []
+            complete = False
         # Only assets this node published: other SINDIT dataspace nodes (e.g. in
         # other workspaces) may share the same EDC and use the same id prefix.
         remote = {
@@ -338,8 +351,11 @@ class DataspaceConnector(Connector):
                 self.publish_node(node)
                 published += 1
                 published_uris.add(node_uri)
+            except EDCAssetOwnedElsewhere as e:
+                logger.error("Failed to publish %s during sync: %s", node_uri, e)
             except Exception as e:
                 logger.error("Failed to publish %s during sync: %s", node_uri, e)
+                complete = False
 
         # Old ids of listed nodes are read by id, not from the inventory
         # (which may be one page only); a node's old offer goes only once its
@@ -351,9 +367,11 @@ class DataspaceConnector(Connector):
                 existing = self.client.get_asset(legacy_id)
             except EDCManagementClientError as e:
                 logger.error("Failed to read old EDC asset %s: %s", legacy_id, e)
+                complete = False
                 continue
             if self._published_here(existing) and is_legacy_asset(existing):
-                self._retire_legacy_asset(legacy_id, node_uri)
+                if self._retire_legacy_asset(legacy_id, node_uri) is None:
+                    complete = False
 
         removed = 0
         for asset_id in remote_ids - set(local_asset_ids) - set(legacy_asset_ids):
@@ -361,11 +379,10 @@ class DataspaceConnector(Connector):
             if is_legacy_asset(asset):
                 # Old offer of a node no longer listed: never delete its
                 # agreements, and only with a verified owner.
-                if (
-                    self._published_here(asset)
-                    and self._retire_legacy_asset(asset_id, None) == "deleted"
-                ):
-                    removed += 1
+                if self._published_here(asset):
+                    outcome = self._retire_legacy_asset(asset_id, None)
+                    removed += outcome == "deleted"
+                    complete = complete and outcome is not None
                 continue
             try:
                 self.client.delete_contract_definition(
@@ -375,6 +392,7 @@ class DataspaceConnector(Connector):
                     removed += 1
             except EDCManagementClientError as e:
                 logger.error("Failed to remove orphan asset %s: %s", asset_id, e)
+                complete = False
 
         summary = {
             "local": len(local_asset_ids),
@@ -383,6 +401,7 @@ class DataspaceConnector(Connector):
             "removed": removed,
         }
         logger.info("Dataspace %s sync: %s", self.uri, summary)
+        self.last_sync_complete = complete
         return summary
 
     def _retire_legacy_asset(self, asset_id: str, node_uri: str | None) -> str | None:

@@ -220,7 +220,7 @@ def _initial_sync(connector: DataspaceConnector, node, key: str) -> bool:
     EDC was not reached or the sync failed. True if both worked."""
     try:
         connector.sync(node)
-        synced = True
+        synced = bool(getattr(connector, "last_sync_complete", True))
     except Exception as e:  # noqa: BLE001
         logger.error("Initial sync of dataspace %s failed: %s", connector.uri, e)
         synced = False
@@ -304,6 +304,7 @@ def load_dataspaces_for_current_graph(
     with _lock:
         if not_running:
             _lazy_retry_at[current_graph] = time.monotonic() + LAZY_RETRY_INTERVAL
+            _initialized_workspaces.discard(current_graph)
         else:
             _lazy_retry_at.pop(current_graph, None)
             _initialized_workspaces.add(current_graph)
@@ -404,17 +405,22 @@ def start_all_dataspaces(
             event.set()
 
 
-def _list_dataspace_uris(kg_connector: SINDITKGConnector) -> list[str] | None:
-    """URIs of all dataspace nodes of the workspace, read page by page;
-    ``None`` if the knowledge graph could not be read."""
+def _list_dataspace_uris(
+    kg_connector: SINDITKGConnector, stop: threading.Event | None = None
+) -> list[str] | None:
+    """URIs of all dataspace nodes of the workspace, read page by page (the
+    URIs only, ordered; each node is read when it is started); ``None`` if
+    the knowledge graph could not be read or ``stop`` was set."""
     uris: list[str] = []
     try:
         while True:
-            page = kg_connector.get_all_dataspace_nodes(
-                skip=len(uris), limit=DATASPACE_PAGE_SIZE, strict=True
+            if stop is not None and stop.is_set():
+                return None
+            page = kg_connector.get_dataspace_node_uris(
+                skip=len(uris), limit=DATASPACE_PAGE_SIZE
             )
-            uris.extend(str(node.uri) for node in page or [])
-            if len(page or []) < DATASPACE_PAGE_SIZE:
+            uris.extend(str(uri) for uri in page)
+            if len(page) < DATASPACE_PAGE_SIZE:
                 return uris
     except Exception as e:  # noqa: BLE001
         logger.error("Failed to load dataspace nodes for current graph: %s", e)
@@ -431,7 +437,7 @@ def _start_dataspaces(
     """Start the dataspaces stored in ``kg_connector``'s workspace (all of
     them with ``replace``, else those not running). Returns the URIs of those
     that do not run, or ``None`` if the nodes could not be read."""
-    uris = _list_dataspace_uris(kg_connector)
+    uris = _list_dataspace_uris(kg_connector, stop)
     if uris is None:
         return None
     not_running = []

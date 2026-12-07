@@ -1294,8 +1294,8 @@ def test_a_dataspace_deleted_after_it_was_listed_is_not_started(fresh, monkeypat
     alice_kg = _in_graph(api, api.workspaces["alice"])
     real = api.setup_dataspace._list_dataspace_uris
 
-    def listed_then_deleted(kg_connector):
-        uris = real(kg_connector)
+    def listed_then_deleted(kg_connector, stop=None):
+        uris = real(kg_connector, stop)
         alice_kg.delete_node(dataspace_uri)
         return uris
 
@@ -1395,3 +1395,177 @@ def test_shutdown_stops_waiting_loaders(fresh, monkeypatch):
         pass
 
     _join_startup(api)
+
+
+def test_callback_answers_503_while_its_workspace_is_still_starting(fresh, monkeypatch):
+    api = fresh
+    dataspace_uri = EX + "slow-start"
+    _store_published_dataspace(api, dataspace_uri)
+    monkeypatch.setattr(api.ds_endpoints, "CALLBACK_STARTUP_WAIT", 0.1)
+    entered, release = _block_health_check(monkeypatch, "http://edc.invalid/management")
+    try:
+        with TestClient(api.app):
+            assert entered.wait(10)
+            response = _callback_as(api, "alice", dataspace_uri)
+            assert response.status_code == 503
+            assert response.headers["Retry-After"]
+            release.set()
+            _join_startup(api)
+            assert _callback_as(api, "alice", dataspace_uri).status_code == 200
+    finally:
+        release.set()
+
+
+def test_callback_without_workspace_waits_until_every_workspace_started(
+    fresh, monkeypatch
+):
+    """Bob's dataspace with the same URI and the same key is still starting:
+    an older offer's callback is not served from Alice's meanwhile."""
+    api = fresh
+    dataspace_uri = EX + "shared-while-starting"
+    _store_published_dataspace(api, dataspace_uri)
+    _store_published_dataspace(
+        api, dataspace_uri, user="bob", endpoint="http://bobs.invalid"
+    )
+    monkeypatch.setattr(api.ds_endpoints, "CALLBACK_STARTUP_WAIT", 0.1)
+    vault = api.user_vault("bob")
+    vault.storeSecret(CALLBACK_KEY_PATH, api.callback_keys["alice"])
+    entered, release = _block_health_check(monkeypatch, "http://bobs.invalid")
+    try:
+        with TestClient(api.app):
+            assert entered.wait(10)
+            startup = api.ds_endpoints._startup
+            assert startup.first_attempts[api.workspaces["alice"]].wait(10)
+            assert f"{api.workspaces['alice']}::{dataspace_uri}" in api.registry
+            legacy = _callback_as(api, "alice", dataspace_uri, workspace=False)
+            assert legacy.status_code == 503
+            release.set()
+            _join_startup(api)
+            legacy = _callback_as(api, "alice", dataspace_uri, workspace=False)
+            assert legacy.status_code == 404  # the key names no single one
+    finally:
+        release.set()
+        vault.storeSecret(CALLBACK_KEY_PATH, api.callback_keys["bob"])
+
+
+def test_a_failed_forced_reload_is_tried_again_by_requests(fresh, monkeypatch):
+    api = fresh
+    dataspace_uri = EX + "forced"
+    key_path = "dataspace/forced"
+    _store_published_dataspace(api, dataspace_uri, sinditCallbackKeyPath=key_path)
+    vault = api.user_vault("alice")
+    alice_kg = _in_graph(api, api.workspaces["alice"])
+    monkeypatch.setattr(api.setup_dataspace, "LAZY_RETRY_INTERVAL", 0)
+    vault.storeSecret(key_path, "a-key-for-the-test")
+    try:
+        api.client.get("/dataspace", headers=_auth(api, "alice"))
+        assert api.workspaces["alice"] in api.loaded
+        vault.deleteSecret(key_path)
+        api.setup_dataspace.load_dataspaces_for_current_graph(
+            force=True, username="alice", kg_connector=alice_kg
+        )
+        assert api.registry == {}
+        assert api.workspaces["alice"] not in api.loaded
+
+        vault.storeSecret(key_path, "a-key-for-the-test")
+        api.client.get("/dataspace", headers=_auth(api, "alice"))
+        _assert_bound_to_alice(api, dataspace_uri)
+    finally:
+        vault.deleteSecret(key_path)
+
+
+def test_a_sync_that_failed_to_publish_is_tried_again(fresh, monkeypatch):
+    api = fresh
+    dataspace_uri = EX + "publish-late"
+    _store_published_dataspace(api, dataspace_uri)
+    monkeypatch.setattr(api.setup_dataspace, "STARTUP_RETRY_DELAYS", (0,))
+    failures = [1]
+    real = FakeEDC.create_asset
+
+    def create_asset(self, payload, may_replace=None):
+        if failures[0]:
+            failures[0] -= 1
+            raise EDCManagementClientError("EDC answered 500")
+        return real(self, payload, may_replace)
+
+    monkeypatch.setattr(FakeEDC, "create_asset", create_asset)
+
+    with TestClient(api.app):
+        _join_startup(api)
+
+    key = f"{api.workspaces['alice']}::{dataspace_uri}"
+    assert failures == [0]
+    assert key not in api.setup_dataspace._incomplete
+    assert set(FakeEDC.assets) == {
+        edc_asset_id(PUBLISHED, dataspace_uri, api.workspaces["alice"])
+    }
+
+
+def test_unpublish_waits_for_a_running_startup_sync(fresh, monkeypatch):
+    """The startup sync read the published list before the unpublish: the
+    unpublish waits for it, so the offer it republishes is removed."""
+    api = fresh
+    dataspace_uri = EX + "unpublish-during-sync"
+    _store_published_dataspace(api, dataspace_uri)
+    entered, release = threading.Event(), threading.Event()
+    real = FakeEDC.create_asset
+
+    def create_asset(self, payload, may_replace=None):
+        entered.set()
+        assert release.wait(10)
+        return real(self, payload, may_replace)
+
+    monkeypatch.setattr(FakeEDC, "create_asset", create_asset)
+    responses = []
+
+    def unpublish():
+        responses.append(
+            api.client.request(
+                "DELETE",
+                "/dataspace/publish",
+                params={"uri": dataspace_uri},
+                json={"node_uris": [PUBLISHED]},
+                headers=_auth(api, "alice"),
+            )
+        )
+
+    try:
+        with TestClient(api.app):
+            assert entered.wait(10)
+            request = threading.Thread(target=unpublish)
+            request.start()
+            request.join(timeout=0.3)
+            assert request.is_alive()  # waits for the sync
+            release.set()
+            request.join(timeout=10)
+            _join_startup(api)
+    finally:
+        release.set()
+
+    assert responses[0].status_code == 200, responses[0].text
+    assert responses[0].json()["unpublished"] == [PUBLISHED]
+    assert FakeEDC.assets == {}
+
+
+def test_graphdb_http_errors_are_not_empty_answers(monkeypatch):
+    """A GraphDB error response (here 503 without a body) raises instead of
+    reading as no dataspaces or as a deleted node."""
+    import requests
+
+    from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+        GraphDBPersistenceService,
+        GraphDBQueryError,
+    )
+
+    monkeypatch.setattr(GraphDBPersistenceService, "_connect", lambda self: None)
+    service = GraphDBPersistenceService("graphdb.invalid", "7200", "sindit")
+    error = requests.Response()
+    error.status_code = 503
+    error._content = b""
+    service._GraphDBPersistenceService__client_api.post = lambda *a, **k: error
+    kg = SINDITKGConnector(service).for_graph(EX + "workspace")
+
+    with pytest.raises(GraphDBQueryError, match="HTTP 503"):
+        kg.get_dataspace_node_uris(limit=10)
+    with pytest.raises(GraphDBQueryError):
+        kg.get_dataspace_node_by_uri(EX + "dataspace")
