@@ -52,6 +52,12 @@ ai_inference_properties: dict[str, AIInferencePropertyInvoker] = {}
 _pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="ai_inf_init")
 _running_tasks: set[str] = set()
 _tasks_lock = threading.Lock()
+# Held while an invoker is looked up and registered or replaced, so that two
+# workspaces starting the same URI at once cannot both find the slot empty or
+# replace each other's invoker (``_foreign``, until B2.2 keys the
+# registries by workspace). Re-entrant: a property start may start its
+# deployment.
+_registry_lock = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +155,16 @@ def _update_deployment_invoker_sync(
     replace: bool = True,
     username: str | None = None,
     kg_connector: SINDITKGConnector | None = None,
+) -> AIModelInvoker | None:
+    with _registry_lock:
+        return _update_deployment_invoker_locked(node, replace, username, kg_connector)
+
+
+def _update_deployment_invoker_locked(
+    node: AIModelDeployment,
+    replace: bool,
+    username: str | None,
+    kg_connector: SINDITKGConnector | None,
 ) -> AIModelInvoker | None:
     kg = _kg(kg_connector)
     node_uri = str(node.uri)
@@ -260,12 +276,13 @@ def _update_deployment_invoker_async(
 
 def remove_deployment_invoker(node_uri: str) -> bool:
     """Stop and remove the ``AIModelInvoker`` for the given deployment URI."""
-    if node_uri not in ai_model_invokers:
-        return False
-    invoker = ai_model_invokers.pop(node_uri)
-    # Detach and clean up all attached property invokers
-    for prop_uri in list(invoker._observers.keys()):
-        ai_inference_properties.pop(prop_uri, None)
+    with _registry_lock:
+        if node_uri not in ai_model_invokers:
+            return False
+        invoker = ai_model_invokers.pop(node_uri)
+        # Detach and clean up all attached property invokers
+        for prop_uri in list(invoker._observers.keys()):
+            ai_inference_properties.pop(prop_uri, None)
     try:
         invoker.stop()
     except Exception:
@@ -292,6 +309,16 @@ def update_inference_property_node(
     from it and a new invoker reads and writes through it.
     """
     require_vault_owner(username)
+    with _registry_lock:
+        return _update_inference_property_locked(node, replace, username, kg_connector)
+
+
+def _update_inference_property_locked(
+    node: AIInferenceProperty,
+    replace: bool,
+    username: str | None,
+    kg_connector: SINDITKGConnector | None,
+) -> AIInferencePropertyInvoker | None:
     kg = _kg(kg_connector)
     node_uri = str(node.uri)
 
@@ -355,9 +382,10 @@ def update_inference_property_node(
 
 def remove_inference_property_node(node_uri: str) -> bool:
     """Detach and remove the property invoker for the given URI."""
-    if node_uri not in ai_inference_properties:
-        return False
-    prop_invoker = ai_inference_properties.pop(node_uri)
+    with _registry_lock:
+        if node_uri not in ai_inference_properties:
+            return False
+        prop_invoker = ai_inference_properties.pop(node_uri)
     if prop_invoker.connector is not None:
         prop_invoker.connector.detach(prop_invoker)
     return True

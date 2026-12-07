@@ -1008,3 +1008,51 @@ def test_a_queued_ai_refresh_starts_in_the_callers_workspace(ai, monkeypatch):
     assert invoker.kg_connector.get_graph_uri() == api.workspaces["alice"]
     assert _node(api, "alice", DEPLOYMENT).isActive is True
     assert _triples(api, "bob", DEPLOYMENT) == bob_before
+
+
+def test_overlapping_ai_starts_of_the_same_uri_keep_the_first(ai, monkeypatch):
+    """Alice and Bob start a deployment with the same URI at the same time:
+    Bob's start begins while Alice's is between finding the slot empty and
+    registering her invoker (her key lookup waits for his start, or for a
+    moment if his start cannot get that far). Alice's invoker is the one
+    registered and running; Bob's start gets none and stops nothing."""
+    api = ai
+    bob_started, bob_inside = threading.Event(), threading.Event()
+
+    def resolve(username, path):
+        if username == "alice":
+            assert bob_started.wait(MEET_TIMEOUT)
+            bob_inside.wait(0.5)  # not reached when the starts are serialised
+        else:
+            bob_inside.set()
+        return None
+
+    monkeypatch.setattr(api.setup_ai, "resolve_user_secret", resolve)
+    results, errors = {}, []
+
+    def start(user):
+        try:
+            if user == "bob":
+                bob_started.set()
+            results[user] = api.setup_ai.update_deployment_invoker(
+                _deployment(user, f"http://{user}-model.invalid/predict"),
+                replace=True,
+                username=user,
+                kg_connector=_in_graph(api, user),
+            )
+        except Exception as e:  # reported below, with the user
+            errors.append((user, e))
+
+    alice = threading.Thread(target=start, args=("alice",))
+    alice.start()
+    bob = threading.Thread(target=start, args=("bob",))
+    bob.start()
+    for thread in (alice, bob):
+        thread.join(timeout=4 * MEET_TIMEOUT)
+
+    assert not errors, errors
+    assert results["bob"] is None
+    running = api.setup_ai.ai_model_invokers[DEPLOYMENT]
+    assert running is results["alice"]
+    assert running.kg_connector.get_graph_uri() == api.workspaces["alice"]
+    assert running.thread is not None  # not stopped
