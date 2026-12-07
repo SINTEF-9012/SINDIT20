@@ -609,17 +609,21 @@ def test_a_failed_start_sets_the_status_in_one_update(fresh, monkeypatch):
             isConnected=True,
         )
     )
-    reads = []
-    query = api.kg_service.graph_query
+    reads, writes = [], []
+    query, update = api.kg_service.graph_query, api.kg_service.graph_update
     monkeypatch.setattr(
         api.kg_service,
         "graph_query",
         lambda q, accept: reads.append(q) or query(q, accept),
     )
+    monkeypatch.setattr(
+        api.kg_service, "graph_update", lambda u: writes.append(u) or update(u)
+    )
 
     api.connectors._mark_start_failed(runtime)
 
     assert reads == []
+    assert len(writes) == 1
     assert _statuses(api, "alice") == [False]
     assert runtime.is_connected is False
     assert str(_node(api, "alice", CONNECTION).host) == "broker.invalid"
