@@ -28,6 +28,17 @@ To run telegraf with multiple configuration files, specify config directory:
 telegraf --config-directory /path/to/telegraf.d
 ```
 
+### InfluxDB token
+The configurations in `telegraf.d/` contain no InfluxDB token: Telegraf reads it from the environment when it starts.
+`toyfactory.telegraf.conf` uses `INFLUX_TOKEN` and `ruuvitag.telegraf.conf` uses `INFLUX_WRITE_ALL`.
+Create a token in InfluxDB with write access to the buckets the configuration writes to, and set it in the shell that starts Telegraf without putting it in a file or in the shell history:
+```BASH
+read -rs INFLUX_TOKEN && export INFLUX_TOKEN
+telegraf --config telegraf.d/toyfactory.telegraf.conf
+```
+If the variable is not set, Telegraf sends an empty token and InfluxDB refuses the writes.
+Never write a token into these files: the repository's gitleaks hook (`.gitleaks.toml`) rejects a commit that contains one.
+
 ## Mosquitto MQTT broker
 
 install the Mosquitto MQTT broker, and start the broker:

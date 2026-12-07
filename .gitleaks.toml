@@ -1,9 +1,15 @@
 title = "SINDIT Gitleaks Config"
 
+# Use gitleaks' built-in rules. Without this, a custom config has no rules at
+# all and gitleaks reports nothing.
+[extend]
+useDefault = true
+
+# Paths are regular expressions on the repository-relative path; keep them
+# anchored so they name exact files. Only the top-level README is exempt: its
+# SonarQube badge links carry read-only badge tokens.
 [allowlist]
-  description = "SINDIT Stuff"
-  files = [
-    "README.md",
-    "src/sindit/environment_and_configuration/dev_environment_backend.env",
-    "src/sindit/environment_and_configuration/docker_environment_backend.env",
-  ]
+description = "SINDIT exceptions"
+paths = [
+  '''^README\.md$''',
+]
