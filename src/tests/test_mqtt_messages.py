@@ -13,6 +13,7 @@ No broker: paho's client is replaced by a fake, and messages are delivered by
 calling the connector's callbacks as paho's network thread does.
 """
 
+import datetime
 import json
 import threading
 import types
@@ -35,6 +36,7 @@ class FakeClient:
 
     def __init__(self, *args, **kwargs):
         self.subscribed = []
+        self.reconnects = 0
 
     def username_pw_set(self, username, password):
         pass
@@ -51,22 +53,27 @@ class FakeClient:
     def disconnect(self):
         pass
 
+    def reconnect(self):
+        self.reconnects += 1
+
     def subscribe(self, topic):
         self.subscribed.append(topic)
 
 
 class FakeKG:
-    """Stores streaming property nodes by URI, and connection statuses."""
+    """Stores streaming property nodes by URI, and connection statuses. Nodes
+    are copied in and out, so only ``save_node`` changes what is stored."""
 
     def __init__(self):
         self.nodes = {}
         self.statuses = []
 
     def load_node_by_uri(self, uri, **kwargs):
-        return self.nodes.get(uri)
+        node = self.nodes.get(uri)
+        return None if node is None else node.model_copy(deep=True)
 
     def save_node(self, node, **kwargs):
-        self.nodes[str(node.uri)] = node
+        self.nodes[str(node.uri)] = node.model_copy(deep=True)
 
     def set_connection_status(self, uri, is_connected):
         self.statuses.append(is_connected)
@@ -132,6 +139,15 @@ def test_a_json_payload_writes_the_value_at_the_path(kg, connector):
     assert float(_stored(kg, prop)[0]) == 19.0
 
 
+def test_an_integer_payload_is_stored_exactly(kg, connector):
+    """A large integer does not lose digits through float."""
+    prop = _property(kg, connector, "counter", "factory/counter")
+
+    _deliver(connector, "factory/counter", b"9007199254740993")
+
+    assert _stored(kg, prop)[0] == "9007199254740993"
+
+
 def test_a_text_payload_that_is_not_json_writes_nothing(kg, connector):
     prop = _property(kg, connector, "temperature", "factory/temperature")
 
@@ -177,13 +193,33 @@ def test_the_latest_matching_message_wins(kg, connector):
     assert float(_stored(kg, prop)[0]) == 3.0
 
 
-def test_without_a_received_topic_the_newest_matching_message_is_read(kg, connector):
-    """``update_value`` called without the topic just received (not from a
-    message) reads the newest message of a topic the filter matches."""
+def test_messages_with_the_same_timestamp_are_all_taken(kg, connector, monkeypatch):
+    """Arrival order, not the clock, tells messages apart."""
+    now = connector_mqtt.get_current_local_time()
+    monkeypatch.setattr(connector_mqtt, "get_current_local_time", lambda: now)
     prop = _property(kg, connector, "temp", "sensors/+/temp")
+
+    _deliver(connector, "sensors/a/temp", b"1")
     _deliver(connector, "sensors/b/temp", b"2")
+
+    assert float(_stored(kg, prop)[0]) == 2.0
+
+
+def test_without_a_received_topic_the_last_matching_message_is_read(
+    kg, connector, monkeypatch
+):
+    """``update_value`` called without the topic just received (not from a
+    message) reads the message received last on a topic the filter matches,
+    whatever its timestamp."""
+    later = connector_mqtt.get_current_local_time()
+    earlier = later - datetime.timedelta(hours=1)
+    times = iter([later, earlier, later])
+    monkeypatch.setattr(connector_mqtt, "get_current_local_time", lambda: next(times))
+    _deliver(connector, "sensors/a/temp", b"1")
+    _deliver(connector, "sensors/b/temp", b"2")  # the clock went back
     _deliver(connector, "sensors/a/humidity", b"55")
-    prop.timestamp = None
+    prop = _property(kg, connector, "temp", "sensors/+/temp")
+    assert _stored(kg, prop) == (None, None)
 
     prop.update_value(connector)
 
@@ -200,6 +236,20 @@ def test_a_binary_payload_does_not_raise_and_later_messages_arrive(kg, connector
     _deliver(connector, "factory/temperature", b"20")
 
     assert float(_stored(kg, prop)[0]) == 20.0
+
+
+def test_malformed_utf8_is_ignored_and_the_value_kept(kg, connector):
+    """Invalid bytes inside a JSON string: the message gives no value (no
+    replacement characters stored); the next valid message does."""
+    prop = _property(kg, connector, "temperature", "factory/temperature")
+    _deliver(connector, "factory/temperature", b'{"temperature": "21"}')
+    before = _stored(kg, prop)
+
+    _deliver(connector, "factory/temperature", b'{"temperature": "2\xff1"}')
+    assert _stored(kg, prop) == before
+
+    _deliver(connector, "factory/temperature", b'{"temperature": "22"}')
+    assert _stored(kg, prop)[0] == "22"
 
 
 def test_a_failing_message_handler_is_logged_not_raised(connector, monkeypatch, caplog):
@@ -229,9 +279,40 @@ def test_a_failing_status_write_does_not_raise_from_on_connect(
     assert connector.handshake.done()
 
 
+def test_a_failing_status_write_still_subscribes_the_properties(
+    kg, connector, monkeypatch
+):
+    """An accepted CONNACK whose status write fails: every property is
+    subscribed again, also after one subscription failed."""
+    _property(kg, connector, "a", "factory/a")
+    _property(kg, connector, "b", "factory/b")
+    connector.client.subscribed.clear()
+
+    def failing(uri, is_connected):
+        raise RuntimeError("GraphDB down")
+
+    monkeypatch.setattr(kg, "set_connection_status", failing)
+    subscribe = connector.client.subscribe
+
+    def first_fails(topic):
+        if topic == "factory/a":
+            raise ValueError("bad filter")
+        subscribe(topic)
+
+    monkeypatch.setattr(connector.client, "subscribe", first_fails)
+    connector.start()
+    connector.thread.join(timeout=TIMEOUT)
+
+    connector._on_connect(connector.client, None, None, 0, None)
+
+    assert connector.client.subscribed == ["factory/b"]
+    assert connector.handshake.done()
+
+
 def test_the_network_loop_starts_again_after_an_exception(connector, monkeypatch):
-    """A loop that ends with an exception runs again; one that returns
-    (``disconnect``) ends the thread."""
+    """A loop that ends with an exception reconnects (a new connection, not
+    the packet that failed) and runs again; one that returns (``disconnect``)
+    ends the thread."""
     monkeypatch.setattr(connector, "restart_delay", 0)
     runs = []
 
@@ -246,6 +327,33 @@ def test_the_network_loop_starts_again_after_an_exception(connector, monkeypatch
     connector.thread.join(timeout=TIMEOUT)
 
     assert not connector.thread.is_alive()
+    assert len(runs) == 2
+    assert connector.client.reconnects == 1
+
+
+def test_a_failed_reconnect_is_retried(connector, monkeypatch):
+    monkeypatch.setattr(connector, "restart_delay", 0)
+    runs = []
+    attempts = []
+
+    def loop_forever():
+        runs.append(1)
+        if len(runs) == 1:
+            raise RuntimeError("callback failure")
+
+    def reconnect():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise ConnectionRefusedError("broker unreachable")
+
+    monkeypatch.setattr(connector.client, "loop_forever", loop_forever)
+    monkeypatch.setattr(connector.client, "reconnect", reconnect)
+
+    connector.start()
+    connector.thread.join(timeout=TIMEOUT)
+
+    assert not connector.thread.is_alive()
+    assert len(attempts) == 3
     assert len(runs) == 2
 
 

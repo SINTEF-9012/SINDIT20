@@ -23,6 +23,7 @@ class MQTTProperty(Property):
         self.uri = str(uri)
         self.path_or_code = str(path_or_code)
         self.timestamp = None
+        self.sequence = None  # of the message the value was taken from
         self.value = None
         self.kg_connector = kg_connector
         self._invalid_path_logged = False
@@ -43,11 +44,11 @@ class MQTTProperty(Property):
         message = self._latest_message(mqtt_connector.get_messages(), topic)
         if message is None:
             return
-        timestamp = message["timestamp"]
+        if self.sequence == message["sequence"]:
+            return  # taken already
+        self.sequence = message["sequence"]
+        self.timestamp = message["timestamp"]
         value = message["payload"]
-        if self.timestamp == timestamp:
-            return
-        self.timestamp = timestamp
         if not isinstance(value, (int, float)):
             value = self._extract_value_from_json(value, self.path_or_code)
             if value is None:
@@ -65,7 +66,7 @@ class MQTTProperty(Property):
         if topic is not None:
             return messages.get(topic) if self._matches(topic) else None
         matching = [m for t, m in list(messages.items()) if self._matches(t)]
-        return max(matching, key=lambda m: m["timestamp"], default=None)
+        return max(matching, key=lambda m: m["sequence"], default=None)
 
     def _extract_value_from_json(self, json_data, path_or_code):
         # The path is a declarative lookup only (see streaming_path). Paths that
