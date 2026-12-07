@@ -229,7 +229,9 @@ class FakeMQTT:
         self.payload, self.timestamp = payload, timestamp
 
     def get_messages(self):
-        return {"t": {"timestamp": self.timestamp, "payload": self.payload}}
+        # as MQTTConnector stores them: ``sequence`` is the arrival order (B3.2)
+        message = {"timestamp": self.timestamp, "payload": self.payload}
+        return {"t": {**message, "sequence": self.timestamp}}
 
 
 def _property(monkeypatch, path):

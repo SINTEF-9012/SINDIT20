@@ -1,3 +1,4 @@
+import itertools
 import threading
 from concurrent.futures import Future, InvalidStateError
 
@@ -41,6 +42,10 @@ class MQTTConnector(Connector):
 
     id: str = "mqtt"
 
+    # Seconds before paho's network loop runs again after it ended with an
+    # exception (BE-54).
+    restart_delay: float = 1.0
+
     def __init__(
         self,
         host: str = "localhost",
@@ -67,6 +72,14 @@ class MQTTConnector(Connector):
 
         self.messages = {}  # Dict to store subscribed messages
         self.thread = None
+        self._stopping = threading.Event()
+        # Held while stop() marks the connector stopping and while the loop
+        # thread reconnects, so no reconnect follows a stop.
+        self._loop_lock = threading.Lock()
+        # Arrival order of messages (``sequence``): timestamps can repeat or
+        # go back with the clock.
+        self._sequence = itertools.count()
+        self._undecodable_topics = set()
 
         self.uri = f"mqtt://{host}:{port}/"
         if uri is not None:
@@ -80,16 +93,49 @@ class MQTTConnector(Connector):
         # Resolved when the broker's answer (or the disconnection) has been
         # written as the status, or when this start fails or is stopped.
         self.handshake = Future()
+        self._stopping.clear()
         try:
             if self.__username and self.__password:
                 # set user and pwd if provided
                 self.client.username_pw_set(self.__username, self.__password)
             self.client.connect(self.host, self.port, self.timeout)
-            self.thread = threading.Thread(target=self.client.loop_forever)
+            self.thread = threading.Thread(target=self._run_loop)
             self.thread.start()
         except BaseException:
             self._end_handshake()
             raise
+
+    def _run_loop(self):
+        """Run paho's network loop until ``stop``. paho ends the loop when a
+        callback raises; it is then logged, and the client reconnects after
+        ``restart_delay`` (retried until ``stop``) and the loop runs again
+        (BE-54). The new connection matters: paho keeps the packet whose
+        handling raised and would handle it again on the old one."""
+        while True:
+            try:
+                self.client.loop_forever()
+                return  # disconnected by stop()
+            except Exception:
+                logger.exception(
+                    f"Connector {self.uri}: MQTT network loop failed, reconnecting"
+                )
+            if not self._reconnect():
+                return
+
+    def _reconnect(self) -> bool:
+        """Reconnect until it succeeds (True) or the connector stops (False)."""
+        while not self._stopping.wait(self.restart_delay):
+            with self._loop_lock:
+                if self._stopping.is_set():
+                    return False
+                try:
+                    self.client.reconnect()
+                    return True
+                except Exception as e:
+                    logger.warning(
+                        f"Connector {self.uri}: reconnecting failed ({e}), retrying"
+                    )
+        return False
 
     def _end_handshake(self):
         handshake = self.handshake
@@ -101,6 +147,8 @@ class MQTTConnector(Connector):
 
     def stop(self, **kwargs):
         """Stop the MQTT client gracefully."""
+        with self._loop_lock:
+            self._stopping.set()
         try:
             self.client.loop_stop()
             self.client.disconnect()
@@ -132,17 +180,32 @@ class MQTTConnector(Connector):
                 self.update_connection_status(False)
                 return
 
-            # Update the knowledge graph with the new value
-            self.update_connection_status(True)
+            # Update the knowledge graph with the new value. A failed write
+            # does not keep the properties from subscribing.
+            try:
+                self.update_connection_status(True)
+            except Exception:
+                logger.exception(
+                    f"Connector {self.uri}: failed to store the connection status"
+                )
 
             # Subscribe to the topic again after reconnection
             self.observers_lock.acquire()
             try:
                 if self._observers is not None:
                     for property in self._observers.values():
-                        self.subscribe(property.topic)
+                        try:
+                            self.subscribe(property.topic)
+                        except Exception:
+                            logger.exception(
+                                f"Connector {self.uri}: failed to subscribe "
+                                f"property {property.uri}"
+                            )
             finally:
                 self.observers_lock.release()
+        except Exception:
+            # An exception would end paho's network loop (BE-54).
+            logger.exception(f"Connector {self.uri}: failed to handle the CONNACK")
         finally:
             self._end_handshake()
 
@@ -161,25 +224,43 @@ class MQTTConnector(Connector):
         try:
             # Update the knowledge graph with the new value
             self.update_connection_status(False)
+        except Exception:
+            # An exception would end paho's network loop (BE-54).
+            logger.exception(f"Connector {self.uri}: failed to handle a disconnect")
         finally:
             self._end_handshake()
 
     def _on_message(self, client, userdata, msg):
-        topic = msg.topic
-        payload = msg.payload.decode("utf-8")
-        logger.debug(f"Received message on topic {topic}: {payload}")
-        # if payload is number, convert it to float
+        # An exception here would end paho's network loop (BE-54): it is
+        # logged, and the next message is handled.
         try:
-            payload = float(payload)
-        except ValueError:
-            pass
+            topic = msg.topic
+            try:
+                payload = msg.payload.decode("utf-8")
+            except UnicodeDecodeError:
+                # Not text (binary data): no property takes a value from it.
+                if topic not in self._undecodable_topics:
+                    self._undecodable_topics.add(topic)
+                    logger.warning(
+                        f"Connector {self.uri}: ignoring messages that are not "
+                        f"UTF-8 text on topic {topic}"
+                    )
+                return
+            logger.debug(f"Received message on topic {topic}: {payload}")
+            payload = _number(payload)
 
-        local_timestamp = get_current_local_time()
+            local_timestamp = get_current_local_time()
 
-        self.messages[topic] = {"timestamp": local_timestamp, "payload": payload}
+            self.messages[topic] = {
+                "timestamp": local_timestamp,
+                "payload": payload,
+                "sequence": next(self._sequence),
+            }
 
-        # update the properties value
-        self.notify()
+            # update the values of the properties whose filter matches the topic
+            self.notify(topic=topic)
+        except Exception:
+            logger.exception(f"Connector {self.uri}: failed to handle a message")
 
     def subscribe(self, topic=None):
         """Subscribe to a topic."""
@@ -195,6 +276,17 @@ class MQTTConnector(Connector):
             dict: A dictionary containing the subscribed messages.
         """
         return self.messages
+
+
+def _number(payload: str):
+    """The payload as an int or a float if it is a number, else unchanged.
+    Integers stay exact (no detour through float)."""
+    for kind in (int, float):
+        try:
+            return kind(payload)
+        except ValueError:
+            pass
+    return payload
 
 
 class MQTTConnectorBuilder(ObjectBuilder):

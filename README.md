@@ -197,6 +197,8 @@ A streaming (MQTT) property's `streamingPath` says which value of a JSON message
 
 The API rejects empty paths, empty segments (`a//b`, `/a`) and control characters with 422. Paths are never evaluated. An older path written as a Python expression (for example `data['sensor']['value']`) is treated as a literal key, so it only matches a key with exactly that text; usually it matches nothing, and then the backend logs a warning once per property. Rewrite such paths in the slash form (`sensor/value`).
 
+A message whose whole payload is a number (`21.5`) is the property's value as it is, whatever the path; other payloads are read as JSON at the path, and a payload that is neither (plain text, binary data) gives no value. Each value is stored on the property node with its time. A `streamingTopic` may be a filter with MQTT wildcards (`sensors/+/temperature`, `sensors/#`): the property takes the value of each message on a topic its filter matches, so with several matching topics it holds the value of the message received last. A message that cannot be handled is logged and the connection goes on; a connection the broker refuses (for example a wrong password) is stored as not connected.
+
 ---
 
 ### Add a user
