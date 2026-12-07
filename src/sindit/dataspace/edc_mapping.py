@@ -70,6 +70,33 @@ def contract_definition_id_for(asset_id: str) -> str:
     return f"{CONTRACT_DEFINITION_ID_PREFIX}{asset_id}"
 
 
+def _sindit_query_params(asset: Any) -> dict[str, list[str]] | None:
+    """The query parameters of a SINDIT asset's data address (see
+    :func:`build_http_asset`), or None for any other asset."""
+    if not isinstance(asset, dict):
+        return None
+    asset_id = asset.get("@id")
+    if not isinstance(asset_id, str) or not asset_id.startswith(ASSET_ID_PREFIX):
+        return None
+    data_address = asset.get("dataAddress") or asset.get(f"{EDC_NS}dataAddress") or {}
+    if not isinstance(data_address, dict):
+        return None
+    query = data_address.get("queryParams") or data_address.get(f"{EDC_NS}queryParams")
+    if isinstance(query, dict):  # expanded JSON-LD value
+        query = query.get("@value")
+    if not isinstance(query, str):
+        return None
+    return parse_qs(query)
+
+
+def is_legacy_asset(asset: Any) -> bool:
+    """True if ``asset`` has the id the node in its data address had before
+    decision 4 (:func:`legacy_edc_asset_id`)."""
+    params = _sindit_query_params(asset)
+    node_uri = (params or {}).get("node_uri") or [None]
+    return node_uri[0] is not None and asset["@id"] == legacy_edc_asset_id(node_uri[0])
+
+
 def asset_belongs_to(
     asset: Any,
     dataspace_uri: str,
@@ -90,20 +117,9 @@ def asset_belongs_to(
     With ``strict``, an asset without a ``workspace_uri`` does not match a
     given ``workspace_uri`` either: used before overwriting an asset.
     """
-    if not isinstance(asset, dict):
+    params = _sindit_query_params(asset)
+    if params is None:
         return False
-    asset_id = asset.get("@id")
-    if not isinstance(asset_id, str) or not asset_id.startswith(ASSET_ID_PREFIX):
-        return False
-    data_address = asset.get("dataAddress") or asset.get(f"{EDC_NS}dataAddress") or {}
-    if not isinstance(data_address, dict):
-        return False
-    query = data_address.get("queryParams") or data_address.get(f"{EDC_NS}queryParams")
-    if isinstance(query, dict):  # expanded JSON-LD value
-        query = query.get("@value")
-    if not isinstance(query, str):
-        return False
-    params = parse_qs(query)
     owner_dataspace = (params.get("dataspace_uri") or [None])[0]
     if owner_dataspace != str(dataspace_uri):
         return False

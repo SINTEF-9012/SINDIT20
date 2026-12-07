@@ -122,6 +122,10 @@ class FakeEDC:
     def list_assets(self, query=None):
         return [json.loads(json.dumps(a)) for a in FakeEDC.assets.values()]
 
+    def get_asset(self, asset_id):
+        asset = FakeEDC.assets.get(asset_id)
+        return None if asset is None else json.loads(json.dumps(asset))
+
     def create_asset(self, payload, may_replace=None):
         existing = FakeEDC.assets.get(payload["@id"])
         if existing is not None and may_replace and not may_replace(existing):
@@ -133,12 +137,12 @@ class FakeEDC:
         FakeEDC.contracts.setdefault(payload["@id"], payload)
         return payload["@id"]
 
-    def delete_contract_definition(self, cd_id):
+    def delete_contract_definition(self, cd_id, strict=False):
         FakeEDC.deleted.append(cd_id)
         FakeEDC.deleted_at.append((self.endpoint, cd_id))
         return FakeEDC.contracts.pop(cd_id, None) is not None
 
-    def delete_asset(self, asset_id, delete_agreements=True):
+    def delete_asset(self, asset_id):
         FakeEDC.deleted.append(asset_id)
         FakeEDC.deleted_at.append((self.endpoint, asset_id))
         return FakeEDC.assets.pop(asset_id, None) is not None

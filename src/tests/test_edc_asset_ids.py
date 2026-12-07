@@ -17,8 +17,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from sindit.connectors.connector_factory import connector_factory
 from sindit.dataspace.connector_dataspace import DataspaceConnector
-from sindit.dataspace.edc_client import EDCAssetOwnedElsewhere, EDCManagementClient
+from sindit.dataspace.edc_client import (
+    EDCAssetOwnedElsewhere,
+    EDCManagementClient,
+    EDCManagementClientError,
+)
 from sindit.dataspace.edc_mapping import (
     asset_belongs_to,
     build_http_asset,
@@ -78,6 +83,38 @@ def test_the_id_depends_on_workspace_dataspace_and_node():
     assert all(i.startswith("sindit-") and len(i) == 23 for i in ids)
 
 
+def test_the_old_id_is_the_one_deployed_offers_have():
+    """Pinned: the migration must find the ids published before decision 4."""
+    assert legacy_edc_asset_id(NODE) == "sindit-1ab68b81330a1e53"
+    assert contract_definition_id_for(legacy_edc_asset_id(NODE)) == (
+        "sindit-cd-sindit-1ab68b81330a1e53"
+    )
+
+
+def test_the_factory_builds_a_connector_bound_to_its_workspace():
+    built = {
+        ws: connector_factory.create(
+            "dataspace",
+            endpoint="http://edc.invalid/management",
+            sindit_api_base_url=BASE_URL,
+            uri=DS_A,
+            sindit_workspace_uri=ws,
+        )
+        for ws in (WS_A, WS_B)
+    }
+    assert built[WS_A]._asset_id(NODE) != built[WS_B]._asset_id(NODE)
+
+
+def test_a_connector_without_a_workspace_publishes_nothing():
+    edc = InMemoryEDC()
+    connector = _connector(workspace_uri=None, client=edc)
+
+    with pytest.raises(ValueError):
+        connector.publish_node(SimpleNamespace(uri=NODE))
+
+    assert edc.assets == {}
+
+
 # --------------------------------------------- refusal in the real client
 
 
@@ -87,7 +124,7 @@ class StandInHTTP:
 
     def __init__(self, existing):
         self.existing = existing
-        self.puts = []
+        self.puts, self.gets = [], []
 
     @staticmethod
     def _response(status, body=None):
@@ -98,6 +135,7 @@ class StandInHTTP:
         return self._response(409)
 
     def get_raw(self, path, **kwargs):
+        self.gets.append(path)
         if self.existing is None:
             return self._response(404)
         return self._response(200, json.loads(json.dumps(self.existing)))
@@ -131,6 +169,43 @@ def test_publish_does_not_overwrite_an_asset_published_elsewhere(owner):
     assert client._client.puts == []
 
 
+def test_publish_does_not_update_an_asset_that_is_gone_after_the_conflict():
+    """409, then the asset is gone when read: its owner is unknown, so no PUT
+    (it could overwrite an asset created in between)."""
+    client = _real_client(None)
+    connector = _connector(client=client)
+
+    with pytest.raises(EDCManagementClientError):
+        connector.publish_node(SimpleNamespace(uri=NODE))
+
+    assert client._client.gets
+    assert client._client.puts == []
+
+
+@pytest.mark.parametrize(
+    "status, outcome",
+    [(204, "deleted"), (404, "absent"), (409, "referenced"), (500, None)],
+)
+def test_the_client_never_deletes_agreements_when_moving_an_asset(status, outcome):
+    client = EDCManagementClient(endpoint="http://edc.invalid/management")
+    calls = []
+
+    def delete(path, **kwargs):
+        calls.append(path)
+        return SimpleNamespace(status_code=status)
+
+    client._client = SimpleNamespace(delete=delete)
+    if outcome is None:
+        with pytest.raises(EDCManagementClientError):
+            client.delete_asset_unless_agreed("sindit-x")
+        with pytest.raises(EDCManagementClientError):
+            client.delete_contract_definition("sindit-cd-sindit-x", strict=True)
+    else:
+        assert client.delete_asset_unless_agreed("sindit-x") == outcome
+    assert calls[0] == "/v3/assets/sindit-x"
+    assert not any("agreement" in c for c in calls)
+
+
 def test_publish_updates_its_own_asset():
     asset_id = edc_asset_id(NODE, DS_A, WS_A)
     client = _real_client(_asset(NODE, DS_A, WS_A))
@@ -148,12 +223,15 @@ def test_publish_updates_its_own_asset():
 class InMemoryEDC:
     """Assets and contract definitions by id; ``agreements`` holds the ids of
     assets a contract agreement references (they cannot be deleted without
-    deleting the agreement)."""
+    deleting the agreement). Deleting an id in ``failing`` answers HTTP 500;
+    ``page`` limits what the asset inventory returns."""
 
-    def __init__(self, *assets, agreements=()):
+    def __init__(self, *assets, agreements=(), page=None):
         self.assets, self.contracts = {}, {}
         self.agreements = set(agreements)
         self.deleted_agreements = []
+        self.failing = set()
+        self.page = page
         for asset in assets:
             self._add(asset)
 
@@ -166,7 +244,12 @@ class InMemoryEDC:
         return payload["@id"]
 
     def list_assets(self, query=None):
-        return [json.loads(json.dumps(a)) for a in self.assets.values()]
+        assets = [json.loads(json.dumps(a)) for a in self.assets.values()]
+        return assets if self.page is None else assets[: self.page]
+
+    def get_asset(self, asset_id):
+        asset = self.assets.get(asset_id)
+        return None if asset is None else json.loads(json.dumps(asset))
 
     def create_asset(self, payload, may_replace=None):
         existing = self.assets.get(payload["@id"])
@@ -181,13 +264,28 @@ class InMemoryEDC:
         self.contracts[payload["@id"]]["asset"] = asset_id
         return payload["@id"]
 
-    def delete_contract_definition(self, cd_id):
+    def _fail(self, some_id):
+        if some_id in self.failing:
+            raise EDCManagementClientError(f"Failed to delete {some_id}: HTTP 500")
+
+    def delete_contract_definition(self, cd_id, strict=False):
+        try:
+            self._fail(cd_id)
+        except EDCManagementClientError:
+            if strict:
+                raise
+            return False
         return self.contracts.pop(cd_id, None) is not None
 
-    def delete_asset(self, asset_id, delete_agreements=True):
+    def delete_asset_unless_agreed(self, asset_id):
+        self._fail(asset_id)
         if asset_id in self.agreements:
-            if not delete_agreements:
-                return False
+            return "referenced"
+        return "deleted" if self.assets.pop(asset_id, None) else "absent"
+
+    def delete_asset(self, asset_id):
+        self._fail(asset_id)
+        if asset_id in self.agreements:
             self.agreements.discard(asset_id)
             self.deleted_agreements.append(asset_id)
         return self.assets.pop(asset_id, None) is not None
@@ -213,10 +311,9 @@ def _offered(edc, asset_id):
 
 
 def test_sync_moves_its_offers_to_the_new_ids_and_can_run_again():
-    """Alice's offers under the old ids (with and without a workspace in the
-    data address) move to her new ids; Bob's old offer stays; a second sync
-    changes nothing."""
-    alices = [_legacy(NODE, DS_A, WS_A), _legacy(OTHER_NODE, DS_A)]
+    """Alice's old offers move to her new ids; Bob's old offer stays; a second
+    sync changes nothing."""
+    alices = [_legacy(NODE, DS_A, WS_A), _legacy(OTHER_NODE, DS_A, WS_A)]
     bobs = _legacy(NS + "bobs-node", DS_B, WS_B)
     edc = InMemoryEDC(*alices, bobs)
     connector = _connector(client=edc)
@@ -238,6 +335,32 @@ def test_sync_moves_its_offers_to_the_new_ids_and_can_run_again():
     assert edc.snapshot() == before
 
 
+def test_sync_moves_an_old_offer_the_inventory_does_not_show():
+    """The old id of a listed node is read by id: an inventory that returns
+    one page (here: nothing) does not keep the old offer."""
+    old = _legacy(NODE, DS_A, WS_A)
+    edc = InMemoryEDC(old, page=0)
+
+    _connector(client=edc).sync(_listing(NODE))
+
+    assert old["@id"] not in edc.assets
+    assert _offered(edc, edc_asset_id(NODE, DS_A, WS_A))
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["listed", "unlisted"])
+def test_an_old_offer_without_a_workspace_is_left_alone(listed):
+    """Its owner is not verified (any workspace with that dataspace URI could
+    have published it), so it stays offered; README tells administrators how
+    to remove it."""
+    old = _legacy(NODE, DS_A)
+    edc = InMemoryEDC(old)
+
+    _connector(client=edc).sync(_listing(NODE) if listed else _listing())
+
+    assert _offered(edc, old["@id"])
+    assert edc.assets[old["@id"]] == old
+
+
 def test_sync_leaves_an_old_offer_another_workspace_wrote_last():
     """Both workspaces published NODE under its old id; Alice wrote last. Bob's
     sync publishes his own offer and leaves the old one, which is Alice's to
@@ -254,7 +377,7 @@ def test_sync_leaves_an_old_offer_another_workspace_wrote_last():
 
 def test_an_old_asset_with_a_contract_agreement_is_kept_but_not_offered():
     """A partner's agreement on the old asset is not deleted (decision 11 is
-    open): the asset stays, so the agreement still works, without its
+    open), also after the node is unpublished: the asset stays, without its
     contract definition; the node is offered under its new id."""
     old = _legacy(NODE, DS_A, WS_A)
     edc = InMemoryEDC(old, agreements=[old["@id"]])
@@ -264,13 +387,40 @@ def test_an_old_asset_with_a_contract_agreement_is_kept_but_not_offered():
 
     assert edc.assets[old["@id"]] == old
     assert contract_definition_id_for(old["@id"]) not in edc.contracts
-    assert edc.agreements == {old["@id"]}
-    assert edc.deleted_agreements == []
     assert _offered(edc, edc_asset_id(NODE, DS_A, WS_A))
 
     before = edc.snapshot()
     connector.sync(_listing(NODE))
     assert edc.snapshot() == before
+
+    connector.sync(_listing())
+    assert edc.assets == {old["@id"]: old}
+    assert edc.agreements == {old["@id"]}
+    assert edc.deleted_agreements == []
+
+
+@pytest.mark.parametrize("failing", ["contract", "asset"])
+def test_a_failed_move_keeps_the_old_asset_and_is_retried(failing, caplog):
+    """A failed contract-definition delete stops the move before the asset;
+    a failed asset delete is not reported as kept for agreements. The next
+    sync completes the move."""
+    old = _legacy(NODE, DS_A, WS_A)
+    edc = InMemoryEDC(old)
+    cd_id = contract_definition_id_for(old["@id"])
+    edc.failing.add(cd_id if failing == "contract" else old["@id"])
+    connector = _connector(client=edc)
+
+    connector.sync(_listing(NODE))
+
+    assert old["@id"] in edc.assets
+    assert (cd_id in edc.contracts) == (failing == "contract")
+    assert "incomplete" in caplog.text
+    assert "agreements" not in caplog.text
+
+    edc.failing.clear()
+    connector.sync(_listing(NODE))
+    assert old["@id"] not in edc.assets
+    assert cd_id not in edc.contracts
 
 
 def test_an_old_offer_stays_until_its_new_offer_is_published():
@@ -285,7 +435,7 @@ def test_an_old_offer_stays_until_its_new_offer_is_published():
     assert edc_asset_id(MISSING, DS_A, WS_A) not in edc.assets
 
 
-def test_an_old_offer_of_an_unlisted_node_is_removed_as_before():
+def test_an_old_offer_of_an_unlisted_node_is_removed():
     old = _legacy(NODE, DS_A, WS_A)
     edc = InMemoryEDC(old)
 
@@ -293,3 +443,31 @@ def test_an_old_offer_of_an_unlisted_node_is_removed_as_before():
 
     assert edc.assets == {}
     assert edc.contracts == {}
+
+
+# ------------------------------------------------------------- unpublish
+
+
+def test_unpublish_leaves_an_asset_published_elsewhere():
+    """Publishing refused to overwrite the asset at Alice's id; unpublishing
+    the node does not delete it or its contract definition either."""
+    foreign = _asset(NODE, DS_A, WS_B, asset_id=edc_asset_id(NODE, DS_A, WS_A))
+    edc = InMemoryEDC(foreign)
+    connector = _connector(client=edc)
+    with pytest.raises(EDCAssetOwnedElsewhere):
+        connector.publish_node(SimpleNamespace(uri=NODE))
+
+    assert connector.unpublish_node(NODE) is False
+
+    assert _offered(edc, foreign["@id"])
+    assert edc.assets[foreign["@id"]] == foreign
+
+
+def test_unpublish_deletes_its_own_offer():
+    connector = _connector(client=InMemoryEDC())
+    connector.publish_node(SimpleNamespace(uri=NODE))
+
+    assert connector.unpublish_node(NODE) is True
+
+    assert connector.client.assets == {}
+    assert connector.client.contracts == {}

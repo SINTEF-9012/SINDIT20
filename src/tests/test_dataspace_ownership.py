@@ -56,6 +56,9 @@ class FakeEDC:
     def list_assets(self, query=None):
         return list(self.assets.values())
 
+    def get_asset(self, asset_id):
+        return self.assets.get(asset_id)
+
     def create_policy_definition(self, payload):
         return payload["@id"]
 
@@ -66,11 +69,11 @@ class FakeEDC:
     def create_contract_definition(self, payload):
         return payload["@id"]
 
-    def delete_contract_definition(self, cd_id):
+    def delete_contract_definition(self, cd_id, strict=False):
         self.deleted_cds.append(cd_id)
         return True
 
-    def delete_asset(self, asset_id, delete_agreements=True):
+    def delete_asset(self, asset_id):
         self.deleted_assets.append(asset_id)
         self.assets.pop(asset_id, None)
         return True

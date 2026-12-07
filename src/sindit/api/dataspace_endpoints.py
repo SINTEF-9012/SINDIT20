@@ -169,10 +169,10 @@ async def delete_dataspace_management(
     2. Delete the ``DataspaceManagement`` node from the knowledge graph.
 
     The dataspace's offers (assets and contract definitions) stay in the EDC.
-    EDC asset ids derive from the node URI alone, so the same id can belong to
-    another workspace's dataspace on the same EDC, and deleting it here could
-    remove that offer. Cleanup on delete returns once ids include the
-    dataspace (B2.3b, decision 4) and cleanup is made safe (B3.4a, BE-20).
+    Asset ids now include the workspace and the dataspace (B2.3b, decision 4),
+    but offers published before that have ids derived from the node URI
+    alone, which another workspace's dataspace on the same EDC may share.
+    Cleanup on delete stays off until it is made safe (B3.4a, BE-20).
     """
     ds_node = _get_dataspace_node_or_404(uri, ws)
     node_uri = str(ds_node.uri)

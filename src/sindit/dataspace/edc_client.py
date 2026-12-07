@@ -205,6 +205,8 @@ class EDCManagementClient:
         With ``may_replace``, an existing asset is read first and updated only
         if ``may_replace(existing)`` is true; otherwise
         :class:`EDCAssetOwnedElsewhere` is raised and the asset is unchanged.
+        If it is gone by then, nothing is sent and the error is raised too
+        (a later publish creates it).
 
         Returns the asset @id.
         """
@@ -222,7 +224,11 @@ class EDCManagementClient:
                 )
             if may_replace is not None:
                 existing = self.get_asset(asset_id)
-                if existing is not None and not may_replace(existing):
+                if existing is None:
+                    raise EDCManagementClientError(
+                        f"EDC asset {asset_id} conflicted but is gone; not updated"
+                    )
+                if not may_replace(existing):
                     raise EDCAssetOwnedElsewhere(
                         f"EDC asset {asset_id} belongs to another dataspace or "
                         "workspace; not updated"
@@ -240,15 +246,24 @@ class EDCManagementClient:
                 f"Failed to update asset {asset_id}: " f"{_status(response)}"
             )
 
-    def delete_asset(self, asset_id: str, delete_agreements: bool = True) -> bool:
-        """Delete an asset. If contract agreements block it (409), they are
-        deleted first, unless ``delete_agreements`` is false: then the asset
-        is kept and False returned."""
+    def delete_asset_unless_agreed(self, asset_id: str) -> str:
+        """Delete an asset unless a contract agreement references it; never
+        deletes agreements. Returns ``"deleted"``, ``"absent"`` or
+        ``"referenced"`` (kept); raises on any other answer."""
         response = self._request(
             "DELETE", f"/v3/assets/{asset_id}", ok_statuses=(200, 204, 404, 409)
         )
-        if response.status_code == 409 and not delete_agreements:
-            return False
+        outcome = {200: "deleted", 204: "deleted", 404: "absent", 409: "referenced"}
+        if response.status_code not in outcome:
+            raise EDCManagementClientError(
+                f"Failed to delete asset {asset_id}: {_status(response)}"
+            )
+        return outcome[response.status_code]
+
+    def delete_asset(self, asset_id: str) -> bool:
+        response = self._request(
+            "DELETE", f"/v3/assets/{asset_id}", ok_statuses=(200, 204, 404, 409)
+        )
         if response.status_code == 409:
             # Asset is locked by one or more contract agreements. Delete them
             # first, then retry.
@@ -370,12 +385,21 @@ class EDCManagementClient:
             f"Failed to create contract definition: " f"{_status(response)}"
         )
 
-    def delete_contract_definition(self, contract_def_id: str) -> bool:
+    def delete_contract_definition(
+        self, contract_def_id: str, strict: bool = False
+    ) -> bool:
+        """True if deleted, False if absent or (unless ``strict``, which
+        raises then) the EDC answered anything else."""
         response = self._request(
             "DELETE",
             f"/v3/contractdefinitions/{contract_def_id}",
             ok_statuses=(200, 204, 404),
         )
+        if strict and response.status_code not in (200, 204, 404):
+            raise EDCManagementClientError(
+                f"Failed to delete contract definition {contract_def_id}: "
+                f"{_status(response)}"
+            )
         return response.status_code in (200, 204)
 
     # ----------------------------------------------------------------- secret
