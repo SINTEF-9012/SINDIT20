@@ -450,9 +450,10 @@ def test_the_property_keeps_the_graph_it_was_created_for(elsewhere):
 
 def test_a_failed_retry_keeps_both_workspaces_connections(elsewhere):
     """Bob's refresh meets Alice's disconnected connector registered under
-    the same connection URI (the registry is keyed by URI until B2.2, BE-12).
-    Its failed restart marks Bob's connection as not connected in Bob's
-    workspace and does not copy Bob's settings into Alice's."""
+    the same connection URI (the registry is keyed by URI until B2.2, BE-12)
+    and restarts it. The failed restart marks Alice's connection, the one
+    that tried, as not connected in her workspace; neither workspace's
+    settings are copied into the other's."""
     api = elsewhere
     _post_alices_property(api)
     _in_graph(api, "bob").save_node(
@@ -467,6 +468,40 @@ def test_a_failed_retry_keeps_both_workspaces_connections(elsewhere):
     alice_connection = _node(api, "alice", CONNECTION)
     assert str(alice_connection.host) == "broker.invalid"
     assert int(alice_connection.port) == 1883
+    assert alice_connection.isConnected is False
     bob_connection = _node(api, "bob", CONNECTION)
     assert str(bob_connection.host) == "bob.invalid"
-    assert bob_connection.isConnected is False
+    assert int(bob_connection.port) == 1884
+    assert bob_connection.isConnected is None
+
+
+def test_a_queued_retry_failing_after_a_graph_change_keeps_both_connections(
+    elsewhere,
+):
+    """Alice refreshes her own disconnected connection. Before the queued
+    restart fails, another request moves the shared connector to Bob's
+    graph, where a connection with the same URI and other settings is
+    stored. Only Alice's connection is marked as not connected; Bob's is
+    unchanged."""
+    api = elsewhere
+    _post_alices_property(api)
+    _in_graph(api, "bob").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
+    )
+    select = SINDITKGConnector.set_graph_uri  # the fixture holds the shared one
+    select(api.kg, api.workspaces["alice"])
+
+    response = api.client.post("/connections/refresh", headers=_auth(api, "alice"))
+    assert response.status_code == 200, response.text
+    assert api.pool.queued  # the restart waits in the pool
+    select(api.kg, api.workspaces["bob"])
+    FakeMQTTClient.unreachable = True
+    api.pool.drain()
+
+    bob_connection = _node(api, "bob", CONNECTION)
+    assert str(bob_connection.host) == "bob.invalid"
+    assert int(bob_connection.port) == 1884
+    assert bob_connection.isConnected is None
+    alice_connection = _node(api, "alice", CONNECTION)
+    assert str(alice_connection.host) == "broker.invalid"
+    assert alice_connection.isConnected is False

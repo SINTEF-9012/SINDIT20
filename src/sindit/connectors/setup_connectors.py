@@ -339,9 +339,9 @@ def update_connection_node(
         replace: If True, stop and replace existing connection
         async_start: If True, start the connector in a background thread
         kg_connector: The KG connector bound to the node's workspace. A new
-            connector writes its status through it, and a failed start saves
-            the node there. Without it, the shared connector is used (callers
-            not migrated yet, B2.1).
+            connector writes its status through it, also when its start
+            fails. Without it, the shared connector is used (callers not
+            migrated yet, B2.1).
 
     Returns:
         The connector instance (may not be started yet if async_start=True),
@@ -363,9 +363,9 @@ def update_connection_node(
             connector: Connector = connections[node_uri]
             if connector is not None and not connector.is_connected:
                 if async_start:
-                    _start_connector_async(connector, node, kg)
+                    _start_connector_async(connector)
                 else:
-                    _start_connector_sync(connector, node, kg)
+                    _start_connector_sync(connector)
             return connector
 
         connector = create_connector(node, username=username, kg_connector=kg)
@@ -384,9 +384,9 @@ def update_connection_node(
             connections[node_uri] = connector
 
             if async_start:
-                _start_connector_async(connector, node, kg)
+                _start_connector_async(connector)
             else:
-                _start_connector_sync(connector, node, kg)
+                _start_connector_sync(connector)
 
             return connector
     except UnresolvedSecret as e:
@@ -407,13 +407,23 @@ def update_connection_node(
     return None
 
 
-def _start_connector_sync(
-    connector: Connector, node: Connection, kg: SINDITKGConnector
-):
-    """Start connector synchronously. If it fails, ``node`` is marked as not
-    connected through ``kg``, the connector of the workspace ``node`` was
-    read from: never another workspace's (the connector reused for the same
-    URI may belong to one until B2.2, BE-12)."""
+def _mark_start_failed(connector: Connector) -> None:
+    """Mark ``connector``'s stored connection as not connected: only its
+    status, through the connector's own KG connector, so in the workspace the
+    runtime that tried to connect belongs to. The node of the request that
+    asked for the start is not written: the runtime reused for its URI may
+    belong to another workspace until B2.2 (BE-12), and a shared KG
+    connector may point at another workspace by the time a queued start
+    fails (BE-01)."""
+    try:
+        connector.update_connection_status(False)
+    except Exception as e:
+        logger.error(f"Could not mark connector {connector.uri} as not connected: {e}")
+
+
+def _start_connector_sync(connector: Connector):
+    """Start connector synchronously; a failed start is recorded with
+    ``_mark_start_failed``."""
     try:
         # Stop the connector first to ensure a fresh start
         try:
@@ -426,15 +436,12 @@ def _start_connector_sync(
         connector.start()
     except Exception as e:
         logger.error(f"Error starting connector {connector.uri}: {e}")
-        node.isConnected = False
-        kg.save_node(node)
+        _mark_start_failed(connector)
 
 
-def _start_connector_async(
-    connector: Connector, node: Connection, kg: SINDITKGConnector
-):
-    """Start connector in a background thread. A failed start is saved as in
-    ``_start_connector_sync``."""
+def _start_connector_async(connector: Connector):
+    """Start connector in a background thread; a failed start is recorded
+    with ``_mark_start_failed``."""
     connector_uri = str(connector.uri)
 
     # Check if already running
@@ -462,11 +469,7 @@ def _start_connector_async(
             logger.error(
                 f"Error starting connector {connector_uri}: {e}", exc_info=True
             )
-            try:
-                node.isConnected = False
-                kg.save_node(node)
-            except Exception:
-                pass
+            _mark_start_failed(connector)
         finally:
             with _tasks_lock:
                 _running_connection_tasks.discard(connector_uri)
