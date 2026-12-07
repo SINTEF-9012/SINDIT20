@@ -258,7 +258,9 @@ def update_property_node(
         try:
             _update()
         except Exception as e:
-            logger.debug(f"Error updating property {key[1]}: {e}", exc_info=True)
+            # The route has answered already: the log is where it shows
+            # (BE-49).
+            logger.error(f"Error updating property {key[1]}: {e}", exc_info=True)
 
     _submit(_update_logged)
     return None  # Async operations don't return the property immediately

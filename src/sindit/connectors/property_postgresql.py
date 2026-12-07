@@ -16,8 +16,13 @@ class PostgreSQLProperty(Property):
         field: str = None,
         conditions: dict = None,
         kg_connector: SINDITKGConnector = None,
+        query: str = None,
     ):
+        """A property read from ``table``/``field`` (with ``conditions``), or,
+        when ``query`` is given, from the first row of that SQL query (X-02):
+        one column gives its value, several a dictionary by column name."""
         self.uri = str(uri)
+        self.query = query
         self.table = table
         self.field = field
         self.conditions = conditions
@@ -32,6 +37,9 @@ class PostgreSQLProperty(Property):
         """
         if self.connector is not None:
             postgresql_connector: PostgreSQLConnector = connector
+            if self.query is not None:
+                self._update_from_query(postgresql_connector)
+                return
 
             # Build query based on table, field, and conditions
             if isinstance(self.field, list):
@@ -81,6 +89,23 @@ class PostgreSQLProperty(Property):
             else:
                 logger.debug(f"No data found for property {self.uri}")
 
+    def _update_from_query(self, postgresql_connector: PostgreSQLConnector) -> None:
+        """Read the value from the first row of ``self.query``."""
+        columns, row = postgresql_connector.query_first_row(self.query)
+        if row is None:
+            logger.debug(f"No data found for property {self.uri}")
+            return
+        self.timestamp = datetime.now()
+        if len(row) == 1:
+            self.value = row[0]
+        else:
+            self.value = {column: value for column, value in zip(columns, row)}
+        logger.debug(
+            f"Property {self.uri} updated with value {self.value}, "
+            f"timestamp {self.timestamp}"
+        )
+        self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
+
     def attach(self, connector: Connector) -> None:
         """
         Attach the property to the PostgreSQL connector.
@@ -94,21 +119,26 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
         Build a PostgreSQLProperty instance.
         """
         if isinstance(node, DatabaseProperty):
-            table = None
-            field = None
-            conditions = None
+            # The canvas sends only a query (X-02); a query wins over
+            # identifiers.
+            query = node.query
+            query = str(query).strip() if query is not None else ""
+            if query:
+                return PostgreSQLProperty(
+                    uri=uri, query=query, kg_connector=kg_connector
+                )
+
             property_identifiers = node.propertyIdentifiers
-            if "table" in property_identifiers:
-                table = property_identifiers["table"]
-            if "field" in property_identifiers:
-                field = property_identifiers["field"]
-            if "conditions" in property_identifiers:
-                conditions = property_identifiers["conditions"]
+            if not isinstance(property_identifiers, dict):
+                property_identifiers = {}
+            table = property_identifiers.get("table")
+            field = property_identifiers.get("field")
+            conditions = property_identifiers.get("conditions")
 
             if table is None or field is None:
                 logger.error(
-                    f"Node {uri} is missing table or field identifiers, "
-                    "cannot create PostgreSQLProperty."
+                    f"Node {uri} has no query and is missing table or field "
+                    "identifiers, cannot create PostgreSQLProperty."
                 )
                 return None
 

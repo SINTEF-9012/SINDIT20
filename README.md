@@ -211,6 +211,9 @@ The API rejects empty paths, empty segments (`a//b`, `/a`) and control character
 
 A message whose whole payload is a number (`21.5`) is the property's value as it is, whatever the path; other payloads are read as JSON at the path, and a payload that is neither (plain text, binary data) gives no value. Each value is stored on the property node with its time. A `streamingTopic` may be a filter with MQTT wildcards (`sensors/+/temperature`, `sensors/#`): the property takes the value of each message on a topic its filter matches, so with several matching topics it holds the value of the message received last. A message that cannot be handled is logged and the connection goes on; a connection the broker refuses (for example a wrong password) is stored as not connected.
 
+### Database and timeseries properties
+A database property (`POST /kg/database_property`) on a PostgreSQL connection reads its value from the first row of its `query`, polled every 30 seconds: one column gives the value, several a JSON object by column name. Write the query so that the row you want comes first (for example `ORDER BY ts DESC LIMIT 1`). Without a `query`, `propertyIdentifiers` (`table`, `field`, optional `conditions`) are used; with both, the query wins. The connection's session is read-only, so a query that writes fails, but that is no security boundary: the query runs with the connection's database account, so give that account read access only. A timeseries property (`POST /kg/timeseries_property`) on an InfluxDB connection needs `bucket` and a `measurement` or `field` in `timeseriesIdentifiers`; `org` is optional. A property that cannot be built is logged at ERROR and gets no value.
+
 ---
 
 ### Add a user

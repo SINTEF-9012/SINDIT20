@@ -132,27 +132,31 @@ class InfluxDBPropertyBuilder(ObjectBuilder):
         if isinstance(node, TimeseriesProperty):
             tags = node.timeseriesTags
             identifiers = node.timeseriesIdentifiers
-            if identifiers is not None and isinstance(identifiers, dict):
-                if "measurement" in identifiers:
-                    measurement = identifiers["measurement"]
-                if "field" in identifiers:
-                    field = identifiers["field"]
-                if "org" in identifiers:
-                    org = identifiers["org"]
-                if "bucket" in identifiers:
-                    bucket = identifiers["bucket"]
-
-                new_property = InfluxDBProperty(
-                    uri=uri,
-                    field=field,
-                    measurement=measurement,
-                    org=org,
-                    bucket=bucket,
-                    tags=tags,
-                    kg_connector=kg_connector,
+            if not isinstance(identifiers, dict):
+                identifiers = {}
+            # Selectors may be left out (BE-48): org (then the client's is
+            # used) and one of measurement and field. Without a bucket the
+            # property would read the bucket another property set last.
+            measurement = identifiers.get("measurement")
+            field = identifiers.get("field")
+            org = identifiers.get("org")
+            bucket = identifiers.get("bucket")
+            if not bucket or not (measurement or field):
+                logger.error(
+                    f"Node {uri} needs a bucket and a measurement or field in "
+                    "its timeseriesIdentifiers, cannot create InfluxDBProperty"
                 )
+                return None
 
-                return new_property
+            return InfluxDBProperty(
+                uri=uri,
+                field=field,
+                measurement=measurement,
+                org=org,
+                bucket=bucket,
+                tags=tags,
+                kg_connector=kg_connector,
+            )
         else:
             logger.error(
                 (

@@ -65,7 +65,10 @@ class PostgreSQLConnector(Connector):
                 user=self.user,
                 password=self.password,
             )
-            self.connection.autocommit = True
+            # Properties only read; a read-only session makes a property's
+            # query (X-02) that would write fail. The database account's
+            # grants are what limit it, not this.
+            self.connection.set_session(readonly=True, autocommit=True)
             logger.info(f"Connector {self.uri} successfully connected to PostgreSQL")
 
             self.update_connection_status(True)
@@ -108,6 +111,21 @@ class PostgreSQLConnector(Connector):
         result = cursor.fetchall()
         cursor.close()
         return result
+
+    def query_first_row(self, query_str):
+        """Execute an SQL query and fetch its first row only.
+
+        Returns:
+            tuple: The column names and the first row (None without rows).
+        """
+        if not self.connection:
+            raise ConnectionError("PostgreSQL connection is not active.")
+
+        with self.connection.cursor() as cursor:
+            cursor.execute(query_str)
+            columns = [column[0] for column in cursor.description or ()]
+            row = cursor.fetchone() if cursor.description is not None else None
+        return columns, row
 
     def update_property(self):
         while not self._stop_event.is_set():
