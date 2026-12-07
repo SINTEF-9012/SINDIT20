@@ -68,9 +68,19 @@ def _read_query(query_file: str) -> str:
 
 
 class SINDITKGConnector:
+    """Reads and writes one workspace graph of the knowledge graph.
+
+    The shared instance (``initialize_kg_connectors.sindit_kg_connector``)
+    still has a graph that every login selects (``set_graph_uri``) for code
+    that has not been given a workspace yet (BE-01, until B2.1). An instance
+    from :meth:`for_graph` is bound to one graph for its whole life: pass it
+    to the code that works on that workspace ("B2 design" in
+    docs/review-2026-12-fix-plan.md)."""
+
     def __init__(self, kg_service: SemanticKGPersistenceService):
         self.__kg_service = kg_service
         self.__graph_uri = KG_NS.DefaultGraph
+        self.__bound = False
 
     def get_graph_uri(self):
         return str(self.__graph_uri)
@@ -86,6 +96,13 @@ class SINDITKGConnector:
         )
 
     def set_graph_uri(self, uri: str):
+        if self.__bound:
+            # A worker holding this connector must keep writing to the
+            # workspace it was created for (BE-01).
+            raise RuntimeError(
+                f"This KG connector is bound to {self.__graph_uri}; use "
+                "for_graph() for another graph."
+            )
         try:
             # check if uri is valid, otherwise concat it with the default graph uri
             if not uri.startswith("http"):
@@ -98,11 +115,13 @@ class SINDITKGConnector:
 
     def for_graph(self, graph_uri: str) -> "SINDITKGConnector":
         """Return a connector on the same KG service that reads and writes
-        ``graph_uri`` only. Neither connector's graph changes the other's, so
-        code without a user request (e.g. the dataspace callback) can read a
-        workspace without switching the shared connector's graph."""
+        ``graph_uri`` only, for its whole life (``set_graph_uri`` refuses to
+        change it). Neither connector's graph changes the other's, so a
+        request or a background worker can use its own workspace whatever
+        graph the shared connector is set to."""
         scoped = SINDITKGConnector(self.__kg_service)
         scoped.set_graph_uri(graph_uri)
+        scoped.__bound = True
         return scoped
 
     def get_graph_uris(self):

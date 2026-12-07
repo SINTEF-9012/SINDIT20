@@ -14,6 +14,7 @@ from sindit.initialize_vault import (
 )
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
+from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
@@ -46,6 +47,7 @@ def update_property_node(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> Property:
     """
     Update or create a property node.
@@ -55,6 +57,12 @@ def update_property_node(
         replace: If True, replace existing property
         async_start: If True, start property operations asynchronously
         username: The username to scope vault lookups
+        kg_connector: The KG connector bound to the node's workspace
+            (``SINDITKGConnector.for_graph``). A new property reads its
+            connection from it and writes its values through it, so they land
+            in that workspace whatever graph later requests select (BE-01).
+            Without it, the shared connector is used, whose graph is the last
+            one a request selected (callers not migrated yet, B2.1).
 
     Returns:
         The property instance
@@ -65,13 +73,16 @@ def update_property_node(
     """
     require_vault_owner(username)
     if async_start:
-        return _update_property_async(node, replace, username)
+        return _update_property_async(node, replace, username, kg_connector)
     else:
-        return _update_property_sync(node, replace, username)
+        return _update_property_sync(node, replace, username, kg_connector)
 
 
 def _update_property_sync(
-    node: AbstractAssetProperty, replace: bool = True, username: str | None = None
+    node: AbstractAssetProperty,
+    replace: bool = True,
+    username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> Property:
     """
     Update property synchronously.
@@ -91,7 +102,9 @@ def _update_property_sync(
                 connection.detach(old_property)
             del properties[node_uri]
         # Create a new property
-        new_property = create_property(node, username=username)
+        new_property = create_property(
+            node, username=username, kg_connector=kg_connector
+        )
         if new_property is not None:
             properties[node_uri] = new_property
         return new_property
@@ -101,7 +114,9 @@ def _update_property_sync(
         old_property: Property = properties[node_uri]
         connection = old_property.connector
         if connection is None:
-            new_property = create_property(node, username=username)
+            new_property = create_property(
+                node, username=username, kg_connector=kg_connector
+            )
             if new_property is not None:
                 properties[node_uri] = new_property
                 del old_property
@@ -111,7 +126,10 @@ def _update_property_sync(
 
 
 def _update_property_async(
-    node: AbstractAssetProperty, replace: bool = True, username: str | None = None
+    node: AbstractAssetProperty,
+    replace: bool = True,
+    username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> Property:
     """
     Update property asynchronously in a background thread.
@@ -137,7 +155,7 @@ def _update_property_async(
                 f"class={node.__class__.__name__}"
             )
 
-            _update_property_sync(node, replace, username)
+            _update_property_sync(node, replace, username, kg_connector)
             logger.info(f"Property {node_uri} updated successfully")
         except AttributeError as ae:
             logger.debug(
@@ -207,8 +225,15 @@ def replace_connector(new_connector: Connector, old_connector: Connector):
 
 # TODO: Add support for other types of properties here
 def create_property(
-    node: AbstractAssetProperty, username: str | None = None
+    node: AbstractAssetProperty,
+    username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> Property:
+    """Build the runtime property for ``node`` and attach it to its connection
+    (started first if it is not running). ``kg_connector`` is the connector
+    bound to the node's workspace (see ``update_property_node``); without it
+    the shared connector is used."""
+    kg = kg_connector if kg_connector is not None else sindit_kg_connector
     new_property = None
     if node is not None:
         node_uri = str(node.uri)
@@ -217,9 +242,7 @@ def create_property(
             connection_uri = str(connection_node.uri)
 
             if isinstance(connection_node, URIRefNode):
-                connection_node: Connection = sindit_kg_connector.load_node_by_uri(
-                    connection_uri
-                )
+                connection_node: Connection = kg.load_node_by_uri(connection_uri)
 
             if connection_node is not None:
                 if connection_uri not in connections:
@@ -232,7 +255,7 @@ def create_property(
                     new_property = property_factory.create(
                         key=str(connection_node.type).lower(),
                         uri=node_uri,
-                        kg_connector=sindit_kg_connector,
+                        kg_connector=kg,
                         node=node,
                     )
                     if new_property is not None:
