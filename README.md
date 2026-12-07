@@ -35,7 +35,7 @@ The image contains no accounts and no development files: the Docker entrypoint c
 
 - When it starts, the backend removes group and other permissions from an existing account file (this also applies to your [local account file](#local-account) outside Docker). If it may not change the file (for example a read-only mount or another owner), it logs a warning and goes on: restrict the file on the host yourself (`chmod 600`).
 - The repository holds no accounts: for a run outside Docker each developer creates their own (see [Local account](#local-account)).
-- An account whose `hashed_password` is not a bcrypt hash (such as the placeholder of `user.example.json`) cannot log in; the backend names it in a warning when it starts.
+- An account whose `hashed_password` is missing or not a complete bcrypt hash (such as the placeholder of `user.example.json`) cannot log in; when the backend starts it logs a warning with the account's position in the file (not its username).
 - **Upgrading a deployment:** a `./data_sindit/user.json` created by an earlier image holds the development accounts the repository used to contain; their passwords are known from the repository's history. Delete them from the file, or give them new passwords, and restart the backend.
 
 ### Keycloak with Docker Compose
@@ -78,8 +78,8 @@ Go to localhost:7200 to configure graphdb
 ### Local account
 With in-memory authentication (`USE_KEYCLOAK=False`, the default of `dev_environment_backend.env`), a local run reads its accounts from `src/sindit/environment_and_configuration/user.json`. That file is not in the repository (it is git-ignored): each developer creates their own. Without it the backend stops at startup with an error that names the file and these steps. (After pulling the change that removed the tracked file, git deletes the old file from your checkout; its development accounts had passwords known from the repository and are gone on purpose.)
 
-1. Copy the example: `cp src/sindit/environment_and_configuration/user.example.json src/sindit/environment_and_configuration/user.json`.
-2. Make a password hash. The script asks for the password twice without showing it and prints only the hash; the password is never written to a file or to your shell history:
+1. Copy the example into a file only you can read (mode 0600, before any hash is in it): `install -m 600 src/sindit/environment_and_configuration/user.example.json src/sindit/environment_and_configuration/user.json`. (On Windows, copy it and keep the folder private, as for the [vault files](#vault-and-workspace-files).)
+2. Make a password hash. The script asks for the password twice without showing it and prints only the hash; the password is never written to a file or to your shell history. It refuses a password longer than 72 bytes (bcrypt would use only the first 72) and a terminal that cannot hide the input:
    ```bash
    uv run python src/sindit/authentication/password_hash.py
    ```
@@ -184,10 +184,13 @@ The API rejects empty paths, empty segments (`a//b`, `/a`) and control character
 ---
 
 ### Add a user
-With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally (see [Local account](#local-account)). To add one, create a bcrypt hash of its password without writing the password to a file: in a local checkout with `uv run python src/sindit/authentication/password_hash.py`, or with this one-liner (with Docker, run it in the container: `docker compose exec sindit python -c ...`):
+With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally (see [Local account](#local-account)). To add one, create a bcrypt hash of its password with the script, which asks for the password without showing it (see [Local account](#local-account)):
 
 ```bash
-uv run python -c "import getpass; from passlib.context import CryptContext; print(CryptContext(schemes=['bcrypt']).hash(getpass.getpass()))"
+# local checkout
+uv run python src/sindit/authentication/password_hash.py
+# Docker Compose: in the backend container
+docker compose exec sindit python /app/sindit/authentication/password_hash.py
 ```
 
 Add an entry with that hash to the file, then restart the backend:

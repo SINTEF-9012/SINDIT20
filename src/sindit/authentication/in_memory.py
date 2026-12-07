@@ -158,22 +158,33 @@ class InMemoryAuthService(AuthService):
             write_private_file(self.USER_PATH, b"{}")
             self.users_db = {}
 
-    def _has_usable_hash(self, user: dict) -> bool:
+    def _has_usable_hash(self, user) -> bool:
+        """Whether *user* (an entry of the account file, as read) holds a
+        complete bcrypt hash. ``identify`` only looks at the prefix, so the
+        hash is parsed as well: a truncated one would make passlib raise."""
         hashed = user.get("hashed_password") if isinstance(user, dict) else None
-        return isinstance(hashed, str) and self.pwd_context.identify(hashed) is not None
+        if not isinstance(hashed, str) or self.pwd_context.identify(hashed) is None:
+            return False
+        try:
+            self.pwd_context.handler("bcrypt").from_string(hashed)
+        except (ValueError, TypeError):
+            return False
+        return True
 
     def _warn_about_unusable_hashes(self):
-        """Name the accounts that cannot log in because their password hash is
-        not a bcrypt hash (such as the placeholder of user.example.json)."""
+        """Report the accounts that cannot log in because their password hash
+        is not a complete bcrypt hash (such as the placeholder of
+        user.example.json). Accounts are named by their position in the file,
+        not by their username, which may be personal data."""
         if not isinstance(self.users_db, dict):
             return
-        for username, user in self.users_db.items():
+        for position, user in enumerate(self.users_db.values(), 1):
             if not self._has_usable_hash(user):
                 logger.warning(
-                    "Account %s in %s has no valid password hash and cannot log "
-                    "in. Put a hash made by password_hash.py in its "
+                    "Account number %d in %s has no valid password hash and "
+                    "cannot log in. Put a hash made by password_hash.py in its "
                     "hashed_password (README: 'Add a user')",
-                    username,
+                    position,
                     self.USER_PATH,
                 )
 
@@ -190,13 +201,17 @@ class InMemoryAuthService(AuthService):
 
     # TODO: replace by real database
     def authenticate_user(self, fake_db, username: str, password: str):
+        if username not in fake_db:
+            return False
+        if not self._has_usable_hash(fake_db[username]):
+            # No hash, a placeholder or a damaged one: checked on the entry as
+            # read, before the model or passlib would raise (500).
+            return False
         user = self.get_user(fake_db, username)
-        if not user:
-            return False
-        if self.pwd_context.identify(user.hashed_password) is None:
-            # Not a bcrypt hash (a placeholder): passlib would raise.
-            return False
-        if not self.verify_password(password, user.hashed_password):
+        try:
+            if not self.verify_password(password, user.hashed_password):
+                return False
+        except ValueError:
             return False
         return user
 

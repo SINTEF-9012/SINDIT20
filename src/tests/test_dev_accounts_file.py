@@ -27,9 +27,9 @@ from sindit.common.vault.vault import FsVault
 REPO = Path(__file__).resolve().parents[2]
 DEV_USER_FILE = "src/sindit/environment_and_configuration/user.json"
 EXAMPLE_USER_FILE = REPO / "src/sindit/environment_and_configuration/user.example.json"
-# A bcrypt hash in modular crypt format ($2a$, $2b$, $2x$ or $2y$, cost, 53
-# characters of salt and digest). Written so that it does not match itself.
-BCRYPT_HASH = re.compile(rb"\$2[abxy]\$\d\d\$[./A-Za-z0-9]{53}")
+# A bcrypt hash in modular crypt format ($2$, $2a$, $2b$, $2x$ or $2y$, cost,
+# 53 characters of salt and digest). Written so that it does not match itself.
+BCRYPT_HASH = re.compile(rb"\$2[abxy]?\$\d\d\$[./A-Za-z0-9]{53}")
 
 
 def _git(*args):
@@ -60,6 +60,20 @@ def test_no_tracked_file_contains_a_bcrypt_hash():
             line = data.count(b"\n", 0, match.start()) + 1
             found.append(f"{name}:{line}")
     assert not found, "bcrypt hash in a tracked file at: " + ", ".join(found)
+
+
+@pytest.mark.parametrize("ident", ["2", "2a", "2b", "2x", "2y"])
+def test_bcrypt_matcher_finds_every_bcrypt_form(ident):
+    """The scan's pattern, on a hash made now (no hash literal is committed);
+    the other identifiers differ only in the prefix."""
+    made = CryptContext(schemes=["bcrypt"]).hash("pw-made-by-the-test")
+    form = ("$" + ident + made[made.index("$", 1) :]).encode()
+    found = BCRYPT_HASH.fullmatch(form) is not None
+    assert found, f"${ident}$ hashes are not found"
+
+
+def test_bcrypt_matcher_ignores_the_placeholder():
+    assert BCRYPT_HASH.search(EXAMPLE_USER_FILE.read_bytes()) is None
 
 
 def test_dev_account_file_is_untracked_and_ignored():
@@ -135,7 +149,7 @@ def test_unchanged_example_account_cannot_log_in(
     monkeypatch, tmp_path, signing_key, caplog
 ):
     """A copy of user.example.json whose placeholder was not replaced: the
-    account is named at startup and its login fails with 401, not 500."""
+    account is reported at startup and its login fails with 401, not 500."""
     user_file = tmp_path / "user.json"
     user_file.write_text(EXAMPLE_USER_FILE.read_text())
     monkeypatch.setenv("USER_PATH", str(user_file))
@@ -143,14 +157,67 @@ def test_unchanged_example_account_cannot_log_in(
 
     with caplog.at_level("WARNING", logger=in_memory.logger.name):
         service = InMemoryAuthService(vault=FsVault(str(tmp_path / "vault")))
-    assert any(
-        username in r.getMessage() and "no valid password hash" in r.getMessage()
+    warnings = [
+        r.getMessage()
         for r in caplog.records
-    )
+        if "no valid password hash" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "Account number 1 " in warnings[0]
+    assert username not in warnings[0], "the warning names the username"
 
     with pytest.raises(HTTPException) as error:
         service.create_access_token(username, "any-password")
     assert error.value.status_code == 401
+
+
+_MISSING = object()
+
+
+def _damaged_hashes():
+    made = CryptContext(schemes=["bcrypt"]).hash("pw-made-by-the-test")
+    return {
+        "truncated": made[:-5],
+        "missing": _MISSING,
+        "null": None,
+        "not a string": 12345,
+    }
+
+
+@pytest.mark.parametrize("case", list(_damaged_hashes()))
+def test_damaged_hash_is_reported_and_login_gives_401(
+    case, monkeypatch, tmp_path, signing_key, caplog
+):
+    """A truncated hash passes passlib's prefix check but cannot be parsed; a
+    missing hash cannot build the account model. Both used to answer 500. The
+    other account, with a valid hash, still logs in."""
+    password = "pw-" + tmp_path.name
+    good = CryptContext(schemes=["bcrypt"]).hash(password)
+    damaged = {"username": "damaged", "disabled": False}
+    value = _damaged_hashes()[case]
+    if value is not _MISSING:
+        damaged["hashed_password"] = value
+    accounts = {
+        "damaged": damaged,
+        "working": {"username": "working", "hashed_password": good},
+    }
+    user_file = tmp_path / "user.json"
+    user_file.write_text(json.dumps(accounts))
+    monkeypatch.setenv("USER_PATH", str(user_file))
+
+    with caplog.at_level("WARNING", logger=in_memory.logger.name):
+        service = InMemoryAuthService(vault=FsVault(str(tmp_path / "vault")))
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if "no valid password hash" in r.getMessage()
+    ]
+    assert len(warnings) == 1 and "Account number 1 " in warnings[0]
+
+    with pytest.raises(HTTPException) as error:
+        service.create_access_token("damaged", password)
+    assert error.value.status_code == 401
+    assert service.create_access_token("working", password).token_type == "bearer"
 
 
 def test_account_with_a_real_hash_logs_in(monkeypatch, tmp_path, signing_key):
@@ -187,6 +254,63 @@ def test_password_hash_script_prompts_and_prints_a_bcrypt_hash(monkeypatch, caps
     matches = password_hash.pwd_context.verify(typed, printed)
     assert matches, "the printed value is not a hash of the typed password"
     assert len(prompts) == 2
+
+
+def test_password_hash_script_refuses_a_password_over_72_bytes(monkeypatch, capsys):
+    """bcrypt uses only the first 72 bytes; 25 three-byte characters are 75."""
+    from sindit.authentication import password_hash
+
+    typed = "\u20ac" * 25
+    assert len(typed) < 72 < len(typed.encode("utf-8"))
+    prompts = []
+
+    def prompt(message=""):
+        prompts.append(message)
+        return typed
+
+    monkeypatch.setattr(password_hash.getpass, "getpass", prompt)
+    assert password_hash.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "72 bytes" in captured.err
+    assert len(prompts) == 1
+
+
+def test_password_hash_script_accepts_exactly_72_bytes(monkeypatch, capsys):
+    from sindit.authentication import password_hash
+
+    typed = "\u20ac" * 24
+    assert len(typed.encode("utf-8")) == 72
+    monkeypatch.setattr(password_hash.getpass, "getpass", lambda _="": typed)
+    assert password_hash.main() == 0
+    printed = capsys.readouterr().out.strip()
+    matches = password_hash.pwd_context.verify(typed, printed)
+    assert matches, "the printed value is not a hash of the typed password"
+
+
+def test_password_hash_script_refuses_a_terminal_that_shows_the_input(
+    monkeypatch, capsys
+):
+    """getpass warns (GetPassWarning) before it would read the password
+    visibly; the script stops there and reads nothing."""
+    import getpass
+    import warnings
+
+    from sindit.authentication import password_hash
+
+    read = []
+
+    def fallback(message=""):
+        warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
+        read.append(message)
+        return "would-be-visible"
+
+    monkeypatch.setattr(password_hash.getpass, "getpass", fallback)
+    assert password_hash.main() == 1
+    captured = capsys.readouterr()
+    assert read == []
+    assert captured.out == ""
+    assert "cannot hide" in captured.err
 
 
 def test_password_hash_script_rejects_differing_passwords(monkeypatch, capsys):
