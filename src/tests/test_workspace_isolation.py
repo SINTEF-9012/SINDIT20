@@ -68,7 +68,7 @@ from sindit.knowledge_graph.relationship_model import (
     ConnectedToRelationship,
 )
 from sindit.util.datetime_util import get_current_local_time
-from sindit.util.runtime_registry import LatestOnly
+from sindit.util.runtime_registry import Tickets
 
 PASSWORD = "only-for-this-test"
 USERS = ("alice", "bob")
@@ -1640,23 +1640,360 @@ def test_a_second_ai_start_wins(ai, monkeypatch):
     assert invoker.deployment_node.endpointUrl == "http://second.invalid"
 
 
-def test_background_work_runs_the_newest_request_and_forgets_finished_keys():
-    """BE-42 (and !10 finding 16): requests made while work for the same key
-    waits are not dropped; the newest one runs after it. A failing run does
-    not stop the next. Nothing is kept for a key once its work is done."""
+def test_only_the_newest_request_is_current_and_finished_keys_are_forgotten():
+    """BE-42 (and !10 finding 16): a request made later supersedes one still
+    in progress, whatever order they finish in; a request that only makes
+    sure a runtime exists waits for one in progress; nothing is kept for a
+    key once its requests are done."""
+    tickets = Tickets()
+    first = tickets.take("key")
+    second = tickets.take("key")
+    other = tickets.take("other")
+
+    assert not tickets.is_current("key", first)
+    assert tickets.is_current("key", second)
+    assert tickets.is_current("other", other)
+    assert tickets.take("key", supersede=False) is None
+    tickets.release("key", second)
+    assert not tickets.is_current("key", first)  # still superseded
+    tickets.release("key", first)
+    tickets.release("other", other)
+
+    assert tickets._keys == {}
+    ensure = tickets.take("key", supersede=False)
+    assert tickets.is_current("key", ensure)
+    tickets.release("key", ensure)
+    assert tickets._keys == {}
+
+
+# Review round 1 of !22: requests ordered per key, recovery and status
+# writes.
+
+
+def test_a_queued_ai_start_does_nothing_after_a_delete_or_cleared_endpoint(ai):
+    """Finding 1: a refresh queued Alice's deployment start; she then deletes
+    the deployment (or clears its endpoint). Running the queued start
+    afterwards starts nothing."""
+    api = ai
+    for change in ("delete", "clear"):
+        pool = QueuedPool()
+        api.setup_ai._pool, saved = pool, api.setup_ai._pool
+        try:
+            _in_graph(api, "alice").save_node(
+                _deployment("alice", "http://alice-model.invalid/predict")
+            )
+            response = api.client.post(
+                "/ai_inference/refresh", headers=_auth(api, "alice")
+            )
+            assert response.status_code == 200, response.text
+            assert pool.queued
+            if change == "delete":
+                _delete(api, "alice", DEPLOYMENT)
+            else:
+                _post_deployment(api, "alice", None)
+
+            pool.drain()
+        finally:
+            api.setup_ai._pool = saved
+
+        assert _key(api, "alice", DEPLOYMENT) not in api.setup_ai.ai_model_invokers
+
+
+def test_a_queued_property_update_does_nothing_after_a_delete(fresh, monkeypatch):
+    """Finding 2: Alice's property update waits in the pool when she deletes
+    the property: no observer is attached afterwards."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
     pool = QueuedPool()
-    runner = LatestOnly(pool.submit)
-    ran = []
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+    _delete(api, "alice", PROPERTY)
 
-    def fails():
-        ran.append("fails")
-        raise RuntimeError("fails")
-
-    runner.run("key", fails)
-    runner.run("key", lambda: ran.append("older"))
-    runner.run("key", lambda: ran.append("newest"))
-    runner.run("other", lambda: ran.append("other"))
     pool.drain()
 
-    assert ran == ["fails", "newest", "other"]
-    assert runner._waiting == {}
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    assert connector._observers == {}
+
+
+def test_saving_a_property_without_connection_detaches_it(fresh):
+    """Finding 2: a property saved again without ``propertyConnection`` has
+    no runtime any more."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    body = _streaming_property("alice's")
+    del body["propertyConnection"]
+
+    _post(api, "alice", "/kg/streaming_property", body)
+
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+    assert connector._observers == {}
+
+
+def test_a_slow_failing_refresh_leaves_a_newer_save_alone(fresh, monkeypatch):
+    """Finding 3: Alice's refresh reads her connection and waits in the vault
+    lookup; meanwhile she saves the connection with new settings, which
+    starts. The refresh then fails (its secret is gone): it neither stops
+    the newer connector nor marks the connection as not connected."""
+    api = fresh
+    path = "b22/slow-refresh"
+    _post(api, "alice", "/kg/connection", _mqtt_connection("old.invalid"))
+    _in_graph(api, "alice").save_node(
+        Connection(
+            uri=CONNECTION,
+            type="mqtt",
+            host="old.invalid",
+            port=1883,
+            username="sensor",
+            passwordPath=path,
+        )
+    )
+    resolve = api.connectors.resolve_user_secret
+    saved = []
+
+    def resolve_while_alice_saves(username, secret_path):
+        if secret_path == path and not saved:
+            saved.append(True)
+            _post(api, "alice", "/kg/connection", _mqtt_connection("new.invalid"))
+            _in_graph(api, "alice").set_connection_status(CONNECTION, True)
+        return resolve(username, secret_path)
+
+    monkeypatch.setattr(
+        api.connectors, "resolve_user_secret", resolve_while_alice_saves
+    )
+
+    api.connectors.refresh_connection(
+        CONNECTION, username="alice", kg_connector=_in_graph(api, "alice")
+    )
+
+    assert saved
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    assert connector.host == "new.invalid" and not connector.retired
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_property_attached_while_its_connection_is_replaced(fresh, monkeypatch):
+    """Finding 4: Alice's connection is replaced while her property is being
+    attached to it. The property ends attached to, and registered with, the
+    connection that is registered."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    old = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    attach = type(old).attach
+    replaced = []
+
+    def attach_while_replaced(self, prop):
+        if self is old and not replaced:
+            replaced.append(True)
+            _post(api, "alice", "/kg/connection", _mqtt_connection("other.invalid"))
+        attach(self, prop)
+
+    monkeypatch.setattr(type(old), "attach", attach_while_replaced)
+
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+
+    assert replaced
+    new = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    assert new is not old and prop.connector is new
+    assert new._observers == {PROPERTY: prop} and old._observers == {}
+
+
+def test_replacing_a_connection_by_another_type_stops_the_old_one(fresh, monkeypatch):
+    """Finding 5: Alice's MQTT connection with a property is saved again as
+    an S3 connection. The MQTT connector stops, the S3 one is registered
+    and started; the MQTT property does not fit and waits."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+    old = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    started = []
+    s3 = sys.modules["sindit.connectors.connector_s3"].S3Connector
+    monkeypatch.setattr(s3, "start", lambda self, **kw: started.append(self))
+    stopped = []
+    monkeypatch.setattr(
+        type(old), "stop", lambda self, **kw: stopped.append(self), raising=True
+    )
+
+    _post(
+        api, "alice", "/kg/connection", {**_mqtt_connection("s3.invalid"), "type": "s3"}
+    )
+
+    # Never connected, so not stopped when the test ends.
+    new = api.connectors.connections.pop(_key(api, "alice", CONNECTION))
+    assert isinstance(new, s3) and started == [new]
+    assert old.retired and old in stopped
+    assert old._observers == {}
+
+
+def test_a_replaced_connector_writes_no_status(fresh):
+    """Finding 6: a status change reported by a replaced connector (its
+    broker callback) is not stored over its successor's."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("old.invalid"))
+    old = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    _post(api, "alice", "/kg/connection", _mqtt_connection("new.invalid"))
+    _in_graph(api, "alice").set_connection_status(CONNECTION, False)
+
+    old._on_connect(old.client, None, None, 0)
+
+    assert _node(api, "alice", CONNECTION).isConnected is False
+    assert str(_node(api, "alice", CONNECTION).host) == "new.invalid"
+
+
+def test_a_cleared_endpoint_marks_the_deployment_inactive(ai):
+    """Finding 7: Alice's active deployment is saved without an endpoint:
+    its invoker stops and the stored ``isActive`` becomes false; nothing
+    else of the node is written back."""
+    api = ai
+    _post_deployment(api, "alice", "http://alice-model.invalid/predict")
+    assert _node(api, "alice", DEPLOYMENT).isActive is True
+
+    _post_deployment(api, "alice", None)
+
+    assert _node(api, "alice", DEPLOYMENT).isActive is False
+
+
+def test_invoke_uses_the_deployment_the_property_names_now(ai, monkeypatch):
+    """Finding 8: Alice's property moves to another deployment in the
+    knowledge graph; an invocation calls the new deployment's invoker, not
+    the one the property was attached to."""
+    api = ai
+    other = EX + "other-deployment"
+    assert _post_prediction(api, "alice").status_code == 200
+    _post(
+        api,
+        "alice",
+        "/ai_deployment/deployment",
+        {"uri": other, "endpointUrl": "http://other.invalid/predict"},
+    )
+    _in_graph(api, "alice").save_node(
+        AIInferenceProperty(
+            uri=PREDICTION,
+            label="alice's prediction",
+            inferenceDeployment={"uri": other},
+        )
+    )
+    used = []
+    monkeypatch.setattr(
+        api.setup_ai.AIInferencePropertyInvoker,
+        "update_value",
+        lambda self, invoker: used.append(invoker),
+    )
+
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 200, response.text
+    assert used == [api.setup_ai.ai_model_invokers[_key(api, "alice", other)]]
+
+
+def test_a_refresh_does_not_cancel_a_pending_save(fresh, monkeypatch):
+    """Finding 9: with an update of Alice's property waiting in the pool, she
+    saves it with a new topic, then asks for a refresh without replace. The
+    saved topic is the one that runs."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+    body = {**_streaming_property("alice's"), "streamingTopic": "factory/other"}
+    _post(api, "alice", "/kg/streaming_property", body)
+    response = api.client.post(
+        "/property/refresh",
+        params={"property_uri": PROPERTY},
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+
+    pool.drain()
+
+    prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    assert prop.topic == "factory/other"
+
+
+def test_a_cold_refresh_keeps_the_properties_of_a_connection_not_built(fresh):
+    """Finding 10: nothing runs; a bulk refresh cannot build Alice's
+    connection (its secret is missing). Once the secret is stored and the
+    connection saved, it starts with her property."""
+    api = fresh
+    vault = sys.modules["sindit.initialize_vault"].vault_service.get_vault("alice")
+    path = "b22/cold-refresh"
+    body = _mqtt_connection("alice.invalid", username="sensor", passwordPath=path)
+    # The bulk refresh finds properties through the SINDIT ontology (in
+    # GraphDB it is preloaded).
+    api.kg_service.dataset.parse(
+        Path(__file__).parents[2] / "GraphDB" / "graph_model" / "SINDITKG.ttl",
+        format="turtle",
+    )
+    alice = _in_graph(api, "alice")
+    alice.save_node(Connection(**body))
+    alice.save_node(StreamingProperty(**_streaming_property("alice's")))
+    try:
+        response = api.client.post(
+            "/connections/refresh",
+            params={"replace": "true"},
+            headers=_auth(api, "alice"),
+        )
+        assert response.status_code == 200, response.text
+        assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+
+        vault.storeSecret(path, secrets.token_hex(16))
+        _post(api, "alice", "/kg/connection", body)
+
+        connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+        assert prop.connector is connector
+    finally:
+        if vault.resolveSecret(path) is not None:
+            vault.deleteSecret(path)
+
+
+def test_a_late_answer_of_a_replaced_endpoint_is_not_stored(ai, monkeypatch):
+    """Finding 11: Alice's deployment gets a new endpoint while the old
+    invoker's call is under way; the old answer is not stored."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    old = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    old_prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    monkeypatch.setattr(
+        api.setup_ai.AIModelInvoker, "invoke", lambda self, data: "old answer"
+    )
+    _post_deployment(api, "alice", "http://alice-model.invalid/v2")
+
+    old_prop.update_value(old)
+
+    assert _node(api, "alice", PREDICTION).propertyValue is None
+    new_prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    assert new_prop is not old_prop
+
+
+def test_a_property_saved_before_its_deployment_waits_for_it(ai):
+    """Finding 13: Alice saves an inference property naming a deployment
+    that does not exist yet; it is saved, and attached once the deployment
+    is."""
+    api = ai
+    later = EX + "later-deployment"
+    _post(
+        api,
+        "alice",
+        "/ai_inference/property",
+        {"uri": PREDICTION, "label": "alice's", "inferenceDeployment": {"uri": later}},
+    )
+    assert _key(api, "alice", PREDICTION) not in api.setup_ai.ai_inference_properties
+
+    _post(
+        api,
+        "alice",
+        "/ai_deployment/deployment",
+        {"uri": later, "endpointUrl": "http://later.invalid/predict"},
+    )
+
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    assert prop.connector is api.setup_ai.ai_model_invokers[_key(api, "alice", later)]

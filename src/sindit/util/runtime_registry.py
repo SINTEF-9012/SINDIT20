@@ -1,11 +1,9 @@
 """Helpers for the runtime registries of connectors, properties and AI
-invokers: their key (BE-12), and background work per key where the newest
-request wins (BE-42)."""
+invokers: their key (BE-12), and the order of the requests that change a
+key's runtime (BE-42)."""
 
 import threading
-from typing import Callable, Hashable
-
-from sindit.util.log import logger
+from typing import Hashable
 
 
 def registry_key(kg_connector, uri) -> tuple[str, str]:
@@ -15,48 +13,46 @@ def registry_key(kg_connector, uri) -> tuple[str, str]:
     return (kg_connector.get_graph_uri(), str(uri))
 
 
-class LatestOnly:
-    """Runs work in the background one at a time per key.
+class Tickets:
+    """Orders the requests that change the runtime of a registry key.
 
-    Work asked for while earlier work for the same key is queued or running
-    runs after it; if several such requests arrive, only the newest runs. So
-    no request is dropped in favour of an older one, and the last request
-    made is the last one run.
-
-    ``submit`` hands a callable to a thread pool; it is called for every new
-    run, so a caller can pass ``lambda fn: <module>._pool.submit(fn)`` and
-    tests can replace the pool.
+    Each request (save, refresh, delete, queued start) takes a ticket when it
+    is made and releases it when it is done; only the request holding the
+    newest ticket of a key may install, replace or tear down that key's
+    runtime or write its status. So a request made later always wins over
+    one still queued or running, whatever order they run in. A key is kept
+    only while one of its requests is in progress.
     """
 
-    def __init__(self, submit: Callable[[Callable[[], None]], object]):
-        self._submit = submit
+    def __init__(self):
         self._lock = threading.Lock()
-        # key -> the next work to run after the current one (None: nothing
-        # waiting). A key is present while its work is queued or running.
-        self._waiting: dict = {}
+        self._last = 0
+        # key -> [newest ticket, requests in progress]
+        self._keys: dict = {}
 
-    def run(self, key: Hashable, work: Callable[[], None]) -> None:
+    def take(self, key: Hashable, supersede: bool = True) -> int | None:
+        """A new ticket for ``key``. With ``supersede`` false (a request
+        that only makes sure a runtime exists), None while another request
+        for ``key`` is in progress: that one decides."""
         with self._lock:
-            if key in self._waiting:
-                self._waiting[key] = work
-                return
-            self._waiting[key] = None
-        try:
-            self._submit(lambda: self._drain(key, work))
-        except BaseException:
-            with self._lock:
-                self._waiting.pop(key, None)
-            raise
+            entry = self._keys.get(key)
+            if entry is not None and not supersede:
+                return None
+            if entry is None:
+                entry = self._keys[key] = [0, 0]
+            self._last += 1
+            entry[0] = self._last
+            entry[1] += 1
+            return self._last
 
-    def _drain(self, key: Hashable, work: Callable[[], None]) -> None:
-        while work is not None:
-            try:
-                work()
-            except Exception as e:
-                logger.error(f"Background work for {key} failed: {type(e).__name__}")
-            with self._lock:
-                work = self._waiting[key]
-                if work is None:
-                    del self._waiting[key]
-                else:
-                    self._waiting[key] = None
+    def is_current(self, key: Hashable, ticket: int) -> bool:
+        with self._lock:
+            entry = self._keys.get(key)
+            return entry is not None and entry[0] == ticket
+
+    def release(self, key: Hashable, ticket: int) -> None:
+        with self._lock:
+            entry = self._keys[key]
+            entry[1] -= 1
+            if entry[1] == 0:
+                del self._keys[key]

@@ -125,7 +125,7 @@ def env(modules):
         Recorder.built.clear()
         Recorder.started.clear()
         Recorder.stopped.clear()
-        modules.kg.reset_mock()
+        modules.kg.reset_mock(side_effect=True)
         modules.kg.get_graph_uri.return_value = GRAPH
         modules.connectors.connections.clear()
         modules.connectors.properties.clear()
@@ -289,6 +289,9 @@ def _refresh_nodes(env, monkeypatch, connection, prop_node):
         return iter([prop_node])
 
     monkeypatch.setattr(env.connectors, "_iter_nodes_by_class", nodes)
+    # Each node is read again when its update runs.
+    stored = {str(connection.uri): connection, str(prop_node.uri): prop_node}
+    env.kg.load_node_by_uri.side_effect = lambda uri, **kw: stored.get(str(uri))
 
 
 def test_bulk_refresh_skips_properties_of_a_connection_not_rebuilt(env, monkeypatch):
@@ -416,8 +419,11 @@ def test_failed_deployment_replacement_stops_the_old_one(env):
     assert env.ai._orphaned_properties == {(GRAPH, prop.uri): str(node.uri)}
     assert prop.connector is None
     assert Recorder.stopped == [str(node.uri)] and old.retired
-    assert node.isActive is False
-    env.kg.save_node.assert_called_once_with(node)
+    # Only isActive, in one update that writes nothing for a deleted node.
+    ((uri, _, predicate, value), _) = env.kg.set_node_flag.call_args
+    assert (uri, value) == (str(node.uri), False)
+    assert str(predicate).endswith("isActive")
+    assert env.kg.save_node.call_count == 0
     assert len(Recorder.built) == 1
 
 

@@ -1,6 +1,7 @@
-# Set a stored connection's status in one update: every stored value is
-# replaced, and nothing is written unless the connection is stored in this
-# graph when the update runs.
+# Set a stored node's boolean status (a connection's isConnected, a
+# deployment's isActive) in one update: every stored value is replaced, and
+# nothing is written unless the node is stored in this graph with its class
+# when the update runs.
 DELETE {
   GRAPH [graph_uri] {
     [node_uri] [status_predicate] ?old .
@@ -13,7 +14,7 @@ INSERT {
 }
 WHERE {
   GRAPH [graph_uri] {
-    [node_uri] [rdf_type] [connection_class] .
+    [node_uri] [rdf_type] [node_class] .
     OPTIONAL { [node_uri] [status_predicate] ?old . }
   }
 }

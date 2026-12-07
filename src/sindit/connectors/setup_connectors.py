@@ -1,3 +1,4 @@
+import contextlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -14,7 +15,7 @@ from sindit.initialize_vault import (
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.runtime_registry import LatestOnly, registry_key
+from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import logger
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
@@ -29,34 +30,38 @@ import sindit.connectors.property_influxdb  # noqa: F401, E402
 import sindit.connectors.property_postgresql  # noqa: F401, E402
 import sindit.connectors.property_s3  # noqa: F401, E402
 
+
 # Runtime registries, keyed by (workspace graph URI, node URI) (``registry_key``,
 # BE-12): the same node URI in two workspaces has two independent runtimes,
 # and a property attaches only to a connection of its own workspace.
 connections: dict[tuple[str, str], Connector] = {}
 properties: dict[tuple[str, str], Property] = {}
-# Properties waiting for their connection (torn down because its replacement
-# could not be built, or not built): (workspace, property URI) -> connection
-# URI. They are rebuilt when that connection is built in that workspace, and
-# forgotten when it, or they, are deleted or rebuilt otherwise.
+# Properties waiting for their connection (it was torn down or replaced, or
+# could not be built): (workspace, property URI) -> connection URI. They are
+# rebuilt from the knowledge graph when that connection is built in that
+# workspace, and forgotten when it, or they, are deleted or built otherwise.
 _orphaned_properties: dict[tuple[str, str], str] = {}
-# Held for every lookup and change of the registries above, never while a
-# runtime starts or the knowledge graph is read.
+# Held for every lookup and change of the registries above.
 _registry_lock = threading.RLock()
 
 # Thread pool for async connection starts
 _connection_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="conn_init")
 
-# Background starts and property updates, one at a time per registry key; a
-# newer request runs after the one in progress, never dropped (BE-42).
-_connection_starts = LatestOnly(lambda work: _connection_pool.submit(work))
-_property_updates = LatestOnly(lambda work: _connection_pool.submit(work))
+# The requests that change a connection's or a property's runtime, in the
+# order they were made: only the newest may change it (BE-42).
+_connection_tickets = Tickets()
+_property_tickets = Tickets()
 
 
 def _retire(runtime) -> None:
     """Mark a connector that is no longer registered: it writes no status
-    from now on (``Connector.update_connection_status``), so a replaced or
-    torn-down instance cannot overwrite its successor's."""
-    runtime.retired = True
+    from now on (``Connector.retire``), so a replaced or torn-down instance
+    cannot overwrite its successor's."""
+    retire = getattr(runtime, "retire", None)
+    if retire is not None:
+        retire()
+    else:
+        runtime.retired = True
 
 
 def _stop_quietly(connector) -> None:
@@ -66,6 +71,16 @@ def _stop_quietly(connector) -> None:
         logger.debug(f"Could not stop connector {connector.uri}: {e}")
 
 
+def _load_optional(kg: SINDITKGConnector, uri: str):
+    """Node ``uri`` of ``kg``'s workspace, or None if it is not stored (the
+    loader raises ValueError then); other errors of the knowledge graph
+    reach the caller."""
+    try:
+        return kg.load_node_by_uri(uri)
+    except ValueError:
+        return None
+
+
 def update_property_node(
     node: AbstractAssetProperty,
     replace: bool = True,
@@ -73,19 +88,28 @@ def update_property_node(
     username: str | None = None,
     *,
     kg_connector: SINDITKGConnector,
+    reload: bool = False,
 ) -> Property:
     """
     Update or create a property node.
 
     Args:
         node: The property node to update
-        replace: If True, replace existing property
+        replace: If True, replace existing property. If False, only make sure
+            one runs: nothing is done while another update of the property
+            is in progress, which then decides.
         async_start: If True, start property operations asynchronously
         username: The username to scope vault lookups
         kg_connector: The KG connector bound to the node's workspace
             (``SINDITKGConnector.for_graph``), required. A new property reads
             its connection from it and writes its values through it, so they
             land in that workspace whatever other requests do (BE-01).
+        reload: If True, build from the node as stored when the update runs
+            (refreshes), not from ``node``.
+
+    A later update of the same property (or its deletion) always wins over
+    one still queued or running (BE-42). A node without
+    ``propertyConnection`` gets no runtime, and the one it had is detached.
 
     Returns:
         The property instance
@@ -95,33 +119,61 @@ def update_property_node(
             holds its connection's secrets) is missing.
     """
     require_vault_owner(username)
-    if async_start:
-        return _update_property_async(node, replace, username, kg_connector)
-    else:
-        return _update_property_sync(node, replace, username, kg_connector)
+    key = registry_key(kg_connector, node.uri)
+    ticket = _property_tickets.take(key, supersede=replace)
+    if ticket is None:
+        logger.debug(f"Property {node.uri} is being updated already")
+        return None
+
+    def _update():
+        try:
+            return _update_property_sync(
+                key, ticket, node, replace, username, kg_connector, reload
+            )
+        finally:
+            _property_tickets.release(key, ticket)
+
+    if not async_start:
+        return _update()
+
+    def _update_logged():
+        try:
+            _update()
+        except Exception as e:
+            logger.debug(f"Error updating property {key[1]}: {e}", exc_info=True)
+
+    _connection_pool.submit(_update_logged)
+    return None  # Async operations don't return the property immediately
 
 
 def _update_property_sync(
+    key: tuple[str, str],
+    ticket: int,
     node: AbstractAssetProperty,
     replace: bool,
     username: str | None,
     kg_connector: SINDITKGConnector,
+    reload: bool,
 ) -> Property:
-    """
-    Update property synchronously.
-    """
+    """Update the property ``key`` for the request holding ``ticket``; a
+    request superseded by a newer one changes nothing."""
     # Warning: connection has to be created before the property.
     # Otherwise, the property will not be attached to the connection
     # or call intialize_connections_and_properties() again
-    key = registry_key(kg_connector, node.uri)
+    if reload:
+        node = _load_optional(kg_connector, key[1])
+        if not isinstance(node, AbstractAssetProperty):
+            node = None  # deleted meanwhile: no runtime
 
     with _registry_lock:
-        # Built here, so not again when its old connection is restored.
-        _orphaned_properties.pop(key, None)
+        if not _property_tickets.is_current(key, ticket):
+            return None
         old_property: Property = properties.get(key)
         if not replace and old_property is not None:
             if old_property.connector is not None:
                 return old_property
+        # Settled here: built, or waiting again for its connection.
+        _orphaned_properties.pop(key, None)
         if old_property is not None:
             # Detached before the new one is built, so it reads and writes
             # nothing more (replacing never deletes stored data, BE-17).
@@ -129,16 +181,11 @@ def _update_property_sync(
     if old_property is not None:
         _detach(old_property)
 
-    new_property = create_property(node, username=username, kg_connector=kg_connector)
-    if new_property is not None:
-        with _registry_lock:
-            # Another update of the same property may have registered one
-            # meanwhile: the later registration wins, the other is detached.
-            previous = properties.get(key)
-            properties[key] = new_property
-        if previous is not None and previous is not new_property:
-            _detach(previous)
-    return new_property
+    if node is None or getattr(node, "propertyConnection", None) is None:
+        return None
+    return create_property(
+        node, username=username, kg_connector=kg_connector, ticket=ticket
+    )
 
 
 def _detach(prop: Property) -> None:
@@ -152,54 +199,20 @@ def _detach(prop: Property) -> None:
     prop.connector = None
 
 
-def _update_property_async(
-    node: AbstractAssetProperty,
-    replace: bool,
-    username: str | None,
-    kg_connector: SINDITKGConnector,
-) -> Property:
-    """
-    Update property asynchronously in a background thread.
-    """
-    node_uri = str(node.uri)
-
-    # Skip update if property has no connection - check BEFORE creating thread
-    if not hasattr(node, "propertyConnection") or node.propertyConnection is None:
-        logger.debug(f"Skipping property update for {node_uri} - no connection defined")
-        return None
-
-    def _update():
-        try:
-            logger.debug(
-                f"Starting background update for property {node_uri}, "
-                f"class={node.__class__.__name__}"
-            )
-
-            _update_property_sync(node, replace, username, kg_connector)
-            logger.info(f"Property {node_uri} updated successfully")
-        except AttributeError as ae:
-            logger.debug(
-                f"AttributeError updating property {node_uri}: {ae}", exc_info=True
-            )
-        except Exception as e:
-            logger.debug(f"Error updating property {node_uri}: {e}", exc_info=True)
-
-    # One update at a time per property; an update asked for while one is
-    # queued or running runs after it, with its own node (BE-42).
-    _property_updates.run(registry_key(kg_connector, node_uri), _update)
-    return None  # Async operations don't return the property immediately
-
-
 def remove_property_node(
     node: AbstractAssetProperty, *, kg_connector: SINDITKGConnector
 ) -> bool:
     """Detach and forget the runtime of property ``node`` in the workspace
     ``kg_connector`` is bound to; another workspace's property with the same
-    URI is left alone."""
+    URI is left alone, and an update still queued for it does nothing."""
     key = registry_key(kg_connector, node.uri)
-    with _registry_lock:
-        _orphaned_properties.pop(key, None)
-        remove_property = properties.pop(key, None)
+    ticket = _property_tickets.take(key)
+    try:
+        with _registry_lock:
+            _orphaned_properties.pop(key, None)
+            remove_property = properties.pop(key, None)
+    finally:
+        _property_tickets.release(key, ticket)
     if remove_property is None:
         return False
     # If its connection was removed first, this only repeats the cleanup,
@@ -213,13 +226,18 @@ def remove_connection_node(
 ) -> bool:
     """Stop and forget the runtime of connection ``node`` in the workspace
     ``kg_connector`` is bound to; another workspace's connection with the
-    same URI is left alone."""
+    same URI is left alone, and an update still queued for it does
+    nothing."""
     key = registry_key(kg_connector, node.uri)
-    with _registry_lock:
-        connection: Connector = connections.pop(key, None)
-        _forget_orphans_of(key)
-        if connection is not None:
-            _retire(connection)
+    ticket = _connection_tickets.take(key)
+    try:
+        with _registry_lock:
+            connection: Connector = connections.pop(key, None)
+            _forget_orphans_of(key)
+            if connection is not None:
+                _retire(connection)
+    finally:
+        _connection_tickets.release(key, ticket)
     if connection is None:
         return False
 
@@ -249,26 +267,21 @@ def _forget_orphans_of(connection_key: tuple[str, str]) -> None:
             del _orphaned_properties[key]
 
 
-def _tear_down_connection(key: tuple[str, str]) -> None:
-    """A replacement for the connection ``key`` could not be built: stop the
-    running connector, so it no longer runs with settings or a secret that
-    are not stored any more, and keep its properties as orphans, rebuilt when
-    the connection is built again (decision 21, B2.2). Only the workspace in
-    ``key``: another workspace's connector with the same URI keeps running."""
-    with _registry_lock:
-        old = connections.pop(key, None)
-        if old is None:
-            return
-        _retire(old)
+def _retire_connector(connection_key: tuple[str, str], old: Connector) -> None:
+    """Stop ``old``, which is no longer registered (replaced or torn down, and
+    retired), and keep its properties as orphans of the connection: they are
+    rebuilt from the knowledge graph when the connection is built in that
+    workspace (decision 21, B2.2). Rebuilding, instead of moving the
+    property objects, also fits a connection whose type changed."""
     released = _release_observers(old)
     with _registry_lock:
         for prop in released:
-            prop_key = (key[0], str(prop.uri))
+            prop_key = (connection_key[0], str(prop.uri))
             if properties.get(prop_key) is prop:
                 del properties[prop_key]
-                _orphaned_properties[prop_key] = key[1]
+            # Also one still being built: it settles this entry itself.
+            _orphaned_properties[prop_key] = connection_key[1]
     _stop_quietly(old)
-    logger.info(f"Connection {key[1]} stopped: its replacement was not built")
 
 
 def _restore_orphans(
@@ -276,8 +289,9 @@ def _restore_orphans(
     username: str | None,
     kg_connector: SINDITKGConnector,
 ) -> None:
-    """Rebuild the properties torn down with connection ``connection_key``,
-    now that it runs again, from the workspace's knowledge graph."""
+    """Rebuild the properties waiting for connection ``connection_key``, now
+    that it runs, from the workspace's knowledge graph. One that cannot be
+    read now keeps waiting; a deleted one is forgotten."""
     with _registry_lock:
         orphans = [
             key[1]
@@ -285,24 +299,17 @@ def _restore_orphans(
             if key[0] == connection_key[0] and uri == connection_key[1]
         ]
     for uri in orphans:
-        with _registry_lock:
-            # Waits again if it cannot be built now (``create_property``).
-            _orphaned_properties.pop((connection_key[0], uri), None)
         try:
-            refresh_property(
-                uri, replace=False, username=username, kg_connector=kg_connector
+            node = _load_optional(kg_connector, uri)
+            if not isinstance(node, AbstractAssetProperty):
+                with _registry_lock:
+                    _orphaned_properties.pop((connection_key[0], uri), None)
+                continue
+            update_property_node(
+                node, replace=False, username=username, kg_connector=kg_connector
             )
         except Exception as e:
             logger.error(f"Property {uri} not rebuilt: {e}")
-
-
-def replace_connector(new_connector: Connector, old_connector: Connector):
-    if new_connector is not None and old_connector is not None:
-        with old_connector.observers_lock:
-            moved = list(old_connector._observers.values())
-            old_connector._observers.clear()
-        for property in moved:
-            new_connector.attach(property)
 
 
 # TODO: Add support for other types of properties here
@@ -311,51 +318,84 @@ def create_property(
     username: str | None = None,
     *,
     kg_connector: SINDITKGConnector,
+    ticket: int | None = None,
 ) -> Property:
-    """Build the runtime property for ``node`` and attach it to its connection
-    (started first if it is not running). ``kg_connector`` is the connector
-    bound to the node's workspace (see ``update_property_node``)."""
+    """Build the runtime property for ``node``, attach it to its connection
+    of the same workspace (started first if it is not running) and register
+    it. ``kg_connector`` is the connector bound to the node's workspace (see
+    ``update_property_node``); ``ticket`` is the update's (a newer update
+    wins). If the connection cannot be built, the property waits for it."""
     kg = kg_connector
-    new_property = None
-    if node is not None:
-        node_uri = str(node.uri)
-        connection_node = node.propertyConnection
-        if connection_node is not None:
-            connection_uri = str(connection_node.uri)
+    if node is None or node.propertyConnection is None:
+        return None
+    node_uri = str(node.uri)
+    key = registry_key(kg, node_uri)
+    if ticket is None:
+        ticket = _property_tickets.take(key)
+        try:
+            return create_property(
+                node, username=username, kg_connector=kg, ticket=ticket
+            )
+        finally:
+            _property_tickets.release(key, ticket)
 
-            if isinstance(connection_node, URIRefNode):
-                connection_node: Connection = kg.load_node_by_uri(connection_uri)
+    connection_node = node.propertyConnection
+    connection_uri = str(connection_node.uri)
+    connection_key = registry_key(kg, connection_uri)
+    if isinstance(connection_node, URIRefNode):
+        connection_node: Connection = kg.load_node_by_uri(connection_uri)
+    if connection_node is None:
+        return None
 
-            if connection_node is not None:
-                # Only a connection of the property's own workspace (BE-12).
-                with _registry_lock:
-                    connection = connections.get(registry_key(kg, connection_uri))
-                if connection is None:
-                    # Started with the same workspace: its status writes
-                    # and failure saves go there too.
-                    connection = update_connection_node(
-                        connection_node, username=username, kg_connector=kg
-                    )
-                if connection is None:
-                    # Built when its connection is (``_restore_orphans``).
-                    with _registry_lock:
-                        _orphaned_properties[
-                            registry_key(kg, node_uri)
-                        ] = connection_uri
-                else:
-                    new_property = property_factory.create(
-                        key=str(connection_node.type).lower(),
-                        uri=node_uri,
-                        kg_connector=kg,
-                        node=node,
-                    )
-                    if new_property is not None:
-                        connection.attach(new_property)
+    def wait_for_connection():
+        with _registry_lock:
+            if _property_tickets.is_current(key, ticket):
+                _orphaned_properties[key] = connection_uri
 
-    return new_property
+    # Only a connection of the property's own workspace (BE-12).
+    with _registry_lock:
+        connection = connections.get(connection_key)
+    if connection is None:
+        # Started with the same workspace: its status writes go there too.
+        connection = update_connection_node(
+            connection_node, username=username, kg_connector=kg
+        )
+    # The connection may be replaced or torn down while the property is
+    # attached (outside the lock: attaching may contact the service); then
+    # it is built again for the connection registered, a few times at most.
+    for _ in range(3):
+        if connection is None:
+            wait_for_connection()
+            return None
+        new_property = property_factory.create(
+            key=str(connection_node.type).lower(),
+            uri=node_uri,
+            kg_connector=kg,
+            node=node,
+        )
+        if new_property is None:
+            return None
+        connection.attach(new_property)
+        with _registry_lock:
+            current = connections.get(connection_key)
+            superseded = not _property_tickets.is_current(key, ticket)
+            attached = current is connection and new_property.connector is connection
+            if attached and not superseded:
+                previous = properties.get(key)
+                properties[key] = new_property
+                _orphaned_properties.pop(key, None)
+        if attached and not superseded:
+            if previous is not None and previous is not new_property:
+                _detach(previous)
+            return new_property
+        _detach(new_property)
+        if superseded:
+            return None
+        connection = current
+    wait_for_connection()
+    return None
 
 
-# TODO: Add support for other types of connections here
 def create_connector(
     node: Connection,
     username: str | None = None,
@@ -422,70 +462,131 @@ def update_connection_node(
     username: str | None = None,
     *,
     kg_connector: SINDITKGConnector,
+    reload: bool = False,
 ) -> Connector:
     """
     Update or create a connection node.
 
     Args:
         node: The connection node to update
-        replace: If True, stop and replace existing connection
+        replace: If True, stop and replace existing connection. If False,
+            only make sure one runs: nothing is done while another update of
+            the connection is in progress, which then decides.
         async_start: If True, start the connector in a background thread
         kg_connector: The KG connector bound to the node's workspace,
             required. A new connector writes its status through it (a
             connector bound to the same graph), also when its start fails or
             it cannot be created.
+        reload: If True, build from the node as stored when the update runs
+            (refreshes), not from ``node``.
+
+    A later update of the same connection (or its deletion) always wins over
+    one still running: an update superseded before it installs its
+    connector, tears down the old one or writes a status does none of these
+    (BE-42).
 
     Returns:
         The connector instance (may not be started yet if async_start=True),
         or None if it could not be created (for example, a secret path that is
         not in the owner's vault). Then the connector this workspace had for
-        the node is stopped and its properties are kept as orphans, rebuilt
-        when the connection is built again.
+        the node is stopped and its properties wait, rebuilt when the
+        connection is built again.
 
     Raises:
         VaultOwnerRequired: if ``username`` (the node's owner, whose vault
             holds its secrets) is missing.
     """
     require_vault_owner(username)
-    kg = kg_connector
-    key = registry_key(kg, node.uri)
+    key = registry_key(kg_connector, node.uri)
+    ticket = _connection_tickets.take(key, supersede=replace)
+    if ticket is None:
+        # Another update of this connection is in progress and decides.
+        with _registry_lock:
+            return connections.get(key)
     try:
-        # If the connection already exists (in this workspace) and replace is
-        # False, return the connection
-        if not replace:
-            with _registry_lock:
-                connector: Connector = connections.get(key)
-            if connector is not None:
-                if not connector.is_connected:
-                    _start_connector(key, connector, async_start)
-                return connector
+        return _update_connection(
+            key, ticket, node, replace, async_start, username, kg_connector, reload
+        )
+    finally:
+        _connection_tickets.release(key, ticket)
 
+
+def _update_connection(
+    key: tuple[str, str],
+    ticket: int,
+    node: Connection,
+    replace: bool,
+    async_start: bool,
+    username: str | None,
+    kg: SINDITKGConnector,
+    reload: bool,
+) -> Connector:
+    if reload:
+        node = _load_optional(kg, key[1])
+        if not isinstance(node, Connection):
+            return None  # deleted meanwhile
+
+    # If the connection already exists (in this workspace) and replace is
+    # False, return the connection
+    if not replace:
+        with _registry_lock:
+            connector: Connector = connections.get(key)
+        if connector is not None:
+            if not connector.is_connected:
+                _start_connector(key, connector, async_start)
+            return connector
+
+    try:
         connector = create_connector(node, username=username, kg_connector=kg)
     except Exception as e:
         if isinstance(e, UnresolvedSecret):
             logger.error(f"Connection {node.uri} not created: {e}")
         else:
             logger.error(f"Error updating connection node {node.uri}: {e}")
-        # The connector of this workspace it would replace stops, so it does
-        # not run on with settings or a secret no longer stored (B2.2).
-        _tear_down_connection(key)
-        # Only the stored status, in the node's own workspace (``kg``), in one
-        # update; nothing is written for a node not stored there (BE-01). If
-        # that fails too, the error reaches the caller, as before.
-        kg.set_connection_status(str(node.uri), False)
+        with _registry_lock:
+            if not _connection_tickets.is_current(key, ticket):
+                return None  # a newer update decides
+            # The connector of this workspace it would replace stops, so it
+            # does not run on with settings or a secret no longer stored
+            # (decision 21, B2.2).
+            old = connections.pop(key, None)
+            if old is not None:
+                _retire(old)
+            # Only the stored status, in the node's own workspace (``kg``),
+            # in one update; nothing is written for a node not stored there
+            # (BE-01). Under the lock, so no newer connector's status comes
+            # first. If that fails too, the error reaches the caller (after
+            # the teardown).
+            status_error = None
+            try:
+                kg.set_connection_status(str(node.uri), False)
+            except Exception as err:
+                status_error = err
+        if old is not None:
+            logger.info(f"Connection {node.uri} stopped: its replacement was not built")
+            _retire_connector(key, old)
+        if status_error is not None:
+            raise status_error
         return None
 
     with _registry_lock:
-        old_connector = connections.get(key)
-        connections[key] = connector
-        if old_connector is not None:
-            _retire(old_connector)
+        current = _connection_tickets.is_current(key, ticket)
+        if current:
+            old_connector = connections.get(key)
+            connections[key] = connector
+            if old_connector is not None:
+                _retire(old_connector)
+        else:
+            registered = connections.get(key)
+    if not current:
+        # Never started; a newer update decides.
+        _stop_quietly(connector)
+        return registered
     if old_connector is not None:
-        replace_connector(connector, old_connector)
-        _stop_quietly(old_connector)
+        # Its properties are rebuilt for the new connector below.
+        _retire_connector(key, old_connector)
 
     _start_connector(key, connector, async_start)
-    # Properties torn down with an earlier connector of this workspace.
     _restore_orphans(key, username, kg)
     return connector
 
@@ -497,12 +598,25 @@ def _start_connector(key, connector: Connector, async_start: bool) -> None:
         _start_connector_sync(key, connector)
 
 
+def _write_status(connector, is_connected: bool) -> None:
+    """Store ``connector``'s status through its own KG connector, unless it
+    is retired (checked under its status lock, so the write cannot land
+    after it is retired)."""
+    status_lock = getattr(connector, "status_lock", None)
+    if status_lock is None:
+        status_lock = contextlib.nullcontext()
+    with status_lock:
+        if getattr(connector, "retired", False):
+            return
+        connector.kg_connector.set_connection_status(connector.uri, is_connected)
+
+
 def _mark_start_failed(key, connector: Connector) -> None:
     """Mark ``connector``'s stored connection as not connected: only its
     status, through the connector's own KG connector, which is bound to the
     workspace the runtime was created for (``update_connection_node``), and
-    only while it is the connector registered under ``key``: a replaced one
-    does not overwrite its successor's status (BE-42)."""
+    only while it is the connector registered under ``key`` and not retired:
+    a replaced one does not overwrite its successor's status (BE-42)."""
     connector.is_connected = False
     with _registry_lock:
         if connections.get(key) is not connector:
@@ -510,7 +624,7 @@ def _mark_start_failed(key, connector: Connector) -> None:
     try:
         # Only the isConnected predicate, in one update: no other value of
         # the stored node is read or written back.
-        connector.kg_connector.set_connection_status(connector.uri, False)
+        _write_status(connector, False)
     except Exception as e:
         logger.error(f"Could not mark connector {connector.uri} as not connected: {e}")
 
@@ -540,10 +654,8 @@ def _start_connector_sync(key, connector: Connector):
 
 def _start_connector_async(key, connector: Connector):
     """Start ``connector`` in a background thread, if it is still the one
-    registered under ``key`` by then. A start asked for while one is queued
-    or running runs after it (only the newest such), so the newest settings
-    are the ones that connect and a replaced connector is not started
-    (BE-42)."""
+    registered under ``key`` by then: a connector replaced or torn down
+    while its start waited is never started (BE-42)."""
 
     def _start():
         with _registry_lock:
@@ -552,7 +664,7 @@ def _start_connector_async(key, connector: Connector):
         logger.info(f"Starting connector {connector.uri} in background...")
         _start_connector_sync(key, connector)
 
-    _connection_starts.run(key, _start)
+    _connection_pool.submit(_start)
 
 
 def _iter_nodes_by_class(class_uri: str, batch_size: int, kg: SINDITKGConnector):
@@ -596,6 +708,9 @@ def initialize_connections_and_properties(
         kg_connector: The KG connector bound to the caller's workspace,
             required: the nodes are read through it, and the connectors and
             properties built keep it (see ``update_property_node``).
+
+    Each node is read again when its update runs, so a save made meanwhile
+    is not undone by older data.
     """
     require_vault_owner(username)
     # First initialize all connections
@@ -607,29 +722,38 @@ def initialize_connections_and_properties(
             async_start=async_start,
             username=username,
             kg_connector=kg_connector,
+            reload=True,
         )
         if connector is None:
             not_built.add(str(node.uri))
 
     # Then initialize all properties, except those of connections that were
-    # not built now: they wait as orphans of their connection, which was torn
-    # down, and are rebuilt when it is built again. Replacing or detaching a
-    # property never deletes stored data such as an S3 object (BE-17).
+    # not built (and are not registered now): they wait for their connection
+    # and are rebuilt when it is built. Replacing or detaching a property
+    # never deletes stored data such as an S3 object (BE-17).
     for node in _iter_nodes_by_class(
         AbstractAssetProperty.CLASS_URI, batch_size, kg_connector
     ):
         connection = getattr(node, "propertyConnection", None)
         if connection is not None and str(connection.uri) in not_built:
-            logger.info(
-                f"Property {node.uri} not refreshed: its connection was not built"
-            )
-            continue
+            with _registry_lock:
+                waiting = registry_key(kg_connector, connection.uri) not in connections
+                if waiting:
+                    _orphaned_properties[registry_key(kg_connector, node.uri)] = str(
+                        connection.uri
+                    )
+            if waiting:
+                logger.info(
+                    f"Property {node.uri} not refreshed: its connection was not built"
+                )
+                continue
         update_property_node(
             node,
             replace=replace,
             async_start=async_start,
             username=username,
             kg_connector=kg_connector,
+            reload=True,
         )
 
 
@@ -660,6 +784,7 @@ def refresh_connection(
             async_start=async_start,
             username=username,
             kg_connector=kg_connector,
+            reload=True,
         )
 
 
@@ -690,4 +815,5 @@ def refresh_property(
             async_start=async_start,
             username=username,
             kg_connector=kg_connector,
+            reload=True,
         )

@@ -16,6 +16,7 @@ When ``update_value()`` is called by ``AIModelInvoker.notify()``:
 
 from __future__ import annotations
 
+import contextlib
 import json
 from datetime import datetime, timezone
 
@@ -63,10 +64,21 @@ class AIInferencePropertyInvoker(Property):
         Used to load input properties and save the prediction result.
     """
 
+    # Set when the registry replaces or removes this invoker (``retire``):
+    # it then stores no result.
+    retired: bool = False
+
     def __init__(self, uri: str, kg_connector: SINDITKGConnector):
         self.uri = str(uri)
         self.kg_connector = kg_connector
         self.value = None
+
+    def retire(self) -> None:
+        """Store no result from now on; one being stored finishes first (it
+        holds the deployment invoker's ``status_lock``)."""
+        lock = getattr(self.connector, "status_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            self.retired = True
 
     # ------------------------------------------------------------------
     # Property interface
@@ -182,6 +194,13 @@ class AIInferencePropertyInvoker(Property):
 
         # ── 6. Persist result to KG ───────────────────────────────────
         timestamp = datetime.now(tz=timezone.utc)
-        self.value = result
-        self.update_property_value_to_kg(self.uri, result, timestamp)
+        # Not from a replaced or removed invoker (of the deployment or this
+        # property): a late answer of an old endpoint is dropped.
+        lock = getattr(invoker, "status_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            if self.retired or getattr(invoker, "retired", False):
+                logger.debug("AIInferencePropertyInvoker %s: retired", self.uri)
+                return
+            self.value = result
+            self.update_property_value_to_kg(self.uri, result, timestamp)
         logger.debug("AIInferencePropertyInvoker %s: updated propertyValue", self.uri)
