@@ -2348,3 +2348,33 @@ def test_a_failed_reload_before_publishing_creates_no_offer(published, monkeypat
     assert response.status_code == 500
     assert FakeEDC.assets == offers
     assert _listed(api, "alice", api.dataspace_uri) == {PUBLISHED}
+
+
+def test_a_delete_stored_despite_an_error_stops_waiting(published, monkeypatch):
+    """A delete that is stored and then raises leaves the dataspace waiting
+    to be started again; the next load finds it gone, so it stops waiting
+    and the workspace counts as loaded again (before: every request read
+    the workspace's dataspaces again)."""
+    api = published
+    real = SINDITKGConnector.delete_node
+
+    def deleted_then_raised(self, node_uri):
+        real(self, node_uri)
+        raise RuntimeError("read timed out")
+
+    monkeypatch.setattr(SINDITKGConnector, "delete_node", deleted_then_raised)
+    response = api.client.delete(
+        "/dataspace/management",
+        params={"uri": api.dataspace_uri},
+        headers=_auth(api, "alice"),
+    )
+    monkeypatch.undo()
+    assert response.status_code == 500
+    assert api.workspaces["alice"] not in api.loaded
+
+    api.client.get("/dataspace", headers=_auth(api, "alice"))
+
+    assert api.workspaces["alice"] in api.loaded
+    assert not api.setup_dataspace.dataspace_ownership_unknown(api.dataspace_uri)
+    assert not any(k.endswith(f"::{api.dataspace_uri}") for k in api.registry)
+    assert FakeEDC.assets == {}

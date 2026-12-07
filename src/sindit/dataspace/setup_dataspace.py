@@ -622,6 +622,13 @@ def _start_dataspaces(
                 if _connector_key(current_graph, node_uri) not in dataspace_connectors:
                     pending.add(node_uri)
             _unlisted_workspaces.discard(current_graph)
+            # Waiting ones that are not listed (a delete whose outcome was not
+            # known): checked too, so one found gone stops waiting.
+            prefix = f"{current_graph}::"
+            waiting = set(pending) | {
+                key[len(prefix) :] for key in _incomplete if key.startswith(prefix)
+            }
+            uris = uris + sorted(waiting - set(uris))
     if uris is None:
         return None
     not_running = []
@@ -665,8 +672,10 @@ def _start_dataspace_locked(
     try:
         node = kg_connector.get_dataspace_node_by_uri(node_uri)
     except NodeNotFound:
-        return True
+        node = None
     if not isinstance(node, DataspaceManagement):
+        with _lock:
+            _incomplete.discard(key)
         return True
     # The workspace is the graph the node is stored in, whatever the node
     # says: nodes saved before BE-04 may name another user's workspace.
