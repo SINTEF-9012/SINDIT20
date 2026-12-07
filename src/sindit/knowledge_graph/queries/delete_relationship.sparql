@@ -1,0 +1,23 @@
+# Delete a relationship node: its own triples and the triples that refer to
+# it, nothing else of the nodes that refer to it (BE-34). Only while the node
+# has one of the given (relationship) classes.
+DELETE {
+  GRAPH [graph_uri] {
+    ?s ?p ?o .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    VALUES ?class { [class_uris] }
+    [node_uri] a ?class .
+    {
+      BIND([node_uri] AS ?s) .
+      ?s ?p ?o .
+    }
+    UNION
+    {
+      BIND([node_uri] AS ?o) .
+      ?s ?p ?o .
+    }
+  }
+}

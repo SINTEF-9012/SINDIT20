@@ -61,6 +61,7 @@ import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.graph_model import (
+    GRAPH_MODEL,
     SINDITKG,
     AbstractAsset,
     AbstractAssetProperty,
@@ -3504,6 +3505,10 @@ def test_a_relationship_is_deleted_with_the_references_to_it(seeded):
     api = seeded
     graph = api.kg_service.dataset.graph(URIRef(api.workspaces["alice"]))
     graph.add((URIRef(NODE), RDFS.seeAlso, URIRef(RELATIONSHIP)))
+    # Round 1, finding 1: a node naming the relationship as a source lost all
+    # its triples.
+    graph.add((URIRef(NODE), GRAPH_MODEL.relationshipSource, URIRef(RELATIONSHIP)))
+    node_before = _triples(api, "alice", NODE)
 
     response = api.client.delete(
         "/kg/relationship",
@@ -3513,9 +3518,23 @@ def test_a_relationship_is_deleted_with_the_references_to_it(seeded):
 
     assert response.status_code == 200, response.text
     assert not _in_workspace(api, "alice", RELATIONSHIP)
-    assert (URIRef(NODE), RDFS.seeAlso, URIRef(RELATIONSHIP)) not in graph
-    assert _in_workspace(api, "alice", NODE)
+    assert _triples(api, "alice", NODE) == node_before - {
+        (URIRef(NODE), RDFS.seeAlso, URIRef(RELATIONSHIP)),
+        (URIRef(NODE), GRAPH_MODEL.relationshipSource, URIRef(RELATIONSHIP)),
+    }
     assert _in_workspace(api, "bob", RELATIONSHIP)
+
+
+def test_the_relationship_delete_answers_422_for_an_invalid_uri(seeded):
+    api = seeded
+
+    response = api.client.delete(
+        "/kg/relationship",
+        params={"relationship_uri": "not a uri>"},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 422, response.text
 
 
 def test_a_collection_without_properties_is_created(fresh):

@@ -1,4 +1,6 @@
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import numbers
 from typing import Any, ClassVar, List, Union, get_args, get_type_hints
 from uuid import uuid4
 
@@ -50,19 +52,35 @@ def _to_bool(value: Any) -> bool:
             return True
         if text in _FALSE:
             return False
-        raise ValueError("not a boolean")
-    return bool(value)
+    elif isinstance(value, bool) or getattr(value, "dtype", None) == "bool":
+        return bool(value)  # also numpy's bool
+    elif isinstance(value, numbers.Number) and value in (0, 1):
+        return bool(value)
+    # Not truthiness: None (SQL NULL), 2 or a list are no booleans.
+    raise ValueError("not a boolean")
 
 
 def _to_int(value: Any) -> int:
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            value = float(value)
-    if hasattr(value, "is_integer") and not value.is_integer():
-        raise ValueError("not an integer")  # never truncate a fraction
-    return int(value)
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    # Exact decimal arithmetic: no rounding through a binary float, and a
+    # fraction is refused, never truncated.
+    try:
+        number = Decimal(str(value).strip())
+    except InvalidOperation:
+        raise ValueError("not an integer")
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError("not an integer")
+    return int(number)
+
+
+def _to_int32(value: Any) -> int:
+    number = _to_int(value)
+    if not -(2**31) <= number < 2**31:
+        raise ValueError("out of the range of xsd:int")
+    return number
 
 
 def _to_datetime(value: Any) -> datetime:
@@ -71,18 +89,26 @@ def _to_datetime(value: Any) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def _to_datetime_stamp(value: Any) -> datetime:
+    stamp = _to_datetime(value)
+    if stamp.tzinfo is None:
+        raise ValueError("xsd:dateTimeStamp needs a time zone")
+    return stamp
+
+
 # The XSD datatypes values are converted to, by exact URI (BE-56).
-_XSD_TYPES = {
+_XSD_PARSERS = {
     str(XSD.string): str,
-    str(XSD.integer): int,
-    str(XSD.int): int,
+    str(XSD.integer): _to_int,
+    str(XSD.int): _to_int32,
     str(XSD.float): float,
     str(XSD.double): float,
-    str(XSD.boolean): bool,
-    str(XSD.dateTime): datetime,
-    str(XSD.dateTimeStamp): datetime,
+    str(XSD.boolean): _to_bool,
+    str(XSD.dateTime): _to_datetime,
+    str(XSD.dateTimeStamp): _to_datetime_stamp,
 }
-_PARSERS = {
+# And to Python types (the hints of model fields).
+_PYTHON_PARSERS = {
     str: str,
     int: _to_int,
     float: float,
@@ -326,16 +352,33 @@ class RDFModel(BaseModel):
         if isinstance(value, (dict, list, tuple)):
             return value
         if isinstance(value_type_hint, type):
-            target = value_type_hint
+            parse = _PYTHON_PARSERS.get(value_type_hint)
         else:
-            target = _XSD_TYPES.get(str(value_type_hint))
-        parse = _PARSERS.get(target)
+            parse = _XSD_PARSERS.get(str(value_type_hint))
         if parse is None:
             return str(value)
         try:
             return parse(value)
         except (ValueError, TypeError, OverflowError):
             return str(value)
+
+    @staticmethod
+    def typed_literal(value: Any, data_type: Any) -> Any:
+        """``reverse_to_type(value, data_type)``; a value that converted to
+        the XSD datatype ``data_type`` is returned as a literal of exactly
+        that datatype (an xsd:double stays xsd:double, an xsd:dateTime is not
+        written as xsd:dateTimeStamp). Anything else as ``reverse_to_type``
+        returns it."""
+        converted = RDFModel.reverse_to_type(value, data_type)
+        # The parsers of the other types never return text: text is the
+        # fallback of a value that did not convert.
+        if (
+            data_type is None
+            or str(data_type) not in _XSD_PARSERS
+            or isinstance(converted, (str, dict, list, tuple))
+        ):
+            return converted
+        return Literal(converted, datatype=URIRef(str(data_type)))
 
     def _reverse_attr(value: Any, value_type_hint: Any) -> None:
         new_val = value

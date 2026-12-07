@@ -10,6 +10,7 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.api.workspace_writes import one_write_per_workspace
+from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
 
 from sindit.knowledge_graph.relationship_model import (
     RelationshipUnion,
@@ -109,13 +110,16 @@ def delete_relationship(
     workspace answers 404, a node of another class 422 (delete it with
     `DELETE /kg/node`, which also stops its connectors and unpublishes it).
     A relationship has no runtime and is not published, so deleting its
-    triples and the references to it is all there is to clean up.
+    triples and the triples that refer to it is all there is to clean up;
+    the other triples of nodes that refer to it stay.
     """
     try:
         classes = workspace.kg.stored_classes(relationship_uri)
+    except InvalidSparqlValue:
+        raise HTTPException(status_code=422, detail="Invalid relationship URI")
     except Exception as e:
         logger.error(f"Error reading the class of {relationship_uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Could not read the node")
     if not classes:
         raise HTTPException(status_code=404, detail="Relationship not found")
     if any(URIRef(c) not in RelationshipURIClassMapping for c in classes):
@@ -124,7 +128,9 @@ def delete_relationship(
             detail="Not a relationship; delete other nodes with DELETE /kg/node",
         )
     try:
-        result = workspace.kg.delete_node(relationship_uri)
+        result = workspace.kg.delete_relationship(
+            relationship_uri, RelationshipURIClassMapping
+        )
         return {"result": result}
     except Exception as e:
         logger.error(f"Error deleting relationship by URI {relationship_uri}: {e}")

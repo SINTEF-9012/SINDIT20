@@ -17,10 +17,11 @@ import subprocess
 import sys
 import types
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from rdflib import RDFS, XSD, Dataset, URIRef
+from rdflib import RDFS, XSD, Dataset, Literal, URIRef
 
 from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel, URIRefNode
 from sindit.connectors.connector import Property
@@ -93,6 +94,10 @@ class ValueProperty(Property):
         ),
         ('{"a": 1}', dict, {"a": 1}),
         ("12", int, 12),
+        ("9007199254740993.0", XSD.integer, 9007199254740993),
+        (Decimal("12.00"), XSD.integer, 12),
+        (1, XSD.boolean, True),
+        ("2026-12-07T10:00:00", XSD.dateTime, datetime(2026, 12, 7, 10)),
     ],
 )
 def test_values_convert_to_the_exact_data_type(value, data_type, expected):
@@ -108,7 +113,14 @@ def test_values_convert_to_the_exact_data_type(value, data_type, expected):
         # A fraction is not truncated to an integer.
         (2.5, XSD.integer, "2.5"),
         ("2.5", XSD.integer, "2.5"),
+        (Decimal("2.5"), XSD.integer, "2.5"),
         ("maybe", XSD.boolean, "maybe"),
+        # No truthiness: SQL NULL and 2 are no booleans.
+        (None, XSD.boolean, "None"),
+        (2, XSD.boolean, "2"),
+        (2**40, XSD.int, str(2**40)),
+        # A dateTimeStamp needs a time zone.
+        ("2026-12-07T10:00:00", XSD.dateTimeStamp, "2026-12-07T10:00:00"),
         # Other types are not matched by a part of their URI.
         ("12", XSD.nonNegativeInteger, "12"),
         ("12", "http://example.org/types#interval", "12"),
@@ -141,9 +153,13 @@ def _kg_with_property(data_type):
     return service, kg
 
 
-def _stored_values(service):
+def _stored(service, predicate=GRAPH_MODEL.propertyValue):
     graph = service.dataset.graph(URIRef(GRAPH))
-    return [str(o) for o in graph.objects(URIRef(PROPERTY), GRAPH_MODEL.propertyValue)]
+    return list(graph.objects(URIRef(PROPERTY), predicate))
+
+
+def _stored_values(service):
+    return [str(o) for o in _stored(service)]
 
 
 def test_a_model_output_is_stored_with_its_members_converted():
@@ -157,6 +173,49 @@ def test_a_model_output_is_stored_with_its_members_converted():
 
     [stored] = _stored_values(service)
     assert json.loads(stored) == {"ok": False, "scores": [0.1]}
+
+
+def test_dates_in_a_json_value_are_stored_as_iso_text():
+    """Round 1, finding 3: a date member made the write fail, so neither the
+    value nor its time were stored."""
+    service, kg = _kg_with_property(XSD.dateTime)
+
+    ValueProperty(kg).update_property_value_to_kg(
+        PROPERTY, {"at": "2026-12-07T10:00:00Z", "n": Decimal("1.5")}, "2026-12-07"
+    )
+
+    [stored] = _stored_values(service)
+    assert json.loads(stored) == {"at": "2026-12-07T10:00:00+00:00", "n": "1.5"}
+    assert [str(t) for t in _stored(service, GRAPH_MODEL.propertyValueTimestamp)] == [
+        "2026-12-07"
+    ]
+
+
+@pytest.mark.parametrize(
+    "data_type, value, lexical",
+    [
+        (XSD.double, "2.5", "2.5"),
+        (XSD.int, "12", "12"),
+        (XSD.boolean, "False", "false"),
+        (XSD.dateTime, "2026-12-07T10:00:00", "2026-12-07T10:00:00"),
+    ],
+)
+def test_a_value_is_stored_with_its_declared_data_type(data_type, value, lexical):
+    """Round 1, finding 4: an xsd:double was written as xsd:float, an
+    xsd:dateTime as xsd:dateTimeStamp."""
+    service, kg = _kg_with_property(data_type)
+
+    ValueProperty(kg).update_property_value_to_kg(PROPERTY, value, "2026-12-07")
+
+    assert _stored(service) == [Literal(lexical, datatype=data_type)]
+
+
+def test_a_value_that_does_not_convert_is_stored_as_text():
+    service, kg = _kg_with_property(XSD.integer)
+
+    ValueProperty(kg).update_property_value_to_kg(PROPERTY, "2.5", "2026-12-07")
+
+    assert _stored(service) == [Literal("2.5", datatype=XSD.string)]
 
 
 def test_a_list_value_is_stored_as_json():

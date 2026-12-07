@@ -39,6 +39,7 @@ insert_data_query_file = "knowledge_graph/queries/insert_data.sparql"
 insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
 insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
 delete_node_values_query_file = "knowledge_graph/queries/delete_node_values.sparql"
+delete_relationship_query_file = "knowledge_graph/queries/delete_relationship.sparql"
 update_if_matches_query_file = "knowledge_graph/queries/update_if_matches.sparql"
 change_node_values_query_file = "knowledge_graph/queries/change_node_values.sparql"
 set_connection_status_query_file = (
@@ -688,6 +689,22 @@ class SINDITKGConnector:
                 "Failed to delete the node. Reason: " + query_result.content
             )
 
+        return query_result.ok
+
+    def delete_relationship(self, uri: str, class_uris) -> bool:
+        """Delete the relationship ``uri`` (its triples and the triples that
+        refer to it), if it has one of ``class_uris``. Unlike ``delete_node``
+        it leaves the other triples of nodes that refer to it (BE-34)."""
+        query = self._query(
+            delete_relationship_query_file,
+            node_uri=sparql_iri(uri),
+            class_uris=" ".join(sparql_iri(str(c)) for c in sorted(class_uris)),
+        )
+        query_result = self.__kg_service.graph_update(query)
+        if not query_result.ok:
+            raise Exception(
+                "Failed to delete the relationship. Reason: " + query_result.content
+            )
         return query_result.ok
 
     def update_node(
