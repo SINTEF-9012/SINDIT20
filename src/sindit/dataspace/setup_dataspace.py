@@ -20,7 +20,7 @@ from sindit.initialize_vault import (
     resolve_user_secret,
 )
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import logger
 
 # Active dataspace connectors keyed by ``"<workspace_uri>::<node_uri>"``.
@@ -272,7 +272,9 @@ def dataspaces_listing_node(
     published list (``dataspaceAssets``) contains ``node_uri``.
 
     Read before the node is deleted: deleting it also removes it from those
-    lists. A dataspace that cannot be read is left out (logged).
+    lists. Only running dataspaces are read (none, usually, so nothing is
+    read); one that is no longer stored is left out. Any other read failure
+    raises, so the caller can leave the node in place and the lists intact.
     """
     workspace_uri = kg_connector.get_graph_uri()
     with _lock:
@@ -285,8 +287,7 @@ def dataspaces_listing_node(
     for dataspace_uri in running:
         try:
             node = kg_connector.get_dataspace_node_by_uri(dataspace_uri)
-        except Exception as e:  # noqa: BLE001
-            logger.error("Failed to read dataspace %s: %s", dataspace_uri, e)
+        except NodeNotFound:
             continue
         if not isinstance(node, DataspaceManagement):
             continue

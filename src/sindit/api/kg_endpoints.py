@@ -188,7 +188,8 @@ async def delete_node(
     try:
         node = workspace.kg.load_node_by_uri(node_uri)
         # The caller's dataspaces that publish it (BE-14), read before the
-        # delete removes it from their lists.
+        # delete removes it from their lists; if that read fails, nothing is
+        # deleted.
         publishing = (
             dataspaces_listing_node(node_uri, kg_connector=workspace.kg)
             if isinstance(node, (AbstractAsset, AbstractAssetProperty))
