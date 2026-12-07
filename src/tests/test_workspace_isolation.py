@@ -42,6 +42,7 @@ import json
 import secrets
 import sys
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -286,7 +287,9 @@ def unordered_writes(monkeypatch):
     from sindit.api import workspace_writes
 
     monkeypatch.setattr(
-        workspace_writes, "workspace_write_lock", lambda uri: threading.RLock()
+        workspace_writes,
+        "workspace_write_lock",
+        lambda uri: workspace_writes.WorkspaceWriteLock(),
     )
 
 
@@ -2688,7 +2691,8 @@ def test_concurrent_keycloak_logins_each_get_their_own_user(monkeypatch):
 @pytest.fixture
 def held_write(fresh, monkeypatch):
     """Alice's ``POST /kg/node`` held in its first GraphDB update; yields
-    (GraphDB calls since it was held, the client, the pool)."""
+    the GraphDB calls since it was held, the client, a pool for more
+    requests, and ``release`` (which also checks the held write's answer)."""
     api = fresh
     _seed(api)
     entered, release = threading.Event(), threading.Event()
@@ -2708,42 +2712,91 @@ def held_write(fresh, monkeypatch):
 
     monkeypatch.setattr(api.kg_service, "graph_query", recorded_query)
     monkeypatch.setattr(api.kg_service, "graph_update", held_update)
-    with TestClient(api.app) as client, ThreadPoolExecutor(2) as pool:
+    with TestClient(api.app) as client, ThreadPoolExecutor(16) as pool:
         write = pool.submit(
             client.post,
             "/kg/node",
             json={"uri": NODE, "label": "alice's new label"},
             headers=_auth(api, "alice"),
         )
+
+        def released():
+            release.set()
+            response = write.result(timeout=4 * MEET_TIMEOUT)
+            assert response.status_code == 200, response.text
+
         try:
             assert entered.wait(MEET_TIMEOUT)
             calls.clear()
-            yield calls, client, pool
+            yield types.SimpleNamespace(
+                calls=calls, client=client, pool=pool, release=released
+            )
         finally:
-            release.set()
-        response = write.result(timeout=4 * MEET_TIMEOUT)
-        assert response.status_code == 200, response.text
+            if not release.is_set():
+                released()
 
 
 def test_writes_in_one_workspace_run_one_at_a_time(held_write, fresh):
     """A delete of the node Alice is saving waits until the save has ended,
     so the node ends deleted, not half saved."""
-    calls, client, pool = held_write
-    delete = pool.submit(
-        client.delete,
+    held = held_write
+    delete = held.pool.submit(
+        held.client.delete,
         "/kg/node",
         params={"node_uri": NODE},
         headers=_auth(fresh, "alice"),
     )
     with pytest.raises(TimeoutError):
         delete.result(timeout=0.5)
-    assert calls == []
+    assert held.calls == []
+
+    held.release()
+    assert delete.result(timeout=MEET_TIMEOUT).status_code == 200
+    with pytest.raises(kg_connector_module.NodeNotFound):
+        _in_graph(fresh, "alice").load_node_by_uri(NODE)
+
+
+def test_writes_waiting_for_a_workspace_hold_no_worker_thread(held_write, fresh):
+    """Alice's writes queued behind her held one wait on the event loop:
+    Bob's read still gets a worker thread, with only four in the pool."""
+    import anyio
+
+    held = held_write
+
+    def four_threads():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 4
+
+    held.client.portal.call(four_threads)
+    waiting = [
+        held.pool.submit(
+            held.client.post,
+            "/kg/node",
+            json={"uri": NODE, "label": f"alice's label {n}"},
+            headers=_auth(fresh, "alice"),
+        )
+        for n in range(6)
+    ]
+    time.sleep(0.5)  # they reach the lock
+
+    read = held.pool.submit(
+        held.client.get,
+        "/kg/node",
+        params={"node_uri": NODE},
+        headers=_auth(fresh, "bob"),
+    )
+    try:
+        assert read.result(timeout=MEET_TIMEOUT).status_code == 200
+        assert not any(write.done() for write in waiting)
+    finally:
+        held.release()
+    for write in waiting:
+        assert write.result(timeout=MEET_TIMEOUT).status_code == 200
 
 
 def test_a_write_in_another_workspace_is_not_held(held_write, fresh):
-    calls, client, pool = held_write
-    delete = pool.submit(
-        client.delete,
+    held = held_write
+    delete = held.pool.submit(
+        held.client.delete,
         "/kg/node",
         params={"node_uri": NODE},
         headers=_auth(fresh, "bob"),
@@ -2786,3 +2839,26 @@ def test_every_write_route_holds_its_workspace_lock(api):
         for method in route.methods
     }
     assert locked == WRITE_ROUTES
+
+
+@pytest.mark.parametrize("handed_over", [False, True])
+def test_a_writer_that_stops_waiting_does_not_keep_the_lock(handed_over):
+    """A request cancelled while it waits (the client went away), also
+    when the lock was being handed to it, leaves the lock free."""
+    from sindit.api.workspace_writes import WorkspaceWriteLock
+
+    async def run():
+        lock = WorkspaceWriteLock()
+        await lock.acquire()
+        waiter = asyncio.ensure_future(lock.acquire())
+        await asyncio.sleep(0)
+        if handed_over:
+            lock.release()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        if not handed_over:
+            lock.release()
+        await asyncio.wait_for(lock.acquire(), timeout=1)
+
+    asyncio.run(run())
