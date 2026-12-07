@@ -707,15 +707,19 @@ def test_without_an_order_column_one_row_is_read_and_a_warning_logged(order_by, 
 
 class FakeKG:
     """Records the connection status writes; a connector writes nothing
-    else about its connection."""
+    else about its connection. Calls numbered in ``failing`` raise, as a
+    GraphDB error would."""
 
-    def __init__(self):
+    def __init__(self, failing=()):
         self.statuses = []
-        self.changed = threading.Event()
+        self.calls = 0
+        self.failing = set(failing)
 
     def set_connection_status(self, uri, is_connected):
+        self.calls += 1
+        if self.calls in self.failing:
+            raise ConnectionError("GraphDB is not available")
         self.statuses.append(is_connected)
-        self.changed.set()
 
     def save_node(self, *args, **kwargs):
         raise AssertionError("a connector saved a whole node")
@@ -745,56 +749,68 @@ def _connects(monkeypatch, *answers):
     return calls
 
 
-def _no_polling(monkeypatch):
-    monkeypatch.setattr(
-        PostgreSQLConnector, "update_property", lambda self, *args: None
-    )
+# The driver's message can name the database account and hosts.
+REFUSED = psycopg2.OperationalError('password authentication failed for user "u-4711"')
 
 
-def test_a_lost_postgresql_connection_is_reported_and_reconnected(monkeypatch):
-    """BE-51: the poll loop finds the lost connection, stores the
-    connection as not connected, connects again and stores it as connected;
-    only the status is written."""
-    first, second = FakeDatabase(), FakeDatabase()
-    refused = psycopg2.OperationalError("connection refused")
-    calls = _connects(monkeypatch, first, refused, second)
-    _no_polling(monkeypatch)
-    kg = FakeKG()
-    connector = PostgreSQLConnector(dbname="factory", kg_connector=kg)
-    connector.start()
-    assert kg.statuses == [True] and connector.is_connected
-    assert calls[0]["connect_timeout"] == connector.connect_timeout
-
-    first.drop()
-    running = threading.Event()
-    assert connector._ensure_connection(running) is False
-    assert kg.statuses == [True, False] and not connector.is_connected
-    assert connector.connection is None
-
-    assert connector._ensure_connection(running) is True
-    assert kg.statuses == [True, False, True] and connector.is_connected
-    assert connector.connection is second
-    # A working connection is checked, not replaced or reported again.
-    assert connector._ensure_connection(running) is True
-    assert kg.statuses == [True, False, True] and len(calls) == 3
-
-
-def test_the_poll_loop_reconnects_and_polls_the_new_connection(monkeypatch):
-    first, second = FakeDatabase(), FakeDatabase(rows=((23.0,),))
-    _connects(monkeypatch, first, psycopg2.OperationalError("refused"), second)
-    kg = FakeKG()
+def _polling(kg, interval=0.01):
+    """A PostgreSQL connector polling a property every ``interval``
+    seconds, retrying a lost connection as often."""
     connector = PostgreSQLConnector(
-        dbname="factory", kg_connector=kg, update_interval=0.01
+        dbname="factory", kg_connector=kg, update_interval=interval
     )
-    connector.reconnect_delay = 0.01
+    connector.reconnect_delay = interval
     prop = _build("postgresql", _identifiers())
     prop.update_property_value_to_kg = lambda *args: None
     connector.attach(prop)
+    return connector, prop
+
+
+@pytest.mark.parametrize("lost", ["closed", "probe fails"])
+def test_a_lost_postgresql_connection_is_reported_and_reconnected(
+    lost, monkeypatch, caplog
+):
+    """BE-51: the polling thread finds the lost connection (closed, or open
+    but not answering, round 1 finding 6), stores the connection as not
+    connected, connects again and stores it as connected, and polls the new
+    connection; only the status is written, and the driver's error text is
+    not logged (round 1 finding 5)."""
+    first, second = FakeDatabase(), FakeDatabase(rows=((23.0,),))
+    calls = _connects(monkeypatch, first, REFUSED, second)
+    kg = FakeKG()
+    connector, prop = _polling(kg)
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        connector.start()
+        try:
+            _until(lambda: prop.value == 21.5)
+            assert kg.statuses == [True] and connector.is_connected
+            if lost == "closed":
+                first.drop()
+            else:
+                first.failure = psycopg2.OperationalError("no backend")
+            _until(lambda: prop.value == 23.0)
+            assert connector.connection is second and connector.is_connected
+        finally:
+            connector.stop(no_update_connection_status=True)
+    assert kg.statuses == [True, False, True]
+    assert first.closed and len(calls) == 3
+    assert calls[0]["connect_timeout"] == connector.connect_timeout
+    assert "u-4711" not in caplog.text and "OperationalError" in caplog.text
+
+
+def test_a_failed_status_write_is_tried_again_and_polling_goes_on(monkeypatch):
+    """Round 1 finding 2: a GraphDB error while storing the status neither
+    ends the polling thread nor loses the status."""
+    first, second = FakeDatabase(), FakeDatabase(rows=((23.0,),))
+    _connects(monkeypatch, first, REFUSED, second)
+    kg = FakeKG(failing={2})  # the write of the lost connection
+    connector, prop = _polling(kg)
     connector.start()
     try:
         _until(lambda: prop.value == 21.5)
         first.drop()
         _until(lambda: prop.value == 23.0)
+        assert connector.thread.is_alive()
     finally:
         connector.stop(no_update_connection_status=True)
     assert kg.statuses == [True, False, True]
@@ -803,7 +819,7 @@ def test_the_poll_loop_reconnects_and_polls_the_new_connection(monkeypatch):
 def test_reconnection_attempts_back_off(monkeypatch):
     """While the server cannot be reached, the attempts are spaced from
     ``reconnect_delay`` seconds, doubled each time up to the maximum."""
-    _connects(monkeypatch, psycopg2.OperationalError("refused"))
+    calls = _connects(monkeypatch, REFUSED)
     connector = PostgreSQLConnector(dbname="factory")
     waits = []
 
@@ -814,18 +830,95 @@ def test_reconnection_attempts_back_off(monkeypatch):
         def wait(self, timeout):
             waits.append(timeout)
 
+    # Started without a connection: the start has just tried.
     connector.update_property(Stop())
     assert waits == [5, 10, 20, 40, 80, 160, 300, 300, 300]
+    assert len(calls) == 8
 
 
-def test_a_failed_postgresql_start_writes_only_the_status(monkeypatch):
+def test_a_failed_postgresql_start_writes_only_the_status_and_retries(
+    monkeypatch,
+):
     """Follow-up from B2.1b: a connection that cannot connect is stored as
-    not connected, and nothing else of the node is written."""
-    _connects(monkeypatch, psycopg2.OperationalError("refused"))
+    not connected, and nothing else of the node is written. The polling
+    thread keeps trying (round 1 finding 3: a refresh restarting the
+    connector during an outage does not end the retries)."""
+    calls = _connects(monkeypatch, REFUSED, REFUSED, FakeDatabase())
     kg = FakeKG()
-    connector = PostgreSQLConnector(dbname="factory", kg_connector=kg)
+    connector, prop = _polling(kg)
     connector.start()
-    assert kg.statuses == [False] and connector.thread is None
+    try:
+        assert kg.statuses == [False] and not connector.is_connected
+        # A refresh during the outage restarts it, as setup_connectors does.
+        connector.stop(no_update_connection_status=True)
+        connector.start()
+        _until(lambda: prop.value == 21.5)
+    finally:
+        connector.stop(no_update_connection_status=True)
+    # Each start stores what it found.
+    assert kg.statuses == [False, False, True] and len(calls) == 3
+
+
+def test_starting_a_running_connector_again_does_nothing(monkeypatch):
+    """Round 1 finding 4: a second start keeps the running polling thread,
+    which the next stop ends."""
+    calls = _connects(monkeypatch, FakeDatabase())
+    connector = PostgreSQLConnector(dbname="factory", update_interval=30)
+    connector.start()
+    thread = connector.thread
+    connector.start()
+    assert connector.thread is thread and len(calls) == 1
+    connector.stop()
+    thread.join(2)
+    assert not thread.is_alive()
+
+
+class BlockingDatabase(FakeDatabase):
+    """A server that stops answering in the middle of a query: the query and
+    ``close`` wait until ``release`` is set, as psycopg2's close waits for a
+    query running on the connection."""
+
+    def __init__(self):
+        super().__init__()
+        self.reading = threading.Event()
+        self.release = threading.Event()
+
+    def cursor(self):
+        cursor = FakeCursor(self)
+        execute = cursor.execute
+
+        def blocking_execute(query, params=None):
+            if query not in CONTROL and query != "SELECT 1":
+                self.reading.set()
+                self.release.wait(5)
+            execute(query, params)
+
+        cursor.execute = blocking_execute
+        return cursor
+
+    def close(self):
+        self.release.wait(5)
+        super().close()
+
+
+def test_stop_does_not_wait_for_a_blocked_database(monkeypatch):
+    """Round 1 finding 1: stop() returns within ``stop_timeout`` also when
+    the driver is blocked in a query; the polling thread closes its
+    connection when the query ends."""
+    db = BlockingDatabase()
+    _connects(monkeypatch, db)
+    connector, _ = _polling(FakeKG())
+    connector.stop_timeout = 0.1
+    connector.start()
+    assert db.reading.wait(5)
+    thread = connector.thread
+    begin = time.monotonic()
+    connector.stop(no_update_connection_status=True)
+    assert time.monotonic() - begin < 1
+    assert not db.closed and thread.is_alive()
+    db.release.set()
+    thread.join(5)
+    assert not thread.is_alive() and db.closed
 
 
 def _influxdb_client(monkeypatch, reachable=True):

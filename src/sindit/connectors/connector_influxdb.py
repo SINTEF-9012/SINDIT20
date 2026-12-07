@@ -152,6 +152,10 @@ class InfluxDBConnector(Connector):
             https://github.com/influxdata/influxdb-client-python/blob/master/influxdb_client/client/influxdb_client.py
 
         """
+        thread = self.thread
+        if thread is not None and thread.is_alive() and not self._stop_event.is_set():
+            # Running: a second polling thread would outlive ``stop``.
+            return
         if self.__token is not None:
             client = InfluxDBClient(
                 url=f"{self.host}:{self.port}",

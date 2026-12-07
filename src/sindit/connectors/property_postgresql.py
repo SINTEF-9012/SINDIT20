@@ -125,8 +125,9 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
             table = property_identifiers.get("table")
             field = property_identifiers.get("field")
             conditions = property_identifiers.get("conditions")
-            # An empty orderBy counts as none.
-            order_by = property_identifiers.get("orderBy") or None
+            order_by = property_identifiers.get("orderBy")
+            if order_by == "":
+                order_by = None  # an empty orderBy counts as none
 
             if table is None or field is None:
                 # The canvas sends only a query (X-02). Nodes with table and
