@@ -62,7 +62,8 @@ class FakeClient:
 
 class FakeKG:
     """Stores streaming property nodes by URI, and connection statuses. Nodes
-    are copied in and out, so only ``save_node`` changes what is stored."""
+    are copied in and out, so only ``save_node`` and ``update_node_values``
+    change what is stored."""
 
     def __init__(self):
         self.nodes = {}
@@ -74,6 +75,13 @@ class FakeKG:
 
     def save_node(self, node, **kwargs):
         self.nodes[str(node.uri)] = node.model_copy(deep=True)
+
+    def update_node_values(self, node, keys):
+        stored = self.nodes.get(str(node.uri))
+        if stored is not None:
+            for key in keys:
+                setattr(stored, key, getattr(node, key))
+        return True
 
     def set_connection_status(self, uri, is_connected):
         self.statuses.append(is_connected)

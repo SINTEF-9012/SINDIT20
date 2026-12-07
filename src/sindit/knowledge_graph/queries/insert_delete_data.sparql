@@ -1,14 +1,9 @@
-DELETE DATA {
-  GRAPH [graph_uri] {
-    [delete_data]
-  }
-};
+[delete_values]
 
-[delete_blank_objects]
-
-# Insert only if the node still has its class: if it was deleted after its
-# class was looked up, the update must not recreate it. One solution at most,
-# so blank nodes in the data are created once.
+# Insert only if the node still has its class: if it was deleted, or replaced
+# by a node of another class, after its class was looked up, the update must
+# not write to it (nor does the delete above). One solution at most, so blank
+# nodes in the data are created once.
 INSERT {
   GRAPH [graph_uri] {
     [insert_data]

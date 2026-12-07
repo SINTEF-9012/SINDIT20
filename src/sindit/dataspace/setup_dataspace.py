@@ -234,12 +234,15 @@ def _build_connector_from_node(
 
 
 def _mark_inactive(node_uri: str, workspace_kg: SINDITKGConnector) -> None:
-    """Persist ``isActive = False`` on the dataspace node in its workspace."""
+    """Persist ``isActive = False`` on the dataspace node in its workspace:
+    only that value, so nothing else of the node is put back (BE-23)."""
     try:
-        stored = workspace_kg.get_dataspace_node_by_uri(node_uri)
-        if isinstance(stored, DataspaceManagement):
-            stored.isActive = False
-            workspace_kg.save_node(stored)
+        workspace_kg.set_node_flag(
+            node_uri,
+            DataspaceManagement.CLASS_URI,
+            DataspaceManagement.mapping["isActive"],
+            False,
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning("Failed to mark dataspace %s inactive: %s", node_uri, e)
 

@@ -196,7 +196,11 @@ class Property(ABC):
                 node.propertyValueTimestamp = timestamp
 
                 try:
-                    self.kg_connector.save_node(node)
+                    # Only these two fields: other fields are as stored when
+                    # the update runs, not as loaded above (BE-23).
+                    self.kg_connector.update_node_values(
+                        node, ["propertyValue", "propertyValueTimestamp"]
+                    )
                     logger.debug(
                         f"Property {uri} saved to KG with value type: {type(value)}"
                     )

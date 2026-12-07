@@ -452,7 +452,8 @@ def unpublish_nodes_from_dataspace(
                 for item in (ds_node.dataspaceAssets or [])
                 if str(getattr(item, "uri", item)) not in remove_set
             ]
-            ws.kg.save_node(ds_node)
+            # Only the list: a status written meanwhile is kept (BE-23).
+            ws.kg.update_node_values(ds_node, ["dataspaceAssets"])
 
             _key = _connector_key(ws.uri, str(ds_node.uri))
             connector = dataspace_connectors.get(_key)
@@ -733,7 +734,8 @@ def _list_published(ws: RequestWorkspace, ds_node, published, connector):
         return
     ds_node.dataspaceAssets = listed + [URIRefNode(uri=u) for u in added]
     try:
-        ws.kg.save_node(ds_node)
+        # Only the list: a status written meanwhile is kept (BE-23).
+        ws.kg.update_node_values(ds_node, ["dataspaceAssets"])
     except Exception as e:
         try:
             stored = ws.kg.get_dataspace_node_by_uri(dataspace_uri)

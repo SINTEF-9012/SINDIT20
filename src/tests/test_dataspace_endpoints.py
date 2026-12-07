@@ -2037,14 +2037,14 @@ def test_a_publish_that_cannot_be_listed_is_withdrawn(published, monkeypatch):
     be added to the list is withdrawn again."""
     api = published
     offers = dict(FakeEDC.assets)
-    real = SINDITKGConnector.save_node
+    real = SINDITKGConnector.update_node_values
 
-    def save_node(self, node, *args, **kwargs):
+    def update_node_values(self, node, *args, **kwargs):
         if isinstance(node, DataspaceManagement):
             raise RuntimeError("knowledge graph unavailable")
         return real(self, node, *args, **kwargs)
 
-    monkeypatch.setattr(SINDITKGConnector, "save_node", save_node)
+    monkeypatch.setattr(SINDITKGConnector, "update_node_values", update_node_values)
     response = api.client.post(
         "/dataspace/publish",
         params={"uri": api.dataspace_uri},
@@ -2206,11 +2206,29 @@ def test_publish_through_a_rebuilt_connector_keeps_its_status(published):
     assert _listed(api, "alice", api.dataspace_uri) == {PUBLISHED, UNPUBLISHED}
 
 
+def test_marking_a_dataspace_inactive_keeps_its_published_list(published, monkeypatch):
+    """BE-23: before, the node it had read was saved back whole, so a node
+    published after that read was dropped from the list."""
+    api = published
+    kg = _in_graph(api, api.workspaces["alice"])
+    stale = kg.get_dataspace_node_by_uri(api.dataspace_uri)
+    _publish_response(api, "alice", api.dataspace_uri, [UNPUBLISHED])
+    monkeypatch.setattr(
+        SINDITKGConnector, "get_dataspace_node_by_uri", lambda *a, **k: stale
+    )
+
+    api.setup_dataspace._mark_inactive(api.dataspace_uri, kg)
+    monkeypatch.undo()
+
+    assert _stored_dataspace(api, "alice", api.dataspace_uri).isActive is False
+    assert _listed(api, "alice", api.dataspace_uri) == {PUBLISHED, UNPUBLISHED}
+
+
 def test_a_list_saved_despite_an_error_keeps_its_offers(published, monkeypatch):
     """A save that is stored and then raises (a timeout after the commit,
     say) is read back: the node is listed, so its offer stays."""
     api = published
-    real = SINDITKGConnector.save_node
+    real = SINDITKGConnector.update_node_values
 
     def saved_then_raised(self, node, *args, **kwargs):
         result = real(self, node, *args, **kwargs)
@@ -2218,7 +2236,7 @@ def test_a_list_saved_despite_an_error_keeps_its_offers(published, monkeypatch):
             raise RuntimeError("read timed out")
         return result
 
-    monkeypatch.setattr(SINDITKGConnector, "save_node", saved_then_raised)
+    monkeypatch.setattr(SINDITKGConnector, "update_node_values", saved_then_raised)
 
     result = _publish_response(api, "alice", api.dataspace_uri, [UNPUBLISHED])
 
@@ -2235,7 +2253,7 @@ def test_a_list_of_unknown_state_is_synced_again(published, monkeypatch):
     failing = []
     real_get = SINDITKGConnector.get_dataspace_node_by_uri
 
-    def save_node(self, node, *args, **kwargs):
+    def update_node_values(self, node, *args, **kwargs):
         failing.append(True)
         raise RuntimeError("knowledge graph unavailable")
 
@@ -2244,7 +2262,7 @@ def test_a_list_of_unknown_state_is_synced_again(published, monkeypatch):
             raise RuntimeError("knowledge graph unavailable")
         return real_get(self, *args, **kwargs)
 
-    monkeypatch.setattr(SINDITKGConnector, "save_node", save_node)
+    monkeypatch.setattr(SINDITKGConnector, "update_node_values", update_node_values)
     monkeypatch.setattr(
         SINDITKGConnector, "get_dataspace_node_by_uri", get_dataspace_node_by_uri
     )
