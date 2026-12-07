@@ -72,6 +72,13 @@ def _read_query(query_file: str) -> str:
         return f.read()
 
 
+class NodeNotFound(ValueError):
+    """The node to load is not stored in the workspace graph. A
+    ``ValueError`` with the loader's earlier message, so callers that catch
+    that keep working; ``load_node_by_uri`` raised a plain ``ValueError``
+    for this before, as it still does for a node whose class is unknown."""
+
+
 class NoWorkspaceGraph(RuntimeError):
     """A workspace query was sent through the root KG connector, which has no
     workspace graph (BE-01, decision 26). The caller must use the connector
@@ -283,6 +290,14 @@ class SINDITKGConnector:
         query_result = self.__kg_service.graph_query(query, "application/x-trig")
         full_graph = Graph()
         full_graph.parse(data=query_result, format="trig")
+        if node_class is None and (URIRef(node_uri), None, None) not in full_graph:
+            raise NodeNotFound(
+                "Cannot determine node_class from class_uri "
+                "or node_uri. "
+                "Either the class_uri is not defined in the model "
+                "or the node does not exist "
+                "in the knowledge graph"
+            )
 
         # Deserialize the complete graph
         ret = RDFModel.deserialize(
@@ -855,19 +870,32 @@ class SINDITKGConnector:
         One SPARQL update: no other value of the node is read or written, and
         nothing is written unless the connection is stored in this graph when
         the update runs."""
+        return self.set_node_flag(
+            connection_uri,
+            Connection.CLASS_URI,
+            Connection.mapping["isConnected"],
+            is_connected,
+        )
+
+    def set_node_flag(self, node_uri: str, class_uri, predicate, value: bool):
+        """Set the boolean ``predicate`` of node ``node_uri`` of class
+        ``class_uri`` in this graph (such as a connection's ``isConnected``
+        or a deployment's ``isActive``), replacing every stored value.
+
+        One SPARQL update: no other value of the node is read or written, and
+        nothing is written unless the node is stored in this graph with that
+        class when the update runs."""
         query = self._query(
             set_connection_status_query_file,
-            node_uri=sparql_iri(str(connection_uri)),
-            status_predicate=sparql_iri(str(Connection.mapping["isConnected"])),
-            status=sparql_term(Literal(bool(is_connected))),
+            node_uri=sparql_iri(str(node_uri)),
+            status_predicate=sparql_iri(str(predicate)),
+            status=sparql_term(Literal(bool(value))),
             rdf_type=sparql_iri(str(RDF.type)),
-            connection_class=sparql_iri(str(Connection.CLASS_URI)),
+            node_class=sparql_iri(str(class_uri)),
         )
         result = self.__kg_service.graph_update(query)
         if not result.ok:
-            raise Exception(
-                f"Failed to set the connection status. Reason: {result.content}"
-            )
+            raise Exception(f"Failed to set the node status. Reason: {result.content}")
         return True
 
     def save_node(

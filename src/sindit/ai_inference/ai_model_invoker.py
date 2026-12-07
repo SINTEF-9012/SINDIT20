@@ -41,6 +41,7 @@ import threading
 import requests
 
 from sindit.connectors.connector import Connector
+from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
 
@@ -252,14 +253,25 @@ class AIModelInvoker(Connector):
         self._persist_is_active(is_connected)
 
     def _persist_is_active(self, is_active: bool) -> None:
-        self.is_connected = is_active
-        if self.kg_connector is None:
-            return
+        """Only ``isActive``, in one update that writes nothing if the
+        deployment is not stored; a retired invoker (replaced or removed)
+        writes nothing (checked under ``status_lock``)."""
+        with self.status_lock:
+            if self.retired:
+                return
+            self.is_connected = is_active
+            if self.kg_connector is None:
+                return
+            self._set_active(is_active)
+
+    def _set_active(self, is_active: bool) -> None:
         try:
-            node = self.kg_connector.load_node_by_uri(self.uri)
-            if node is not None:
-                node.isActive = is_active
-                self.kg_connector.save_node(node)
+            self.kg_connector.set_node_flag(
+                self.uri,
+                AIModelDeployment.CLASS_URI,
+                AIModelDeployment.mapping["isActive"],
+                is_active,
+            )
         except Exception as exc:
             logger.warning(
                 "AIModelInvoker %s: could not persist isActive=%s: %s",

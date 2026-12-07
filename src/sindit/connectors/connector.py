@@ -13,10 +13,26 @@ class Connector:
     uri: str = None
     kg_connector: SINDITKGConnector = None
     is_connected: bool = False
+    # Set when the runtime registry replaces or removes this connector
+    # (``retire``): it then writes no status.
+    retired: bool = False
+    status_lock = None
 
     def __init__(self):
         self._observers = {}
         self.observers_lock = threading.Lock()
+        # Held while a status is written and while the connector is retired,
+        # so no write of a retired connector lands after ``retire`` returns.
+        self.status_lock = threading.Lock()
+        # Held while the connector starts (setup_connectors): one start at a
+        # time.
+        self.start_lock = threading.Lock()
+
+    def retire(self) -> None:
+        """Mark this connector as replaced or removed: it writes no status
+        from now on; a status write in progress finishes first."""
+        with self.status_lock:
+            self.retired = True
 
     def attach(self, property: Property) -> None:
         """
@@ -45,7 +61,12 @@ class Connector:
 
         self.observers_lock.acquire()
         try:
-            if self._observers is not None and property.uri in self._observers:
+            # Only this object: a replacement attached under the same URI
+            # stays.
+            if (
+                self._observers is not None
+                and self._observers.get(property.uri) is property
+            ):
                 # Call cleanup on the property before detaching
                 property.cleanup()
                 del self._observers[property.uri]
@@ -92,17 +113,17 @@ class Connector:
 
     def update_connection_status(self, is_connected: bool) -> None:
         """
-        Update the connection status of the connector in the knowledge graph.
+        Update the connection status of the connector in the knowledge graph:
+        only ``isConnected``, in one update that writes nothing if the
+        connection is not stored (deleted). A retired connector (replaced or
+        removed) writes nothing.
         """
-        node = None
-        try:
-            node = self.kg_connector.load_node_by_uri(self.uri)
-        except Exception:
-            pass
-        if node is not None:
-            node.isConnected = is_connected
+        with self.status_lock:
+            if self.retired:
+                return
             self.is_connected = is_connected
-            self.kg_connector.save_node(node)
+            if self.kg_connector is not None:
+                self.kg_connector.set_connection_status(self.uri, is_connected)
 
 
 class Property(ABC):

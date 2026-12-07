@@ -9,6 +9,10 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.initialize_kg_connectors import sindit_kg_connector
+from sindit.ai_inference.setup_ai_inference import (
+    remove_deployment_invoker,
+    remove_inference_property_node,
+)
 from sindit.connectors.setup_connectors import (
     remove_connection_node,
     remove_property_node,
@@ -186,10 +190,16 @@ async def delete_node(
         result = workspace.kg.delete_node(node_uri)
 
         if result and node is not None:
+            # Only the runtimes of the caller's workspace (BE-12); AI invokers
+            # stop with their node (BE-39).
             if isinstance(node, Connection):
-                remove_connection_node(node)
+                remove_connection_node(node, kg_connector=workspace.kg)
+            elif isinstance(node, AIInferenceProperty):
+                remove_inference_property_node(node_uri, kg_connector=workspace.kg)
             elif isinstance(node, AbstractAssetProperty):
-                remove_property_node(node)
+                remove_property_node(node, kg_connector=workspace.kg)
+            elif isinstance(node, AIModelDeployment):
+                remove_deployment_invoker(node_uri, kg_connector=workspace.kg)
 
             # Best-effort unpublish from any active dataspace.
             if isinstance(node, (AbstractAsset, AbstractAssetProperty)):
