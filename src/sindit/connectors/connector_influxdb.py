@@ -344,10 +344,15 @@ class InfluxDBConnector(Connector):
 
 
 class InfluxDBConnectorBuilder(ObjectBuilder):
-    def build(self, host, port, token, uri, kg_connector, **kwargs):
+    def build(self, host, port, token, uri, kg_connector, configuration=None, **kwargs):
+        # The organization of properties that name none (BE-48).
+        org = None
+        if isinstance(configuration, dict):
+            org = configuration.get("org")
         connector = InfluxDBConnector(
             host=host,
             port=port,
+            org=org,
             token=token,
             uri=uri,
             kg_connector=kg_connector,

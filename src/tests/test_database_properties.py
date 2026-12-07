@@ -1,0 +1,533 @@
+"""Database properties created from the canvas work (B3.7a).
+
+- X-02: a PostgreSQL ``DatabaseProperty`` with only a ``query`` (what the
+  canvas sends, no ``propertyIdentifiers``) is built and polled;
+- BE-48: an InfluxDB ``TimeseriesProperty`` with some of its four selectors
+  left out is built;
+- BE-49: a property update failing in the background is logged at ERROR.
+
+No database: psycopg2's ``connect`` and the InfluxDB client are fakes. The
+route tests reuse the in-memory API of test_workspace_isolation.py.
+"""
+
+import logging
+import re
+import types
+
+import pandas as pd
+import pytest
+
+import sindit.connectors.connector_influxdb as connector_influxdb
+import sindit.connectors.connector_postgresql as connector_postgresql
+import tests.test_workspace_isolation as isolation
+from sindit.connectors.connector_factory import connector_factory, property_factory
+from sindit.connectors.connector_influxdb import InfluxDBConnector
+from sindit.connectors.connector_postgresql import (
+    PostgreSQLConnector,
+    check_read_query,
+)
+from sindit.connectors.property_influxdb import InfluxDBProperty
+from sindit.connectors.property_postgresql import PostgreSQLProperty
+from sindit.knowledge_graph.graph_model import DatabaseProperty, TimeseriesProperty
+
+# The in-memory API of test_workspace_isolation.py (module-scoped there too).
+api = isolation.api
+fresh = isolation.fresh
+_auth, _key, _node = isolation._auth, isolation._key, isolation._node
+
+EX = "http://example.org/b3-7a#"
+CONNECTION = EX + "postgresql-connection"
+PROPERTY = EX + "temperature"
+QUERY = "SELECT temperature FROM readings ORDER BY ts DESC LIMIT 1"
+# What the connector sends before and after a query.
+BEFORE = ["BEGIN READ ONLY"]
+AFTER = ["ROLLBACK", "DISCARD ALL"]
+CONTROL = (*BEFORE, *AFTER)
+
+
+class FakeCursor:
+    """A psycopg2 cursor: the database's query answers with its columns and
+    rows (``columns`` None: no result set, as a command); control statements
+    answer nothing."""
+
+    def __init__(self, db):
+        self.db = db
+        self.description = None
+
+    def execute(self, query, params=None):
+        self.db.executed.append(query if params is None else (query, params))
+        if query in CONTROL or self.db.columns is None:
+            self.description = None
+            return
+        if self.db.failure is not None:
+            raise self.db.failure
+        self.description = [(name,) for name in self.db.columns]
+        self._rows = list(self.db.rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return self._rows
+
+    def fetchmany(self, size):
+        return self._rows[:size]
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class FakeDatabase:
+    """Stands in for a psycopg2 connection."""
+
+    def __init__(self, columns=("temperature",), rows=((21.5,),), failure=None):
+        self.columns = columns
+        self.rows = rows
+        self.failure = failure
+        self.executed = []
+        self.standard_conforming_strings = "on"
+
+    def get_parameter_status(self, name):
+        assert name == "standard_conforming_strings"
+        return self.standard_conforming_strings
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def close(self):
+        pass
+
+
+def _database_property(**fields):
+    return DatabaseProperty(
+        uri=PROPERTY,
+        label="Temperature",
+        propertyConnection={"uri": CONNECTION},
+        **fields,
+    )
+
+
+def _build(kind, node):
+    return property_factory.create(key=kind, uri=node.uri, kg_connector=None, node=node)
+
+
+def _polled(prop, connector):
+    connector.attach(prop)
+    connector.notify()
+    return prop.value
+
+
+def _postgresql(db):
+    connector = PostgreSQLConnector(dbname="factory")
+    connector.connection = db
+    return connector
+
+
+# X-02
+
+
+@pytest.fixture
+def database(fresh, monkeypatch):
+    """psycopg2 connects to a fake database; the connector's polling thread
+    does nothing (the tests poll with ``notify``)."""
+    db = FakeDatabase()
+    monkeypatch.setattr(connector_postgresql.psycopg2, "connect", lambda **kwargs: db)
+    monkeypatch.setattr(PostgreSQLConnector, "update_property", lambda self: None)
+    return types.SimpleNamespace(api=fresh, db=db)
+
+
+def _post_connection(api):
+    response = api.client.post(
+        "/kg/connection",
+        json={
+            "uri": CONNECTION,
+            "type": "postgresql",
+            "host": "db.invalid",
+            "port": 5432,
+            "configuration": {"dbname": "factory"},
+        },
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+    return api.connectors.connections[_key(api, "alice", CONNECTION)]
+
+
+def _post_query_property(api):
+    """The canvas's payload: a query and no propertyIdentifiers."""
+    response = api.client.post(
+        "/kg/database_property",
+        json={
+            "uri": PROPERTY,
+            "label": "Temperature",
+            "propertyConnection": {"uri": CONNECTION},
+            "query": QUERY,
+        },
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+
+
+def test_a_postgresql_property_with_only_a_query_is_created_and_polled(database):
+    api, db = database.api, database.db
+    connector = _post_connection(api)
+
+    _post_query_property(api)
+
+    prop = api.connectors.properties.get(_key(api, "alice", PROPERTY))
+    assert isinstance(prop, PostgreSQLProperty)
+    assert prop.connector is connector
+    connector.notify()
+    assert db.executed == [*BEFORE, QUERY, *AFTER]
+    assert float(_node(api, "alice", PROPERTY).propertyValue) == 21.5
+
+
+def test_a_query_with_several_columns_stores_each_value(database):
+    api, db = database.api, database.db
+    db.columns, db.rows = ("temperature", "humidity"), ((21.5, 40), (19.0, 45))
+    connector = _post_connection(api)
+    _post_query_property(api)
+
+    connector.notify()
+
+    stored = _node(api, "alice", PROPERTY).propertyValue
+    assert {key: float(value) for key, value in stored.items()} == {
+        "temperature": 21.5,
+        "humidity": 40.0,
+    }
+
+
+def test_a_query_without_rows_leaves_the_value():
+    prop = _build("postgresql", _database_property(query=QUERY))
+
+    assert _polled(prop, _postgresql(FakeDatabase(rows=()))) is None
+
+
+@pytest.mark.parametrize(
+    "db, message",
+    [
+        (FakeDatabase(columns=None), "not a read query"),
+        (FakeDatabase(columns=("id", "id"), rows=((1, 2),)), "same name"),
+        (FakeDatabase(failure=RuntimeError("syntax error")), "syntax error"),
+    ],
+)
+def test_a_refused_or_failing_query_resets_the_session(db, message, caplog):
+    """No value, the reason logged at ERROR, and the session reset for the
+    next property's query."""
+    prop = _build("postgresql", _database_property(query=QUERY))
+
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        value = _polled(prop, _postgresql(db))
+
+    assert value is None
+    assert message in caplog.text
+    assert db.executed[:1] == BEFORE
+    assert db.executed[-2:] == AFTER
+
+
+def test_identifiers_win_over_a_query():
+    """A node that has table and field reads them, as before B3.7a, also if it
+    has a query."""
+    db = FakeDatabase()
+    prop = _build(
+        "postgresql",
+        _database_property(
+            query=QUERY, propertyIdentifiers={"table": "t", "field": "f"}
+        ),
+    )
+
+    assert prop.query is None
+    assert _polled(prop, _postgresql(db)) == 21.5
+    assert db.executed == [*BEFORE, "SELECT f FROM t", *AFTER]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        QUERY,
+        QUERY + " ;  ",
+        "-- latest\nSELECT 'a;b' AS \"x;y\" /* ; /* nested */ ; */ FROM t;",
+        "SELECT 'it''s $5' FROM t",
+        "WITH r AS (SELECT * FROM t) SELECT max(v) FROM r",
+        "(SELECT 1)",
+        "select*from t",
+    ],
+)
+def test_one_read_query_is_accepted(query):
+    assert check_read_query(query) == query
+
+
+@pytest.mark.parametrize(
+    "query, message",
+    [
+        ("SELECT 1; DELETE FROM t", "one statement"),
+        ("COMMIT; SELECT 1", "one statement"),
+        ("COMMIT", "read query"),
+        ("SELECT 1 -- x\n; SET search_path = x", "one statement"),
+        ("SELECT 'a' /* ; */; DROP TABLE t", "one statement"),
+        ("SELECT E'\\''; DELETE FROM t; --'", "backslash"),
+        ("SELECT 'a\\'; DELETE FROM t", "backslash"),
+        ("SELECT $x$; DELETE FROM t; $x$", "$"),
+        ("SELECT foo$bar FROM t", "$"),
+        ("SELECT 'a", "unterminated"),
+        ("SELECT 1 /* /* */ ; DELETE FROM t", "unterminated"),
+        ("DELETE FROM t", "read query"),
+        ("  ", "empty"),
+    ],
+)
+def test_other_queries_are_refused(query, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        check_read_query(query)
+
+
+def test_a_property_with_several_statements_is_not_built_and_logged(caplog):
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        prop = _build(
+            "postgresql", _database_property(query="SELECT 1; COMMIT; DELETE FROM t")
+        )
+
+    assert prop is None
+    assert PROPERTY in caplog.text and "one statement" in caplog.text
+
+
+def test_identifier_conditions_cannot_add_a_statement(caplog):
+    """The identifier path's query is checked too: a table, field or
+    condition name cannot end the read-only transaction (names are quoted
+    in B3.7b; values are bound)."""
+    db = FakeDatabase()
+    prop = _build(
+        "postgresql",
+        _database_property(
+            propertyIdentifiers={
+                "table": "t",
+                "field": "f",
+                "conditions": {"k=k; COMMIT; DELETE FROM t WHERE k": "x"},
+            }
+        ),
+    )
+
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        assert _polled(prop, _postgresql(db)) is None
+
+    assert db.executed == []
+    assert "one statement" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["k --", "k /*", "k = 'x' AND k ='", 'k = "'],
+)
+def test_a_condition_name_cannot_hide_a_parameter(key, caplog):
+    """A name that puts the value's placeholder into a comment, a literal or
+    a quoted identifier is refused before anything runs: psycopg2 would
+    fill it in there, and a value with a line break could end the comment
+    (round 4, finding 11)."""
+    db = FakeDatabase()
+    prop = _build(
+        "postgresql",
+        _database_property(
+            propertyIdentifiers={
+                "table": "t",
+                "field": "f",
+                "conditions": {key: "\n; DELETE FROM t; --"},
+            }
+        ),
+    )
+
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        assert _polled(prop, _postgresql(db)) is None
+
+    assert db.executed == []
+
+
+def test_condition_values_are_bound_as_data():
+    """A condition value is data: a backslash, a quote or a ``;`` in it is
+    sent as a parameter, not as SQL (round 3, finding 9)."""
+    db = FakeDatabase()
+    value = "C:\\data\\o'brien; x"
+    prop = _build(
+        "postgresql",
+        _database_property(
+            propertyIdentifiers={
+                "table": "t",
+                "field": "f",
+                "conditions": {"path": value, "n": 5},
+            }
+        ),
+    )
+
+    assert _polled(prop, _postgresql(db)) == 21.5
+    assert db.executed == [
+        *BEFORE,
+        ("SELECT f FROM t WHERE path=%s AND n=%s", [value, "5"]),
+        *AFTER,
+    ]
+
+
+def test_identifier_fields_with_the_same_label_are_kept():
+    """Configured fields are the value's keys, not the result labels: ``id``
+    and ``t.id`` both answer as ``id`` (round 3, finding 10)."""
+    db = FakeDatabase(columns=("id", "id"), rows=((1, 2),))
+    prop = _build(
+        "postgresql",
+        _database_property(propertyIdentifiers={"table": "t", "field": ["id", "t.id"]}),
+    )
+
+    assert _polled(prop, _postgresql(db)) == {"id": 1, "t.id": 2}
+
+
+def test_a_server_without_standard_conforming_strings_is_refused(caplog):
+    db = FakeDatabase()
+    db.standard_conforming_strings = "off"
+    prop = _build("postgresql", _database_property(query=QUERY))
+
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        assert _polled(prop, _postgresql(db)) is None
+
+    assert db.executed == []
+    assert "standard_conforming_strings" in caplog.text
+
+
+def test_neither_query_nor_identifiers_is_not_built_and_logged(caplog):
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        prop = _build("postgresql", _database_property(query="  "))
+
+    assert prop is None
+    assert PROPERTY in caplog.text
+
+
+# BE-48
+
+
+class FakeQueryAPI:
+    """Answers a Flux query as InfluxDB does after the connector's pivot: a
+    column per field, named after it."""
+
+    def __init__(self):
+        self.calls = []
+
+    def query_data_frame(self, query, org=None):
+        self.calls.append((query, org))
+        return pd.DataFrame(
+            {
+                "_time": [pd.Timestamp.now(tz="UTC")],
+                "_measurement": ["climate"],
+                "temperature": [7.0],
+            }
+        )
+
+
+def _influxdb(org=None):
+    connector = connector_factory.create(
+        key="influxdb",
+        host="influx.invalid",
+        port=8086,
+        token="only-for-this-test",
+        uri=EX + "influxdb-connection",
+        kg_connector=None,
+        configuration={} if org is None else {"org": org},
+    )
+    query_api = FakeQueryAPI()
+    connector.client = types.SimpleNamespace(query_api=lambda: query_api)
+    return connector, query_api
+
+
+def _timeseries_property(identifiers):
+    fields = {} if identifiers is None else {"timeseriesIdentifiers": identifiers}
+    return TimeseriesProperty(
+        uri=PROPERTY, label="Pressure", propertyConnection={"uri": CONNECTION}, **fields
+    )
+
+
+def test_an_influxdb_property_with_two_of_four_selectors_builds():
+    connector, query_api = _influxdb()
+    prop = _build(
+        "influxdb", _timeseries_property({"bucket": "b", "field": "temperature"})
+    )
+
+    assert isinstance(prop, InfluxDBProperty)
+    assert _polled(prop, connector) == 7.0
+    ((query, org),) = query_api.calls
+    assert 'from(bucket: "b")' in query and 'r._field == "temperature"' in query
+    assert "_measurement" not in query
+    assert org is None  # the client's
+
+
+def test_without_org_the_connections_org_is_used(monkeypatch):
+    """An InfluxDB connection's ``configuration.org`` is its client's
+    organization, which a property naming none queries."""
+    clients = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            clients.append(kwargs)
+
+        def ping(self):
+            return False
+
+    monkeypatch.setattr(connector_influxdb, "InfluxDBClient", FakeClient)
+    connector, _ = _influxdb(org="factory-org")
+    connector.client = None
+
+    with pytest.raises(ConnectionError):
+        connector.start()
+
+    assert connector.org == "factory-org"
+    assert clients[0]["org"] == "factory-org"
+
+
+@pytest.mark.parametrize(
+    "identifiers",
+    [None, {"measurement": "m", "field": "f"}, {"bucket": "b", "measurement": "m"}],
+)
+def test_an_influxdb_property_without_bucket_or_field_is_logged(identifiers, caplog):
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        prop = _build("influxdb", _timeseries_property(identifiers))
+
+    assert prop is None
+    assert PROPERTY in caplog.text
+
+
+def test_an_influxdb_connector_without_configuration_has_no_org():
+    connector, _ = _influxdb()
+
+    assert isinstance(connector, InfluxDBConnector)
+    assert connector.org is None
+
+
+# BE-49
+
+
+def test_a_failing_background_build_is_logged_at_error(database, caplog, monkeypatch):
+    api = database.api
+    _post_connection(api)
+
+    def fail(**kwargs):
+        raise RuntimeError("the build failed")
+
+    monkeypatch.setattr(property_factory, "create", fail)
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        _post_query_property(api)
+
+    (record,) = [r for r in caplog.records if "the build failed" in r.getMessage()]
+    assert record.levelno == logging.ERROR
+    assert PROPERTY in record.getMessage()
+
+
+def test_polled_values_are_not_logged(database, caplog):
+    """Database values may be personal data (round 1, finding 5)."""
+    api, db = database.api, database.db
+    db.rows = ((4242.25,),)
+    connector = _post_connection(api)
+    _post_query_property(api)
+
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        connector.notify()
+
+    assert float(_node(api, "alice", PROPERTY).propertyValue) == 4242.25
+    assert "4242" not in caplog.text
