@@ -54,11 +54,36 @@ _connection_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="conn_i
 _queued_work: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "queued_work", default=None
 )
-# The pending update of each property, (workspace, property URI) -> a future
-# resolved when it has ended, for a refresh that finds it under way.
-_property_updates: dict[tuple[str, str], Future] = {}
-# The same for the pending update of each connection.
-_connection_updates: dict[tuple[str, str], Future] = {}
+# The updates of each property not ended yet, (workspace, property URI) ->
+# futures resolved when an update and the work it made (its start with the
+# handshake) have ended, for a refresh that finds them under way. An update
+# stays listed until its future is resolved (``_pending_update``).
+_property_updates: dict[tuple[str, str], list[Future]] = {}
+# The same for the updates of each connection.
+_connection_updates: dict[tuple[str, str], list[Future]] = {}
+
+
+def _pending_update(updates: dict, key, ended: Future) -> None:
+    """List ``ended`` under ``key`` until it is resolved (under the
+    registry lock)."""
+    updates.setdefault(key, []).append(ended)
+
+    def unlist(_):
+        with _registry_lock:
+            pending = updates.get(key)
+            if pending is not None and ended in pending:
+                pending.remove(ended)
+                if not pending:
+                    del updates[key]
+
+    ended.add_done_callback(unlist)
+
+
+def _collect_pending(updates: dict, key) -> None:
+    """Collect the updates of ``key`` not ended yet (under the registry
+    lock)."""
+    for future in updates.get(key, ()):
+        _collect(future)
 
 
 def _collect(future) -> None:
@@ -203,10 +228,10 @@ def update_property_node(
     with _registry_lock:
         ticket = _property_tickets.take(key, supersede=replace)
         if ticket is None:
-            # A refresh waits for the update under way instead.
-            _collect(_property_updates.get(key))
+            # A refresh waits for the updates under way instead.
+            _collect_pending(_property_updates, key)
         else:
-            _property_updates[key] = ended
+            _pending_update(_property_updates, key, ended)
     if ticket is None:
         logger.debug(f"Property {node.uri} is being updated already")
         return None
@@ -222,9 +247,6 @@ def update_property_node(
                 )
         finally:
             _property_tickets.release(key, ticket)
-            with _registry_lock:
-                if _property_updates.get(key) is ended:
-                    del _property_updates[key]
 
     def _update():
         return _tracked(ended, _update_once)
@@ -604,10 +626,13 @@ def update_connection_node(
         ticket = _connection_tickets.take(key, supersede=replace)
         if ticket is None:
             # Another update of this connection is in progress and decides;
-            # a refresh waits for it.
-            _collect(_connection_updates.get(key))
-            return connections.get(key)
-        _connection_updates[key] = ended
+            # a refresh waits for the updates under way and for the start of
+            # the connector registered.
+            _collect_pending(_connection_updates, key)
+            connector = connections.get(key)
+            _collect(getattr(connector, "start_ended", None))
+            return connector
+        _pending_update(_connection_updates, key, ended)
     _collect(ended)
 
     def _update():
@@ -617,9 +642,6 @@ def update_connection_node(
             )
         finally:
             _connection_tickets.release(key, ticket)
-            with _registry_lock:
-                if _connection_updates.get(key) is ended:
-                    del _connection_updates[key]
 
     return _tracked(ended, _update)
 

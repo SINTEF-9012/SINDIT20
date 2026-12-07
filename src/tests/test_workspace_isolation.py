@@ -288,6 +288,7 @@ def fresh(api):
         api.connectors.properties.clear()
         api.connectors._orphaned_properties.clear()
         api.connectors._property_updates.clear()
+        api.connectors._connection_updates.clear()
         api.kg_service.reset()
         FakeMQTTClient.unreachable = False
         # A refresh whose queued work a test never ran counts as running.
@@ -2448,5 +2449,62 @@ def test_a_refresh_waits_for_a_connection_update_under_way(fresh, monkeypatch):
     assert responses[0].status_code == 200, responses[0].text
     connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
     connector.thread.join(timeout=MEET_TIMEOUT)
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(fresh, monkeypatch):
+    """Round 3, finding 2: save A of Alice's connection is still building
+    when save B installs and starts its connector; B's broker has not
+    answered yet. A default refresh (A still holds its ticket) is running
+    until B's answer has been written, also after A has ended."""
+    api = fresh
+    _save_alices_connection(api)
+    answer = threading.Event()
+
+    def late_answer(self):
+        answer.wait(timeout=MEET_TIMEOUT)
+        _broker_answers(self)
+
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", late_answer)
+    building, build = threading.Event(), threading.Event()
+    create = api.connectors.create_connector
+
+    def first_create_waits(*args, **kwargs):
+        if not building.is_set():
+            building.set()
+            build.wait(timeout=MEET_TIMEOUT)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(api.connectors, "create_connector", first_create_waits)
+    responses = []
+    save_a = threading.Thread(
+        target=lambda: responses.append(
+            TestClient(api.app).post(
+                "/kg/connection",
+                json=_mqtt_connection("alice.invalid"),
+                headers=_auth(api, "alice"),
+            )
+        )
+    )
+    save_a.start()
+    try:
+        assert building.wait(timeout=MEET_TIMEOUT)
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        connector_b = api.connectors.connections[_key(api, "alice", CONNECTION)]
+
+        response = _refresh(
+            api, "alice", "/connection/refresh", connection_uri=CONNECTION
+        )
+        assert response.status_code == 200, response.text
+        assert _refresh_running(api, "alice") is True
+    finally:
+        build.set()
+        save_a.join(timeout=MEET_TIMEOUT)
+    assert responses[0].status_code == 200, responses[0].text
+    assert _refresh_running(api, "alice") is True  # B has no answer yet
+
+    answer.set()
+    connector_b.thread.join(timeout=MEET_TIMEOUT)
     assert _refresh_running(api, "alice") is False
     assert _node(api, "alice", CONNECTION).isConnected is True
