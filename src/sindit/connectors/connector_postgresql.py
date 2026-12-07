@@ -106,6 +106,78 @@ def check_read_query(query_str: str, placeholders: int | None = None) -> str:
     return query_str
 
 
+# A table or column name as PostgreSQL's scanner reads it unquoted (any
+# character beyond ASCII counts as a letter), or double-quoted (a doubled
+# quote stands for one), with PostgreSQL's whitespace around it.
+_SPACE = r"[ \t\n\r\f\v]*"
+_NAME_PART = re.compile(
+    _SPACE
+    + r"(?:([A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_$\u0080-\U0010ffff]*)"
+    + r'|"((?:[^"]|"")+)")'
+    + _SPACE
+)
+
+
+def _fold(name: str) -> str:
+    """``name`` with ASCII letters in lower case, as PostgreSQL folds an
+    unquoted name in a UTF-8 database."""
+    return "".join(c.lower() if c.isascii() else c for c in name)
+
+
+def quote_name(name: str, what: str = "name") -> str:
+    """``name``, a table or column name with optional qualifiers
+    (``schema.table``, ``t.id``), as quoted SQL identifiers (BE-37). Each
+    part is either a plain name, folded as PostgreSQL folds unquoted names,
+    or a double-quoted name, kept as written. Anything else (an expression,
+    ``*``, a second statement, a NUL character) raises ValueError, naming
+    ``what`` but not the name, which is the node's data. A ``%`` in a name
+    is kept: callers binding parameters double it.
+    """
+    refused = ValueError(f"the {what} is not a table or column name")
+    if not isinstance(name, str):
+        raise refused
+    parts, i = [], 0
+    while True:
+        match = _NAME_PART.match(name, i)
+        if match is None:
+            raise refused
+        plain, quoted = match.groups()
+        part = _fold(plain) if plain is not None else quoted.replace('""', '"')
+        if "\0" in part:
+            raise refused
+        parts.append('"' + part.replace('"', '""') + '"')
+        i = match.end()
+        if i == len(name):
+            return ".".join(parts)
+        if name[i] != ".":
+            raise refused
+        i += 1
+
+
+def select_query(table: str, field: str | list, conditions: dict | None) -> str:
+    """The SELECT a property with ``table``, ``field`` (one name or a list)
+    and ``conditions`` (column name to value) runs, with every name quoted
+    (``quote_name``) and a ``%s`` for each condition value, which is bound
+    as a parameter (as text). With conditions, a ``%`` in a name is doubled
+    for psycopg2; without, the query is sent without parameters, as is.
+    Raises ValueError for unusable names, without the names."""
+    fields = field if isinstance(field, list) else [field]
+    if not fields:
+        raise ValueError("there is no field to read")
+    if conditions is not None and not isinstance(conditions, dict):
+        raise ValueError("the conditions must map column names to values")
+    names = [quote_name(f, "field") for f in fields]
+    names.append(quote_name(table, "table"))
+    keys = [quote_name(key, "condition name") for key in conditions or {}]
+    if keys:
+        names = [name.replace("%", "%%") for name in names]
+        keys = [key.replace("%", "%%") for key in keys]
+    query = f"SELECT {', '.join(names[:-1])} FROM {names[-1]}"
+    if keys:
+        query += " WHERE " + " AND ".join(f"{key}=%s" for key in keys)
+    return check_read_query(query, len(keys) if keys else None)
+
+
 class PostgreSQLConnector(Connector):
     """PostgreSQL connector class.
 

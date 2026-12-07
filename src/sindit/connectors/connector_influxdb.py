@@ -10,6 +10,29 @@ from sindit.connectors.connector_factory import ObjectBuilder
 from sindit.connectors.connector_factory import connector_factory
 
 
+def flux_string(value) -> str:
+    """``value`` as a Flux string literal (BE-37): backslashes, quotes and
+    the interpolation opener ``${`` are escaped, and so are line breaks and
+    tabs, so the value cannot end the literal or run as Flux."""
+    text = str(value)
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    text = text.replace("${", "\\${")
+    text = text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return f'"{text}"'
+
+
+def _flux_any_equal(column: str, values) -> str:
+    """A filter keeping rows whose ``column`` equals one of ``values`` (one
+    value or a list), each value a Flux string literal."""
+    if not isinstance(values, list):
+        values = [values]
+    if not values:
+        raise ValueError(f"No value to filter {column} by")
+    key = flux_string(column)
+    tests = " or ".join(f"r[{key}] == {flux_string(v)}" for v in values)
+    return f"    |> filter(fn: (r) => {tests})\n"
+
+
 class InfluxDBConnector(Connector):
     """InfluxDB v2.0 connector class.
 
@@ -221,34 +244,23 @@ class InfluxDBConnector(Connector):
 
         self._check_if_bucket_name_is_set(bucket)
 
+        # Every selector is a Flux string literal (BE-37); start and stop are
+        # Flux time expressions set by the caller, not by a node.
         query = f"""
-            from(bucket: "{self.bucket}")
+            from(bucket: {flux_string(self.bucket)})
             |> range(start: {start}, stop: {stop})
             """
 
         if measurement:
-            query += f'|> filter(fn: (r) => r._measurement == "{measurement}")\n'
+            query += _flux_any_equal("_measurement", measurement)
 
         if field:
-            if isinstance(field, list):
-                query += f'    |> filter(fn: (r) => r._field == "{field[0]}"'
-                for i in range(1, len(field)):
-                    query += f' or r._field == "{field[i]}"'
-                query += ")\n"
-            elif isinstance(field, str):
-                query += f'    |> filter(fn: (r) => r._field == "{field}")\n'
+            query += _flux_any_equal("_field", field)
 
         # tags value could be a list or a single value
         if tags:
             for key, value in tags.items():
-                if isinstance(value, list):
-                    query += f'    |> filter(fn: (r) => r.{key} == "{value[0]}"'
-                    for i in range(1, len(value)):
-                        query += f' or r.{key} == "{value[i]}"'
-                    query += ")\n"
-                else:
-                    query += f'    |> filter(fn: (r) => r.{key} == "{value}")\n'
-                # query += f'    |> filter(fn: (r) => r.{key} == "{value}")\n'
+                query += _flux_any_equal(str(key), value)
 
         if latest:
             query += "|> last()"
@@ -306,7 +318,7 @@ class InfluxDBConnector(Connector):
         self._check_if_bucket_name_is_set(bucket)
         tags_query = f"""
             import "influxdata/influxdb/schema"
-            schema.tagKeys(bucket: "{self.bucket}")
+            schema.tagKeys(bucket: {flux_string(self.bucket)})
             """
         result = self.client.query_api().query(tags_query)
         return self.extract_keys(result)
@@ -323,7 +335,7 @@ class InfluxDBConnector(Connector):
         self._check_if_bucket_name_is_set(bucket)
         fields_query = f"""
         import "influxdata/influxdb/schema"
-        schema.fieldKeys(bucket: "{self.bucket}")
+        schema.fieldKeys(bucket: {flux_string(self.bucket)})
         """
         result = self.client.query_api().query(fields_query)
         return self.extract_keys(result)

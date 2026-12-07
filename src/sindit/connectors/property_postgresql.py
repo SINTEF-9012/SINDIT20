@@ -7,6 +7,7 @@ from sindit.util.log import logger
 from sindit.connectors.connector_postgresql import (
     PostgreSQLConnector,
     check_read_query,
+    select_query,
 )
 from sindit.connectors.connector_factory import ObjectBuilder, property_factory
 
@@ -23,12 +24,19 @@ class PostgreSQLProperty(Property):
     ):
         """A property read from ``table``/``field`` (with ``conditions``), or,
         when ``query`` is given, from the first row of that SQL query (X-02):
-        one column gives its value, several a dictionary by column name."""
+        one column gives its value, several a dictionary by column name.
+
+        Raises ValueError for a table, field or condition name that is not
+        one (``select_query``, BE-37)."""
         self.uri = str(uri)
         self.query = query
         self.table = table
         self.field = field
         self.conditions = conditions
+        # The names are quoted, the condition values bound as parameters.
+        self.select = None
+        if query is None:
+            self.select = select_query(table, field, conditions)
         self.kg_connector = kg_connector
         self.timestamp = None
         self.value = None
@@ -44,31 +52,15 @@ class PostgreSQLProperty(Property):
                 self._update_from_query(postgresql_connector)
                 return
 
-            # Build query based on table, field, and conditions
-            if isinstance(self.field, list):
-                fields_str = ", ".join(self.field)  # Join fields for multiple selection
-            else:
-                fields_str = self.field  # Single field
-
-            query = f"SELECT {fields_str} FROM {self.table}"
+            # Condition values are data: bound as parameters (compared as
+            # text, as before), so any text works and none adds to the
+            # statement.
             params = None
-
-            # Adding conditions to the query if they exist. Their values are
-            # data: bound as parameters (compared as text, as before), so
-            # any text works and none adds to the statement.
             if self.conditions:
-                query = query.replace("%", "%%")
-                condition_str = " AND ".join(
-                    [f"{str(k).replace('%', '%%')}=%s" for k in self.conditions]
-                )
-                query += f" WHERE {condition_str}"
                 params = [str(v) for v in self.conditions.values()]
 
-            # query += " ORDER BY id DESC LIMIT 1;"
-            # Assuming 'id' or primary key exists to get the latest entry
-
             # Execute the query
-            result = postgresql_connector.query(query, params)
+            result = postgresql_connector.query(self.select, params)
 
             if result:
                 result_row = result[0]  # Fetch the first row of the result
@@ -153,13 +145,20 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
                 )
                 return None
 
-            new_property = PostgreSQLProperty(
-                uri=uri,
-                table=table,
-                field=field,
-                conditions=conditions,
-                kg_connector=kg_connector,
-            )
+            try:
+                new_property = PostgreSQLProperty(
+                    uri=uri,
+                    table=table,
+                    field=field,
+                    conditions=conditions,
+                    kg_connector=kg_connector,
+                )
+            except ValueError as e:
+                logger.error(
+                    f"Node {uri} has unusable identifiers ({e}), "
+                    "cannot create PostgreSQLProperty."
+                )
+                return None
 
             return new_property
         else:
