@@ -36,6 +36,10 @@ from rdflib import Dataset
 import sindit.dataspace.connector_dataspace as connector_dataspace
 import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.dataspace.edc_client import EDCManagementClient, EDCManagementClientError
+from sindit.dataspace.edc_mapping import (
+    contract_definition_id_for,
+    sindit_uri_to_edc_asset_id,
+)
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.graph_model import AbstractAsset, AbstractAssetProperty
@@ -859,3 +863,56 @@ def test_connection_route_does_not_report_starting_without_its_secret(
     assert response.status_code == 200, response.text
     assert response.json() == {"result": True}
     assert not registered
+
+
+# ------------------------------------------------------------------- BE-14
+
+
+def _delete_node(api, user, node_uri):
+    response = api.client.delete(
+        "/kg/node", params={"node_uri": node_uri}, headers=_auth(api, user)
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"result": True}
+
+
+@pytest.mark.parametrize(
+    "alice_dataspace",
+    [EX + "alice-dataspace", EX + "bob-dataspace"],
+    ids=["own-dataspace-uri", "same-dataspace-uri"],
+)
+def test_deleting_a_node_leaves_another_workspaces_offer_alone(fresh, alice_dataspace):
+    """Alice deletes a node with the URI of an asset Bob published: Bob's
+    offer stays in the EDC (before: every running dataspace connector of
+    every workspace unpublished it)."""
+    api = fresh
+    for user in USERS:
+        _in_graph(api, api.workspaces[user]).save_node(
+            AbstractAsset(uri=PUBLISHED, label=f"{user}'s")
+        )
+    _create_dataspace(api, "alice", alice_dataspace)
+    _create_dataspace(api, "bob", EX + "bob-dataspace")
+    _publish(api, "bob", EX + "bob-dataspace", [PUBLISHED])
+    offers = dict(FakeEDC.assets)
+    assert offers
+    FakeEDC.deleted.clear()
+
+    _delete_node(api, "alice", PUBLISHED)
+
+    assert FakeEDC.deleted == []
+    assert FakeEDC.assets == offers
+
+
+def test_deleting_a_published_node_unpublishes_it_once(published):
+    """The node is unpublished through the caller's dataspace that lists it,
+    and not through her other dataspaces."""
+    api = published
+    _create_dataspace(api, "alice", EX + "alice-other-dataspace")
+    asset_id = sindit_uri_to_edc_asset_id(PUBLISHED)
+    assert asset_id in FakeEDC.assets
+    FakeEDC.deleted.clear()
+
+    _delete_node(api, "alice", PUBLISHED)
+
+    assert asset_id not in FakeEDC.assets
+    assert FakeEDC.deleted == [contract_definition_id_for(asset_id), asset_id]
