@@ -1017,10 +1017,12 @@ def test_overlapping_ai_starts_of_the_same_uri_keep_the_first(ai, monkeypatch):
     moment if his start cannot get that far). Alice's invoker is the one
     registered and running; Bob's start gets none and stops nothing."""
     api = ai
+    alice_inside = threading.Event()
     bob_started, bob_inside = threading.Event(), threading.Event()
 
     def resolve(username, path):
         if username == "alice":
+            alice_inside.set()
             assert bob_started.wait(MEET_TIMEOUT)
             bob_inside.wait(0.5)  # not reached when the starts are serialised
         else:
@@ -1045,6 +1047,7 @@ def test_overlapping_ai_starts_of_the_same_uri_keep_the_first(ai, monkeypatch):
 
     alice = threading.Thread(target=start, args=("alice",))
     alice.start()
+    assert alice_inside.wait(MEET_TIMEOUT)  # Alice's start is under way first
     bob = threading.Thread(target=start, args=("bob",))
     bob.start()
     for thread in (alice, bob):
