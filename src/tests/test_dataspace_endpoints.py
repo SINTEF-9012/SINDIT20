@@ -1040,3 +1040,161 @@ def test_two_workspaces_publish_one_node_uri_as_distinct_offers(fresh, alice_dat
     assert set(FakeEDC.assets) == {ids["bob"]}
     assert FakeEDC.assets[ids["bob"]] == bobs_offer
     assert set(FakeEDC.contracts) == {contract_definition_id_for(ids["bob"])}
+
+
+# ------------------------------------------------------------------- BE-21
+
+
+def _store_published_dataspace(api, dataspace_uri, **extra):
+    """Alice's dataspace with PUBLISHED published, written to her graph
+    directly, as a running backend left it before a restart."""
+    _save_alice_nodes(api)
+    _in_graph(api, api.workspaces["alice"]).save_node(
+        DataspaceManagement(
+            **_dataspace_body(
+                dataspace_uri, dataspaceAssets=[URIRefNode(uri=PUBLISHED)], **extra
+            )
+        )
+    )
+
+
+def _start_backend(api):
+    """Run the app's startup (and on exit its shutdown) and wait for the
+    dataspace loaders it starts."""
+
+    class Started:
+        def __enter__(self):
+            self.client = TestClient(api.app).__enter__()
+            for loader in api.ds_endpoints._startup_loaders:
+                loader.join(timeout=10)
+                assert not loader.is_alive()
+            return self.client
+
+        def __exit__(self, *exc):
+            return self.client.__exit__(*exc)
+
+    return Started()
+
+
+def test_callback_is_served_after_a_restart_without_a_user_request(fresh):
+    api = fresh
+    dataspace_uri = EX + "restarted"
+    _store_published_dataspace(api, dataspace_uri)
+
+    with _start_backend(api):
+        response = _callback(
+            api, dataspace_uri, PUBLISHED, api.callback_keys["alice"]
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["uri"] == PUBLISHED
+    _assert_bound_to_alice(api, dataspace_uri)
+    # Loaded once: Alice's first request does not start it again.
+    running = api.registry[f"{api.workspaces['alice']}::{dataspace_uri}"]
+    assert api.client.get("/dataspace", headers=_auth(api, "alice")).status_code == 200
+    assert api.registry[f"{api.workspaces['alice']}::{dataspace_uri}"] is running
+
+
+def test_startup_tries_a_workspace_again_until_its_nodes_are_read(
+    fresh, monkeypatch
+):
+    api = fresh
+    dataspace_uri = EX + "graphdb-late"
+    _store_published_dataspace(api, dataspace_uri)
+    monkeypatch.setattr(api.setup_dataspace, "STARTUP_RETRY_DELAYS", (0, 0))
+    real = SINDITKGConnector.get_all_dataspace_nodes
+    failures = {api.workspaces["alice"]: 2}
+
+    def not_yet(self, *args, **kwargs):
+        if failures.get(self.get_graph_uri(), 0):
+            failures[self.get_graph_uri()] -= 1
+            raise ConnectionError("GraphDB is not up yet")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(SINDITKGConnector, "get_all_dataspace_nodes", not_yet)
+
+    with _start_backend(api):
+        response = _callback(
+            api, dataspace_uri, PUBLISHED, api.callback_keys["alice"]
+        )
+
+    assert failures[api.workspaces["alice"]] == 0
+    assert response.status_code == 200, response.text
+
+
+def test_one_failing_dataspace_does_not_stop_the_others(fresh, monkeypatch):
+    """A dataspace whose key is not in the owner's vault, and one whose EDC
+    fails unexpectedly, are left out (and tried again); the others start."""
+    api = fresh
+    dataspace_uri = EX + "fine"
+    _store_published_dataspace(api, dataspace_uri)
+    alice_kg = _in_graph(api, api.workspaces["alice"])
+    alice_kg.save_node(
+        DataspaceManagement(
+            **_dataspace_body(EX + "no-key", sinditCallbackKeyPath="not/in/vault")
+        )
+    )
+    alice_kg.save_node(
+        DataspaceManagement(
+            **_dataspace_body(EX + "broken-edc", endpoint="http://broken.invalid")
+        )
+    )
+    monkeypatch.setattr(api.setup_dataspace, "STARTUP_RETRY_DELAYS", (0,))
+    real_health_check = FakeEDC.health_check
+
+    def health_check(self):
+        if self.endpoint == "http://broken.invalid":
+            raise RuntimeError("unexpected EDC failure")
+        return real_health_check(self)
+
+    monkeypatch.setattr(FakeEDC, "health_check", health_check)
+    attempts = []
+    real_start = api.setup_dataspace.start_missing_dataspaces
+
+    def counted(username, kg_connector):
+        attempts.append(kg_connector.get_graph_uri())
+        return real_start(username, kg_connector)
+
+    monkeypatch.setattr(api.setup_dataspace, "start_missing_dataspaces", counted)
+
+    with _start_backend(api):
+        response = _callback(
+            api, dataspace_uri, PUBLISHED, api.callback_keys["alice"]
+        )
+
+    assert response.status_code == 200, response.text
+    assert set(api.registry) == {f"{api.workspaces['alice']}::{dataspace_uri}"}
+    assert attempts.count(api.workspaces["alice"]) == 2  # tried again once
+    assert attempts.count(api.workspaces["bob"]) == 1
+    assert alice_kg.get_dataspace_node_by_uri(EX + "no-key").isActive is False
+
+
+def test_a_failed_load_is_tried_again_by_the_next_request(fresh):
+    api = fresh
+    dataspace_uri = EX + "lazy"
+    _store_published_dataspace(api, dataspace_uri)
+
+    api.kg_service.failure = ConnectionError("GraphDB is not up yet")
+    api.client.get("/dataspace", headers=_auth(api, "alice"))
+    api.kg_service.failure = None
+    assert api.registry == {}
+
+    assert api.client.get("/dataspace", headers=_auth(api, "alice")).status_code == 200
+    _assert_bound_to_alice(api, dataspace_uri)
+
+
+def test_shutdown_stops_waiting_loaders(fresh, monkeypatch):
+    api = fresh
+    _in_graph(api, api.workspaces["alice"]).save_node(
+        DataspaceManagement(
+            **_dataspace_body(EX + "no-key", sinditCallbackKeyPath="not/in/vault")
+        )
+    )
+    monkeypatch.setattr(api.setup_dataspace, "STARTUP_RETRY_DELAYS", (3600,))
+
+    with TestClient(api.app):
+        pass
+
+    for loader in api.ds_endpoints._startup_loaders:
+        loader.join(timeout=10)
+        assert not loader.is_alive()

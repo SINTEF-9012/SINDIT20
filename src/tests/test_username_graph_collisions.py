@@ -495,3 +495,13 @@ def test_route_keycloak_user_on_first_login(api, first_users_node, monkeypatch):
     assert response.json()["uri"] == f"{KG_NS}dave/DefaultWorkspace"
     stored = json.loads(api.registry.read_text())
     assert "dave" in stored and "a+b" not in stored
+
+
+def test_stored_workspaces_leave_out_refused_accounts(registry_path):
+    """The backend starts the dataspaces of these workspaces at startup
+    (BE-21); a refused account's workspaces are not among them."""
+    _write_registry(registry_path, [(FIRST, "a-b"), (SECOND, "a-b"), ("c", "c")])
+    assert WorkspaceService().stored_workspaces() == [
+        (FIRST, f"{KG_NS}a-b/DefaultWorkspace"),
+        ("c", f"{KG_NS}c/DefaultWorkspace"),
+    ]

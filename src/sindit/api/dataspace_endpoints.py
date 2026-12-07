@@ -1,3 +1,4 @@
+import threading
 from typing import Any, List
 
 from fastapi import Depends, Header, HTTPException, Query
@@ -14,10 +15,13 @@ from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
+    keep_starting_dataspaces,
     load_dataspaces_for_current_graph,
     remove_dataspace_node,
     update_dataspace_node,
 )
+from sindit.initialize_authentication import workspaceService
+from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.util.log import logger
 
@@ -36,6 +40,51 @@ def _load_dataspaces(
         username=workspace.user.username, kg_connector=workspace.kg
     )
     return workspace
+
+
+# Startup loading (BE-21): one thread per workspace, stopped on shutdown.
+_startup_stop = threading.Event()
+_startup_loaders: list[threading.Thread] = []
+
+
+def _start_dataspaces_at_startup() -> None:
+    """Start the dataspace connectors of every stored workspace, so the EDC
+    callback works after a restart before the owner sends a request (BE-21).
+
+    Each workspace is loaded in its own background thread, bound to its
+    workspace graph and with its owner's vault, and tried again while one of
+    its dataspaces does not run (``STARTUP_RETRY_DELAYS``): startup does not
+    wait for GraphDB, the vault or an EDC, and one failing workspace does not
+    hold up the others. The requests' loading (``_load_dataspaces``) stays as
+    the fallback.
+    """
+    _startup_stop.clear()
+    _startup_loaders.clear()
+    try:
+        workspaces = workspaceService.stored_workspaces()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Dataspaces not started at startup: %s", e)
+        return
+    for username, workspace_uri in workspaces:
+        try:
+            kg = sindit_kg_connector.for_graph(workspace_uri.strip())
+        except Exception as e:  # noqa: BLE001
+            logger.error("Dataspaces of a stored workspace not started: %s", e)
+            continue
+        loader = threading.Thread(
+            target=keep_starting_dataspaces,
+            args=(username, kg),
+            kwargs={"stop": _startup_stop},
+            name="dataspace-startup",
+            daemon=True,
+        )
+        _startup_loaders.append(loader)
+        loader.start()
+    logger.info("Starting the dataspaces of %d workspace(s)", len(_startup_loaders))
+
+
+app.add_event_handler("startup", _start_dataspaces_at_startup)
+app.add_event_handler("shutdown", _startup_stop.set)
 
 
 class DataspacePublishRequest(BaseModel):

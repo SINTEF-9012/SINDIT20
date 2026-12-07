@@ -331,3 +331,15 @@ class WorkspaceService:
                     Workspace(**ws) for ws in self.workspaces[user.username].values()
                 ]
             return []
+
+    def stored_workspaces(self) -> list[tuple[str, str]]:
+        """``(username, workspace uri)`` of every stored workspace whose
+        account is not refused (:class:`UsernameCollisionError`), as stored:
+        the backend starts their dataspaces at startup (BE-21)."""
+        with self._lock:
+            return [
+                (username, str(ws["uri"]))
+                for username, user_workspaces in self.workspaces.items()
+                if not self._is_refused(username)
+                for ws in user_workspaces.values()
+            ]

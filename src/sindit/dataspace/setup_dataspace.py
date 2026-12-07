@@ -224,7 +224,8 @@ def load_dataspaces_for_current_graph(
 
     Skips the KG round-trip if this workspace has already been loaded, unless
     ``force=True`` (used after ``POST /dataspace/management`` to pick up a
-    newly created node).
+    newly created node). A workspace whose nodes could not be read is not
+    counted as loaded, so the next call tries again (BE-21).
 
     Safe to call on every authenticated request — the ``_initialized_workspaces``
     guard makes subsequent calls for the same workspace a cheap set-lookup.
@@ -233,33 +234,108 @@ def load_dataspaces_for_current_graph(
     paths; it is required (``VaultOwnerRequired`` otherwise).
     """
     require_vault_owner(username)
-    workspace_kg = kg_connector
-    current_graph = workspace_kg.get_graph_uri()
-    with _lock:
-        if not force and current_graph in _initialized_workspaces:
+    current_graph = kg_connector.get_graph_uri()
+    with _workspace_lock(current_graph):
+        with _lock:
+            if not force and current_graph in _initialized_workspaces:
+                return
+        if _start_dataspaces(kg_connector, username, replace=True) is None:
             return
+        with _lock:
+            _initialized_workspaces.add(current_graph)
 
+
+def start_missing_dataspaces(username: str, kg_connector: SINDITKGConnector) -> bool:
+    """Start every dataspace of ``kg_connector``'s workspace that has no
+    running connector, leaving running ones as they are (startup, BE-21).
+
+    True when every dataspace of the workspace runs; False when its nodes
+    could not be read or one of them got no connector (see
+    :func:`update_dataspace_node`), so that the caller can try again later.
+    A workspace whose nodes were read counts as loaded, as for
+    :func:`load_dataspaces_for_current_graph`.
+    """
+    require_vault_owner(username)
+    current_graph = kg_connector.get_graph_uri()
+    with _workspace_lock(current_graph):
+        not_running = _start_dataspaces(kg_connector, username, replace=False)
+        if not_running is None:
+            return False
+        with _lock:
+            _initialized_workspaces.add(current_graph)
+    return not not_running
+
+
+# Waits (seconds) before each further attempt of :func:`keep_starting_dataspaces`.
+STARTUP_RETRY_DELAYS: tuple[float, ...] = (10, 30, 60, 120, 300, 600)
+
+
+def keep_starting_dataspaces(
+    username: str, kg_connector: SINDITKGConnector, *, stop: threading.Event
+) -> bool:
+    """Start the dataspaces of a workspace at startup, trying again after each
+    of ``STARTUP_RETRY_DELAYS`` while one of them does not run (GraphDB, the
+    vault or a key not there yet). Returns whether all run; gives up early
+    when ``stop`` is set. Never raises: one workspace's failure must not stop
+    the others (BE-21)."""
+    for attempt, delay in enumerate((0, *STARTUP_RETRY_DELAYS)):
+        if delay and stop.wait(delay):
+            return False
+        if stop.is_set():
+            return False
+        try:
+            if start_missing_dataspaces(username, kg_connector):
+                return True
+        except Exception as e:  # noqa: BLE001
+            logger.error("Starting dataspaces failed (attempt %d): %s", attempt + 1, e)
+    logger.warning(
+        "Gave up starting a workspace's dataspaces after %d attempts; a dataspace "
+        "that still does not run starts when its owner saves it",
+        len(STARTUP_RETRY_DELAYS) + 1,
+    )
+    return False
+
+
+def _workspace_lock(graph_uri: str) -> threading.Lock:
+    """The lock that serialises loading one workspace's dataspaces, so that
+    startup and a request do not start the same dataspace twice."""
+    with _lock:
+        return _workspace_locks.setdefault(graph_uri, threading.Lock())
+
+
+_workspace_locks: dict[str, threading.Lock] = {}
+
+
+def _start_dataspaces(
+    kg_connector: SINDITKGConnector, username: str, *, replace: bool
+) -> list[str] | None:
+    """Start the dataspaces stored in ``kg_connector``'s workspace through
+    :func:`update_dataspace_node`. Returns the URIs of those left without a
+    connector, or ``None`` if the nodes could not be read."""
+    current_graph = kg_connector.get_graph_uri()
     try:
-        nodes = workspace_kg.get_all_dataspace_nodes(skip=0, limit=1000) or []
+        nodes = kg_connector.get_all_dataspace_nodes(skip=0, limit=1000) or []
     except Exception as e:  # noqa: BLE001
         logger.error("Failed to load dataspace nodes for current graph: %s", e)
-        nodes = []
+        return None
 
+    not_running = []
     for node in nodes:
         # The workspace is the graph the node is stored in, whatever the node
         # says: nodes saved before BE-04 may name another user's workspace.
         node.sinditWorkspaceUri = current_graph
         try:
-            update_dataspace_node(
-                node, replace=True, username=username, kg_connector=workspace_kg
+            connector = update_dataspace_node(
+                node, replace=replace, username=username, kg_connector=kg_connector
             )
         except Exception as e:  # noqa: BLE001
             logger.error(
                 "Failed to (re)start dataspace %s: %s", getattr(node, "uri", "?"), e
             )
-
-    with _lock:
-        _initialized_workspaces.add(current_graph)
+            connector = None
+        if connector is None:
+            not_running.append(str(getattr(node, "uri", "?")))
+    return not_running
 
 
 # ----------------------------------------------------------------- KG hook API
