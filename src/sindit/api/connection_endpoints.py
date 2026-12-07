@@ -1,23 +1,85 @@
 from sindit.connectors.setup_connectors import (
+    collect_queued_work,
     initialize_connections_and_properties,
     refresh_connection,
     refresh_property,
+    when_all_ended,
 )
+from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 
 from sindit.util.log import logger
 from sindit.api.api import app
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
-    User,
-    get_current_active_user,
     get_request_workspace,
 )
 from fastapi import Depends, BackgroundTasks, HTTPException
+from fastapi.concurrency import run_in_threadpool
 import threading
 
-# Global flag to track if refresh is running
-_refresh_running = False
+# The refreshes running, one per caller and workspace: (username, workspace
+# graph URI). A refresh makes only another refresh of the same caller in the
+# same workspace wait (409); other users and workspaces are not affected
+# (BE-57).
+_refreshes_running: set[tuple[str, str]] = set()
 _refresh_lock = threading.Lock()
+
+
+def _refresh_key(workspace: RequestWorkspace) -> tuple[str, str]:
+    return (workspace.user.username, workspace.uri)
+
+
+def _begin_refresh(workspace: RequestWorkspace, detail: str) -> tuple[str, str]:
+    """Mark a refresh of the caller in their workspace as running, or answer
+    409 if one is running already."""
+    key = _refresh_key(workspace)
+    with _refresh_lock:
+        if key in _refreshes_running:
+            raise HTTPException(status_code=409, detail=detail)
+        _refreshes_running.add(key)
+    return key
+
+
+def _collecting(collected: list, refresh) -> None:
+    with collect_queued_work(collected):
+        refresh()
+
+
+def _refresh_task(key: tuple[str, str], name: str, refresh):
+    """The background task running ``refresh``: the refresh counts as
+    running until the work it queued or relies on has ended (connection
+    starts with their handshake, property updates), so a client polling the
+    status then reads their outcome (X-05)."""
+
+    def ended():
+        logger.info(f"{name} completed")
+        with _refresh_lock:
+            _refreshes_running.discard(key)
+
+    async def run():
+        queued = []
+        try:
+            logger.info(f"Starting {name}")
+            await run_in_threadpool(_collecting, queued, refresh)
+        except Exception as e:
+            logger.error(f"Error in {name}: {e}")
+        finally:
+            when_all_ended(queued, ended)
+
+    return run
+
+
+def _require_node(workspace: RequestWorkspace, uri: str, node_class, detail: str):
+    """Answer 404 unless ``uri`` is a ``node_class`` node in the caller's
+    workspace: checked before the refresh is queued (X-05). A GraphDB error
+    is not a missing node and reaches the caller as an error."""
+    try:
+        node = workspace.kg.load_node_by_uri(uri)
+    except ValueError:
+        # Not stored, not a valid IRI, or of no known class.
+        node = None
+    if not isinstance(node, node_class):
+        raise HTTPException(status_code=404, detail=detail)
 
 
 @app.post(
@@ -36,7 +98,9 @@ _refresh_lock = threading.Lock()
             },
         },
         409: {
-            "description": "Refresh already in progress",
+            "description": (
+                "A refresh of the caller in the current workspace is running"
+            ),
             "content": {
                 "application/json": {
                     "example": {"detail": "Refresh is already running"}
@@ -51,44 +115,38 @@ async def refresh_connections_and_properties(
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
-    Refresh all connections and properties in the background.
+    Refresh all connections and properties of the caller's current
+    workspace in the background.
 
     This endpoint starts the refresh process asynchronously and returns
-    immediately. Only one refresh can run at a time to prevent conflicts.
+    immediately. One refresh (this or a single connection or property) runs
+    at a time per user and workspace; another answers 409. Poll
+    `GET /connections/refresh/status` until it is idle, then read the nodes
+    again (`isConnected` of a connection).
 
     Parameters:
     - replace: If True, existing connections will be stopped and restarted.
                If False (default), existing connections are kept running and
                only new connections/properties are initialized.
     """
-    global _refresh_running
+    key = _begin_refresh(
+        workspace,
+        "Refresh is already running. Please wait for it to complete.",
+    )
 
-    with _refresh_lock:
-        if _refresh_running:
-            raise HTTPException(
-                status_code=409,
-                detail="Refresh is already running. " "Please wait for it to complete.",
-            )
-        _refresh_running = True
+    def refresh():
+        initialize_connections_and_properties(
+            replace=replace,
+            async_start=True,
+            username=workspace.user.username,
+            kg_connector=workspace.kg,
+        )
 
-    def refresh_with_cleanup():
-        try:
-            logger.info(f"Starting connections/properties refresh (replace={replace})")
-            initialize_connections_and_properties(
-                replace=replace,
-                async_start=True,
-                username=workspace.user.username,
-                kg_connector=workspace.kg,
-            )
-            logger.info("Connections and properties refresh completed")
-        except Exception as e:
-            logger.error(f"Error refreshing connections and properties: {e}")
-        finally:
-            global _refresh_running
-            with _refresh_lock:
-                _refresh_running = False
-
-    background_tasks.add_task(refresh_with_cleanup)
+    background_tasks.add_task(
+        _refresh_task(
+            key, f"connections/properties refresh (replace={replace})", refresh
+        )
+    )
 
     return {
         "message": "Connections and properties refresh started",
@@ -110,15 +168,21 @@ async def refresh_connections_and_properties(
     },
 )
 async def get_refresh_status(
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """
-    Check if any refresh operation is currently running.
-    """
-    global _refresh_running
+    Whether a refresh of the caller in their current workspace is running:
+    `POST /connections/refresh`, `/connection/refresh` or `/property/refresh`.
 
+    It is `running` from the refresh's response until the refresh and the
+    connection starts and property updates it queued or relies on have
+    ended (an MQTT connection: until the broker answered or the attempt
+    failed), then `idle`. Poll it after a refresh until it is idle, then
+    read the nodes again: whether a connection started is its `isConnected`.
+    Refreshes of other users or in other workspaces are not reported.
+    """
     with _refresh_lock:
-        running = _refresh_running
+        running = _refresh_key(workspace) in _refreshes_running
 
     return {"status": "running" if running else "idle", "running": running}
 
@@ -147,65 +211,67 @@ async def get_refresh_status(
             },
         },
         404: {
-            "description": "Connection not found",
+            "description": "No connection with this URI in the current workspace",
             "content": {
                 "application/json": {"example": {"detail": "Connection not found"}}
             },
         },
+        409: {
+            "description": (
+                "A refresh of the caller in the current workspace is running"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {"detail": "Another refresh operation is running."}
+                }
+            },
+        },
     },
 )
-async def refresh_connection_by_uri(
+def refresh_connection_by_uri(
     connection_uri: str,
     replace: bool = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
-    Refresh a specific connection by its URI.
+    Refresh a specific connection by its URI, in the background.
+
+    Answers 404 if the caller's current workspace has no connection with this
+    URI, and 409 while another refresh of the caller in this workspace runs.
+    Poll `GET /connections/refresh/status` until it is idle, then read the
+    connection again (`isConnected`).
 
     Parameters:
     - connection_uri: The URI of the connection to refresh (query parameter)
         - replace: If True, stop and restart the connection.
             If False, only start if not running.
     """
-    global _refresh_running
-
     if not connection_uri:
         raise HTTPException(
             status_code=400, detail="connection_uri parameter is required"
         )
+    _require_node(workspace, connection_uri, Connection, "Connection not found")
 
-    # Check if any refresh is running
-    with _refresh_lock:
-        if _refresh_running:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Another refresh operation is running. "
-                    "Please wait for it to complete."
-                ),
-            )
-        _refresh_running = True
+    key = _begin_refresh(
+        workspace,
+        "Another refresh operation is running. Please wait for it to complete.",
+    )
 
-    def refresh_with_cleanup():
-        try:
-            logger.info(f"Refreshing connection {connection_uri} (replace={replace})")
-            refresh_connection(
-                connection_uri,
-                replace=replace,
-                async_start=True,
-                username=workspace.user.username,
-                kg_connector=workspace.kg,
-            )
-            logger.info(f"Connection {connection_uri} refresh completed")
-        except Exception as e:
-            logger.error(f"Error refreshing connection {connection_uri}: {e}")
-        finally:
-            global _refresh_running
-            with _refresh_lock:
-                _refresh_running = False
+    def refresh():
+        refresh_connection(
+            connection_uri,
+            replace=replace,
+            async_start=True,
+            username=workspace.user.username,
+            kg_connector=workspace.kg,
+        )
 
-    background_tasks.add_task(refresh_with_cleanup)
+    background_tasks.add_task(
+        _refresh_task(
+            key, f"refresh of connection {connection_uri} (replace={replace})", refresh
+        )
+    )
 
     return {
         "message": "Connection refresh started",
@@ -238,65 +304,66 @@ async def refresh_connection_by_uri(
             },
         },
         404: {
-            "description": "Property not found",
+            "description": "No property with this URI in the current workspace",
             "content": {
                 "application/json": {"example": {"detail": "Property not found"}}
             },
         },
+        409: {
+            "description": (
+                "A refresh of the caller in the current workspace is running"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {"detail": "Another refresh operation is running."}
+                }
+            },
+        },
     },
 )
-async def refresh_property_by_uri(
+def refresh_property_by_uri(
     property_uri: str,
     replace: bool = False,
     workspace: RequestWorkspace = Depends(get_request_workspace),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """
-    Refresh a specific property by its URI.
+    Refresh a specific property by its URI, in the background.
+
+    Answers 404 if the caller's current workspace has no property with this
+    URI, and 409 while another refresh of the caller in this workspace runs.
+    Poll `GET /connections/refresh/status` until it is idle.
 
     Parameters:
     - property_uri: The URI of the property to refresh (query parameter)
         - replace: If True, recreate the property.
             If False, only create if it doesn't exist.
     """
-    global _refresh_running
-
     if not property_uri:
         raise HTTPException(
             status_code=400, detail="property_uri parameter is required"
         )
+    _require_node(workspace, property_uri, AbstractAssetProperty, "Property not found")
 
-    # Check if any refresh is running
-    with _refresh_lock:
-        if _refresh_running:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Another refresh operation is running. "
-                    "Please wait for it to complete."
-                ),
-            )
-        _refresh_running = True
+    key = _begin_refresh(
+        workspace,
+        "Another refresh operation is running. Please wait for it to complete.",
+    )
 
-    def refresh_with_cleanup():
-        try:
-            logger.info(f"Refreshing property {property_uri} (replace={replace})")
-            refresh_property(
-                property_uri,
-                replace=replace,
-                async_start=True,
-                username=workspace.user.username,
-                kg_connector=workspace.kg,
-            )
-            logger.info(f"Property {property_uri} refresh completed")
-        except Exception as e:
-            logger.error(f"Error refreshing property {property_uri}: {e}")
-        finally:
-            global _refresh_running
-            with _refresh_lock:
-                _refresh_running = False
+    def refresh():
+        refresh_property(
+            property_uri,
+            replace=replace,
+            async_start=True,
+            username=workspace.user.username,
+            kg_connector=workspace.kg,
+        )
 
-    background_tasks.add_task(refresh_with_cleanup)
+    background_tasks.add_task(
+        _refresh_task(
+            key, f"refresh of property {property_uri} (replace={replace})", refresh
+        )
+    )
 
     return {
         "message": "Property refresh started",

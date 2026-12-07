@@ -43,10 +43,13 @@ import secrets
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
 from passlib.context import CryptContext
 from rdflib import Dataset, URIRef
 
@@ -164,6 +167,12 @@ class FakeMQTTClient:
         self.subscribed.append(topic)
 
 
+def _broker_answers(client):
+    """A network loop that delivers the broker's acceptance, as paho's
+    does once the broker has answered."""
+    client.on_connect(client, None, None, 0, None)
+
+
 class QueuedPool:
     """Keeps the work ``setup_connectors`` submits until ``drain`` runs it, as
     the real pool's threads do after the route has returned."""
@@ -278,8 +287,12 @@ def fresh(api):
         api.connectors.connections.clear()
         api.connectors.properties.clear()
         api.connectors._orphaned_properties.clear()
+        api.connectors._property_updates.clear()
+        api.connectors._connection_updates.clear()
         api.kg_service.reset()
         FakeMQTTClient.unreachable = False
+        # A refresh whose queued work a test never ran counts as running.
+        sys.modules["sindit.api.connection_endpoints"]._refreshes_running.clear()
 
     reset()
     yield api
@@ -577,6 +590,14 @@ def _post_alices_property(api):
     )
     assert response.status_code == 200, response.text
     api.pool.drain()
+    _attempt_ended(api.connectors.connections[_key(api, "alice", CONNECTION)])
+
+
+def _attempt_ended(connector):
+    """The fake broker never answers. Ends the connection attempt without a
+    status, as if paho had given up, so another start may run (a start is
+    reserved until its handshake has ended, B2.5)."""
+    connector._end_handshake()
 
 
 def _deliver(connector, payload):
@@ -2063,6 +2084,7 @@ def test_a_connector_is_started_once_at_a_time(fresh, monkeypatch):
     _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
     key = _key(api, "alice", CONNECTION)
     connector = api.connectors.connections[key]
+    _attempt_ended(connector)
     started = []
     monkeypatch.setattr(
         connector_mqtt.MQTTConnector, "start", lambda self, **kw: started.append(1)
@@ -2084,3 +2106,405 @@ def test_a_connector_is_started_once_at_a_time(fresh, monkeypatch):
     api.connectors._start_connector(key, connector, async_start=True)
     assert len(pool.queued) == 1  # free again once the start finished
     pool.drain()
+
+
+# Refresh state per user and workspace (B2.5: BE-57, X-05).
+
+
+def _refresh_running(api, user):
+    response = api.client.get("/connections/refresh/status", headers=_auth(api, user))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("running" if body["running"] else "idle")
+    return body["running"]
+
+
+def _refresh(api, user, path, **params):
+    return api.client.post(path, params=params, headers=_auth(api, user))
+
+
+def _switch(api, user, workspace_name):
+    response = api.client.post(
+        "/ws/switch",
+        params={"workspace_name": workspace_name},
+        headers=_auth(api, user),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["uri"].strip()
+
+
+def _save_alices_connection(api):
+    _in_graph(api, "alice").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="alice.invalid", port=1883)
+    )
+
+
+@pytest.fixture
+def held(fresh, monkeypatch):
+    """Alice's bulk refresh in her workspace is held in its background task
+    (``release`` lets it go); the route answers once the task has run, so it
+    is posted in a thread of its own."""
+    api = fresh
+    endpoints = sys.modules["sindit.api.connection_endpoints"]
+    _save_alices_connection(api)
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    started, release = threading.Event(), threading.Event()
+    refresh = endpoints.initialize_connections_and_properties
+
+    def held_refresh(**kwargs):
+        if kwargs["kg_connector"].get_graph_uri() == api.workspaces["alice"]:
+            started.set()
+            release.wait(timeout=MEET_TIMEOUT)
+        return refresh(**kwargs)
+
+    monkeypatch.setattr(
+        endpoints, "initialize_connections_and_properties", held_refresh
+    )
+    responses = []
+    thread = threading.Thread(
+        target=lambda: responses.append(
+            TestClient(api.app).post(
+                "/connections/refresh", headers=_auth(api, "alice")
+            )
+        )
+    )
+    thread.start()
+    try:
+        assert started.wait(timeout=MEET_TIMEOUT)
+        yield api
+    finally:
+        release.set()
+        thread.join(timeout=MEET_TIMEOUT)
+    assert responses[0].status_code == 200, responses[0].text
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    connector.thread.join(timeout=MEET_TIMEOUT)  # the broker has answered
+    assert _refresh_running(api, "alice") is False
+
+
+def test_one_users_refresh_does_not_make_another_wait(held):
+    """BE-57: while Alice's refresh runs, Bob's refresh starts (200, not 409)
+    and his status is idle; only another refresh of Alice in her workspace
+    answers 409, and her status is running until her refresh has ended."""
+    api = held
+    assert _refresh_running(api, "alice") is True
+    assert _refresh_running(api, "bob") is False
+
+    response = _refresh(api, "bob", "/connections/refresh")
+    assert response.status_code == 200, response.text
+    again = _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+    assert again.status_code == 409, again.text
+
+
+def test_a_refresh_does_not_make_the_same_user_wait_in_another_workspace(held):
+    """BE-57: the state is per workspace too: Alice's refresh held in her
+    workspace leaves her other workspace idle, and a refresh there starts;
+    back in the first workspace her refresh is still running."""
+    api = held
+    home = api.workspaces["alice"].rsplit("/", 1)[1]
+    try:
+        assert _switch(api, "alice", "b25-other") != api.workspaces["alice"]
+        assert _refresh_running(api, "alice") is False
+        response = _refresh(api, "alice", "/connections/refresh")
+        assert response.status_code == 200, response.text
+    finally:
+        assert _switch(api, "alice", home) == api.workspaces["alice"]
+    assert _refresh_running(api, "alice") is True
+
+
+@pytest.mark.parametrize(
+    "path, parameter, uri",
+    [
+        ("/connection/refresh", "connection_uri", EX + "unknown"),
+        ("/connection/refresh", "connection_uri", NEW),  # only in Bob's workspace
+        ("/connection/refresh", "connection_uri", PROPERTY),  # not a connection
+        ("/connection/refresh", "connection_uri", "not an IRI"),
+        ("/property/refresh", "property_uri", EX + "unknown"),
+        ("/property/refresh", "property_uri", NEW),
+        ("/property/refresh", "property_uri", CONNECTION),  # not a property
+    ],
+)
+def test_refreshing_an_unknown_uri_answers_404(
+    fresh, monkeypatch, path, parameter, uri
+):
+    """X-05: a URI that is not a connection (or property) of the caller's
+    workspace answers 404 before anything is queued, and leaves no refresh
+    running."""
+    api = fresh
+    endpoints = sys.modules["sindit.api.connection_endpoints"]
+    _save_alices_connection(api)
+    _in_graph(api, "alice").save_node(
+        StreamingProperty(**_streaming_property("alice's"))
+    )
+    _in_graph(api, "bob").save_node(
+        Connection(uri=NEW, type="mqtt", host="bob.invalid", port=1883)
+    )
+    queued = []
+    for name in ("refresh_connection", "refresh_property"):
+        monkeypatch.setattr(endpoints, name, lambda *a, **k: queued.append(a))
+
+    response = _refresh(api, "alice", path, **{parameter: uri})
+
+    assert response.status_code == 404, response.text
+    assert queued == []
+    assert _refresh_running(api, "alice") is False
+
+
+def test_the_status_stays_running_until_the_queued_start_has_ended(fresh, monkeypatch):
+    """X-05: a refresh queues its connection's start in the pool and answers;
+    the status stays running until that start has ended, so a client polling
+    it then reads the start's outcome."""
+    api = fresh
+    _save_alices_connection(api)
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    connecting, refuse = threading.Event(), threading.Event()
+
+    def slow_refusal(self, host, port, keepalive):
+        connecting.set()
+        refuse.wait(timeout=MEET_TIMEOUT)
+        raise ConnectionRefusedError("broker unreachable")
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", slow_refusal)
+    try:
+        response = _refresh(
+            api, "alice", "/connection/refresh", connection_uri=CONNECTION
+        )
+        assert response.status_code == 200, response.text
+        assert connecting.wait(timeout=MEET_TIMEOUT)
+        assert _refresh_running(api, "alice") is True
+    finally:
+        refuse.set()
+        pool.shutdown(wait=True)
+
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is False
+
+
+def test_the_status_stays_running_until_the_broker_has_answered(fresh, monkeypatch):
+    """Round 1, finding 1: an MQTT start returns once its network loop runs;
+    the broker's answer, and the status it writes, come later. The refresh
+    is running until then."""
+    api = fresh
+    _save_alices_connection(api)
+    answer = threading.Event()
+
+    def late_answer(self):
+        answer.wait(timeout=MEET_TIMEOUT)
+        _broker_answers(self)
+
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", late_answer)
+    response = _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+    assert response.status_code == 200, response.text
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    try:
+        assert _refresh_running(api, "alice") is True
+        assert _node(api, "alice", CONNECTION).isConnected is None
+    finally:
+        answer.set()
+        connector.thread.join(timeout=MEET_TIMEOUT)
+
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_refresh_waits_for_the_start_already_queued(fresh, monkeypatch):
+    """Round 1, finding 2: a saved connection's start waits in the pool; a
+    refresh without replace does not start it a second time, and is running
+    until that queued start has ended."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    assert len(pool.queued) == 1
+
+    response = _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+    assert response.status_code == 200, response.text
+    assert len(pool.queued) == 1  # not started twice
+    assert _refresh_running(api, "alice") is True
+
+    pool.drain()
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    connector.thread.join(timeout=MEET_TIMEOUT)
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_property_refresh_waits_for_the_update_already_queued(fresh, monkeypatch):
+    """Round 1, finding 2, for properties: a saved property's update waits
+    in the pool; a refresh without replace leaves it to that update, and is
+    running until it has ended."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+    assert len(pool.queued) == 1
+
+    response = _refresh(api, "alice", "/property/refresh", property_uri=PROPERTY)
+    assert response.status_code == 200, response.text
+    assert len(pool.queued) == 1
+    assert _refresh_running(api, "alice") is True
+
+    pool.drain()
+    assert _refresh_running(api, "alice") is False
+    assert _key(api, "alice", PROPERTY) in api.connectors.properties
+
+
+def test_a_refused_connection_is_not_connected_when_the_refresh_ends(
+    fresh, monkeypatch
+):
+    """Round 2, finding 1: paho reports a refused connection (CONNACK with a
+    failure code) through ``on_connect`` too. The refresh ends with the
+    connection not connected, and nothing is subscribed."""
+    api = fresh
+    _save_alices_connection(api)
+    _in_graph(api, "alice").save_node(
+        StreamingProperty(**_streaming_property("alice's"))
+    )
+    refused = ReasonCode(PacketTypes.CONNACK, "Not authorized")
+
+    def refusal(client):
+        client.on_connect(client, None, None, refused, None)
+
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", refusal)
+
+    response = _refresh(api, "alice", "/connections/refresh")
+    assert response.status_code == 200, response.text
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    connector.thread.join(timeout=MEET_TIMEOUT)
+
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is False
+    assert connector.client.subscribed == []
+
+
+def test_a_refresh_during_the_handshake_waits_for_it(fresh, monkeypatch):
+    """Round 2, finding 2: Alice's connection started, the broker has not
+    answered yet. A default refresh neither stops nor restarts it, and is
+    running until the broker's answer has been written."""
+    api = fresh
+    connects = []
+    connect = FakeMQTTClient.connect
+
+    def counted(self, host, port, keepalive):
+        connects.append(host)
+        return connect(self, host, port, keepalive)
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", counted)
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    assert connects == ["alice.invalid"]
+
+    response = _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+    assert response.status_code == 200, response.text
+    assert connects == ["alice.invalid"]  # not restarted
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is connector
+    assert _refresh_running(api, "alice") is True
+
+    _broker_answers(connector.client)
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_refresh_waits_for_a_connection_update_under_way(fresh, monkeypatch):
+    """Round 2, finding 2: while a save of Alice's connection builds its
+    connector, a default refresh leaves the connection to that save and is
+    running until the save's start has ended."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    _save_alices_connection(api)
+    building, build = threading.Event(), threading.Event()
+    create = api.connectors.create_connector
+
+    def slow_create(*args, **kwargs):
+        building.set()
+        build.wait(timeout=MEET_TIMEOUT)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(api.connectors, "create_connector", slow_create)
+    responses = []
+    thread = threading.Thread(
+        target=lambda: responses.append(
+            TestClient(api.app).post(
+                "/kg/connection",
+                json=_mqtt_connection("alice.invalid"),
+                headers=_auth(api, "alice"),
+            )
+        )
+    )
+    thread.start()
+    try:
+        assert building.wait(timeout=MEET_TIMEOUT)
+        response = _refresh(
+            api, "alice", "/connection/refresh", connection_uri=CONNECTION
+        )
+        assert response.status_code == 200, response.text
+        assert _refresh_running(api, "alice") is True
+    finally:
+        build.set()
+        thread.join(timeout=MEET_TIMEOUT)
+
+    assert responses[0].status_code == 200, responses[0].text
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    connector.thread.join(timeout=MEET_TIMEOUT)
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(fresh, monkeypatch):
+    """Round 3, finding 2: save A of Alice's connection is still building
+    when save B installs and starts its connector; B's broker has not
+    answered yet. A default refresh (A still holds its ticket) is running
+    until B's answer has been written, also after A has ended."""
+    api = fresh
+    _save_alices_connection(api)
+    answer = threading.Event()
+
+    def late_answer(self):
+        answer.wait(timeout=MEET_TIMEOUT)
+        _broker_answers(self)
+
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", late_answer)
+    building, build = threading.Event(), threading.Event()
+    create = api.connectors.create_connector
+
+    def first_create_waits(*args, **kwargs):
+        if not building.is_set():
+            building.set()
+            build.wait(timeout=MEET_TIMEOUT)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(api.connectors, "create_connector", first_create_waits)
+    responses = []
+    save_a = threading.Thread(
+        target=lambda: responses.append(
+            TestClient(api.app).post(
+                "/kg/connection",
+                json=_mqtt_connection("alice.invalid"),
+                headers=_auth(api, "alice"),
+            )
+        )
+    )
+    save_a.start()
+    try:
+        assert building.wait(timeout=MEET_TIMEOUT)
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        connector_b = api.connectors.connections[_key(api, "alice", CONNECTION)]
+
+        response = _refresh(
+            api, "alice", "/connection/refresh", connection_uri=CONNECTION
+        )
+        assert response.status_code == 200, response.text
+        assert _refresh_running(api, "alice") is True
+    finally:
+        build.set()
+        save_a.join(timeout=MEET_TIMEOUT)
+    assert responses[0].status_code == 200, responses[0].text
+    assert _refresh_running(api, "alice") is True  # B has no answer yet
+
+    answer.set()
+    connector_b.thread.join(timeout=MEET_TIMEOUT)
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is True

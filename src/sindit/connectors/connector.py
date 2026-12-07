@@ -17,6 +17,13 @@ class Connector:
     # (``retire``): it then writes no status.
     retired: bool = False
     status_lock = None
+    # Set by a connector whose ``start`` returns before its status is known
+    # (MQTT: when the broker answers): a future resolved once that status is
+    # written, or the start failed or was stopped (B2.5, X-05).
+    handshake = None
+    # Resolved when the connector's latest start has ended, its handshake
+    # included (``setup_connectors._start_connector``).
+    start_ended = None
 
     def __init__(self):
         self._observers = {}
