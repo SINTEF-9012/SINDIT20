@@ -681,6 +681,7 @@ class SINDITKGConnector:
         overwrite: bool = True,  # otherwise, keep both old and new data
         uri_class_mapping: dict = NodeURIClassMapping,
         changed_keys: set | None = None,
+        clear_when_changed: dict | None = None,
     ) -> bool:
         """PATCH-style update of a node in the knowledge graph.
 
@@ -701,6 +702,11 @@ class SINDITKGConnector:
         If ``changed_keys`` is given, the keys whose stored values the
         update changed are added to it once it has succeeded (values that
         are nested nodes without a uri count as changed).
+
+        ``clear_when_changed`` maps a node class to ``(triggers, cleared)``:
+        for a node of that class (or a subclass), if a key of ``triggers``
+        changes, the stored values of the keys in ``cleared`` are deleted in
+        the same update (values the update itself gives them are kept).
         """
         if "uri" not in node_dict:
             raise Exception("Node uri is required")
@@ -817,6 +823,19 @@ class SINDITKGConnector:
                 differs = not after <= before
             if differs:
                 changed.add(key)
+
+        for cls, (triggers, cleared) in (clear_when_changed or {}).items():
+            if not (issubclass(node_class, cls) and changed & set(triggers)):
+                continue
+            for key in cleared:
+                predicate = node_class.mapping.get(key)
+                if isinstance(predicate, MapTo):
+                    predicate = predicate.value
+                if predicate is None:
+                    continue
+                for triple in g_old.triples((s, predicate, None)):
+                    if triple not in g:
+                        g_remove.add(triple)
 
         # Blank-node objects (children saved without a uri) cannot be named
         # in a delete; they are matched in the store by subject and predicate.

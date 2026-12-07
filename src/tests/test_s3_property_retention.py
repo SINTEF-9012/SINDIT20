@@ -427,6 +427,54 @@ def test_a_bucket_change_whose_lookup_fails_clears_the_old_url(stored):
     _object_kept()
 
 
+def test_the_old_url_is_cleared_in_the_update_that_changes_the_bucket(fresh):
+    """BE-18 (B3.3): the new bucket and the removal of the old URL are one
+    graph update, so no reader sees the new bucket with the old URL, and a
+    failed update leaves both as they were."""
+    api = fresh
+    kg = api.kg.for_graph(EX + "graph")
+    kg.save_node(
+        S3ObjectProperty(
+            uri=PROPERTY,
+            bucket=BUCKET,
+            key=KEY,
+            propertyValue="https://s3.invalid/old",
+            urlMode="download",
+        )
+    )
+    clear = {
+        S3ObjectProperty: (
+            {"bucket", "key", "propertyConnection"},
+            {"propertyValue", "propertyValueTimestamp", "urlMode"},
+        )
+    }
+    updates = []
+    real_update = api.kg_service.graph_update
+    with mock.patch.object(
+        api.kg_service,
+        "graph_update",
+        side_effect=lambda q: updates.append(q) or real_update(q),
+    ):
+        changed = set()
+        kg.update_node(
+            {"uri": PROPERTY, "bucket": "other", "label": "same"},
+            changed_keys=changed,
+            clear_when_changed=clear,
+        )
+
+    assert len(updates) == 1
+    assert "bucket" in changed
+    node = kg.load_node_by_uri(PROPERTY)
+    assert str(node.bucket) == "other"
+    assert node.propertyValue is None and node.urlMode is None
+
+    kg.update_node({"uri": PROPERTY, "propertyValue": "https://s3.invalid/new"})
+    kg.update_node({"uri": PROPERTY, "bucket": "other"}, clear_when_changed=clear)
+    assert str(kg.load_node_by_uri(PROPERTY).propertyValue) == (
+        "https://s3.invalid/new"
+    )
+
+
 def test_a_descriptive_node_update_keeps_the_running_property(stored):
     """BE-18 (B3.3): changing only the label and description does not rebuild
     the running property."""

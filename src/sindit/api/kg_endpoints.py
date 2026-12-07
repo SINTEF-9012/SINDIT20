@@ -622,7 +622,13 @@ def update_node(
     try:
         changed = set()
         result = workspace.kg.update_node(
-            node, overwrite=overwrite, changed_keys=changed
+            node,
+            overwrite=overwrite,
+            changed_keys=changed,
+            # An S3 property's URL is for the object named before: removed
+            # in the same update that changes the object (BE-18), until the
+            # rebuilt property publishes one (the old object is kept, BE-17).
+            clear_when_changed={S3ObjectProperty: (_S3_OBJECT_KEYS, _S3_URL_KEYS)},
         )
         if result:
             _refresh_runtime(node["uri"], changed, workspace)
@@ -652,6 +658,7 @@ _DESCRIPTIVE_KEYS = frozenset(
 
 # The keys naming an S3 property's object: its URL is for that object only.
 _S3_OBJECT_KEYS = frozenset({"bucket", "key", "propertyConnection"})
+_S3_URL_KEYS = frozenset({"propertyValue", "propertyValueTimestamp", "urlMode"})
 
 
 def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> None:
@@ -667,18 +674,6 @@ def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> Non
         return
     username = workspace.user.username
     if isinstance(stored, AbstractAssetProperty):
-        if isinstance(stored, S3ObjectProperty) and changed & _S3_OBJECT_KEYS:
-            # The URL was for the object named before: cleared until the
-            # rebuilt property publishes one for the new object (the old
-            # object is kept, BE-17).
-            workspace.kg.update_node(
-                {
-                    "uri": uri,
-                    "propertyValue": None,
-                    "propertyValueTimestamp": None,
-                    "urlMode": None,
-                }
-            )
         update_property_node(
             stored,
             replace=True,
