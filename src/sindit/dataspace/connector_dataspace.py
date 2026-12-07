@@ -35,6 +35,7 @@ from sindit.dataspace.edc_mapping import (
     is_legacy_asset,
     legacy_edc_asset_id,
 )
+from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
 
@@ -92,36 +93,18 @@ class DataspaceConnector(Connector):
     # ------------------------------------------------------------------ status
 
     def update_connection_status(self, is_connected: bool) -> None:
-        """Persist health status onto ``DataspaceManagement.isActive``.
-
-        Mirrors the base-class helper for ``Connection``/``isConnected``:
-        load the full node, mutate the status field, and call ``save_node``.
-        ``save_node`` deletes every triple for the subject (``?s ?p ?o``)
-        before re-inserting the serialized graph, so any pre-existing
-        duplicate ``isActive`` triples in the graph get collapsed back to a
-        single value.
-
-        ``DataspaceManagement`` is not part of ``NodeURIClassMapping``
-        (which is what the base class' ``load_node_by_uri`` uses by default),
-        so we go through :meth:`SINDITKGConnector.get_dataspace_node_by_uri`
-        which wires the right ``DataspaceURIClassMapping``.
-        """
+        """Persist health status onto ``DataspaceManagement.isActive``:
+        only that value, in one update that replaces every stored value and
+        writes nothing if the dataspace is not stored, so a published list
+        or an edit saved meanwhile is kept (BE-23)."""
         self.is_connected = is_connected
         try:
-            node = self.kg_connector.get_dataspace_node_by_uri(self.uri)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(
-                "Failed to load dataspace %s for status update: %s", self.uri, e
+            self.kg_connector.set_node_flag(
+                self.uri,
+                DataspaceManagement.CLASS_URI,
+                DataspaceManagement.mapping["isActive"],
+                is_connected,
             )
-            return
-        if node is None:
-            logger.warning(
-                "Dataspace %s not found in KG; skipping isActive update", self.uri
-            )
-            return
-        node.isActive = bool(is_connected)
-        try:
-            self.kg_connector.save_node(node)
         except Exception as e:  # noqa: BLE001
             logger.warning(
                 "Failed to persist isActive=%s on dataspace %s: %s",

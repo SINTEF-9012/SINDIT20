@@ -1,0 +1,15 @@
+# Delete the values of the given predicates of a node stored when the update
+# runs (so a value written since the node was read goes too), and only while
+# the node has the class it was looked up with.
+DELETE {
+  GRAPH [graph_uri] {
+    [node_uri] ?predicate ?old .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    [node_uri] a [class_uri] .
+    VALUES ?predicate { [predicates] }
+    [node_uri] ?predicate ?old .
+  }
+};

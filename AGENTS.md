@@ -161,6 +161,8 @@ Observer pattern implementation for data source integration:
 - `load_nodes_by_class()` - Paginated loading by type
 - `save_node()` - Create/update nodes
 - `delete_node()` - Remove nodes
+- `update_node()` - PATCH: replaces the values of the given keys as stored when the update runs; a nested node with a uri is only linked (its own triples are left alone); writes nothing if the node no longer has the class it was looked up with (BE-35, BE-36)
+- `update_node_values()`, `add_node_values()`, `remove_node_values()`, `set_node_flag()`, `set_connection_status()` - Background writers (property values, AI results, connection/deployment/dataspace status) and publish/unpublish (members of a dataspace's published list) write only their own values in one update, never a whole node they loaded, so edits made meanwhile are kept (BE-23). A property value is written only while the data type it was converted with is stored
 - `find_node_by_attribute()` - Advanced search
 - `get_relationships_by_node()` - Load relationships
 - Named graph support: `for_graph(graph_uri)` returns a connector bound to one workspace graph for its whole life (its `set_graph_uri()` raises). Code that works on a workspace gets such a connector passed to it (`kg_connector`, required on the setup functions). The shared `sindit_kg_connector` is the root: it has no workspace graph, no login changes it, and a workspace query on it raises `NoWorkspaceGraph`; it makes bound connectors and runs the global queries (units, data types, node and relationship types, the named-graph list) (BE-01, decision 26, "B2 design" in docs/review-2026-12-fix-plan.md)
@@ -283,7 +285,8 @@ Routes and dependencies that call GraphDB, Keycloak, EDC, a model endpoint or th
 ## SPARQL Queries
 Query templates in `knowledge_graph/queries/`:
 - `load_node.sparql`, `load_nodes.sparql`
-- `delete_node.sparql`, `delete_nodes.sparql`, `delete_predicate_objects.sparql` (all values of one predicate, at write time)
+- `delete_node.sparql`, `delete_nodes.sparql`, `delete_node_values.sparql` (all values of the given predicates, at write time, class-guarded)
+- `update_if_matches.sparql`, `change_node_values.sparql` (targeted value writes of one node, class-guarded)
 - `insert_data.sparql`, `insert_delete.sparql`
 - `get_uris_by_class_uri.sparql`, `node_has_triples.sparql` (create-only check)
 - `advanced_search_node.sparql`
