@@ -11,7 +11,7 @@ so that retry / logging behaviour stays consistent with the rest of SINDIT.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -28,6 +28,11 @@ def _status(response: requests.Response) -> str:
 
 class EDCManagementClientError(Exception):
     """Raised on any unrecoverable interaction with the EDC Management API."""
+
+
+class EDCAssetOwnedElsewhere(EDCManagementClientError):
+    """An asset with the id to publish exists and belongs to another owner, so
+    it is not overwritten (BE-15)."""
 
 
 class EDCManagementClient:
@@ -190,8 +195,16 @@ class EDCManagementClient:
             )
         return response.json()
 
-    def create_asset(self, asset_payload: dict) -> str:
+    def create_asset(
+        self,
+        asset_payload: dict,
+        may_replace: Callable[[dict], bool] | None = None,
+    ) -> str:
         """Create an asset, falling back to update if it already exists.
+
+        With ``may_replace``, an existing asset is read first and updated only
+        if ``may_replace(existing)`` is true; otherwise
+        :class:`EDCAssetOwnedElsewhere` is raised and the asset is unchanged.
 
         Returns the asset @id.
         """
@@ -207,6 +220,13 @@ class EDCManagementClient:
                 raise EDCManagementClientError(
                     "Asset already exists but no @id provided for update"
                 )
+            if may_replace is not None:
+                existing = self.get_asset(asset_id)
+                if existing is not None and not may_replace(existing):
+                    raise EDCAssetOwnedElsewhere(
+                        f"EDC asset {asset_id} belongs to another dataspace or "
+                        "workspace; not updated"
+                    )
             self.update_asset(asset_id, asset_payload)
             return asset_id
         raise EDCManagementClientError(f"Failed to create asset: {_status(response)}")
@@ -220,10 +240,15 @@ class EDCManagementClient:
                 f"Failed to update asset {asset_id}: " f"{_status(response)}"
             )
 
-    def delete_asset(self, asset_id: str) -> bool:
+    def delete_asset(self, asset_id: str, delete_agreements: bool = True) -> bool:
+        """Delete an asset. If contract agreements block it (409), they are
+        deleted first, unless ``delete_agreements`` is false: then the asset
+        is kept and False returned."""
         response = self._request(
             "DELETE", f"/v3/assets/{asset_id}", ok_statuses=(200, 204, 404, 409)
         )
+        if response.status_code == 409 and not delete_agreements:
+            return False
         if response.status_code == 409:
             # Asset is locked by one or more contract agreements. Delete them
             # first, then retry.

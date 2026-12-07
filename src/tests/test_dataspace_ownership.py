@@ -59,7 +59,7 @@ class FakeEDC:
     def create_policy_definition(self, payload):
         return payload["@id"]
 
-    def create_asset(self, payload):
+    def create_asset(self, payload, may_replace=None):
         self.assets[payload["@id"]] = payload
         return payload["@id"]
 
@@ -70,7 +70,7 @@ class FakeEDC:
         self.deleted_cds.append(cd_id)
         return True
 
-    def delete_asset(self, asset_id):
+    def delete_asset(self, asset_id, delete_agreements=True):
         self.deleted_assets.append(asset_id)
         self.assets.pop(asset_id, None)
         return True

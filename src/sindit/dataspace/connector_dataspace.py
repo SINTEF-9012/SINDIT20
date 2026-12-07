@@ -27,7 +27,8 @@ from sindit.dataspace.edc_mapping import (
     build_default_public_policy,
     build_http_asset,
     contract_definition_id_for,
-    sindit_uri_to_edc_asset_id,
+    edc_asset_id,
+    legacy_edc_asset_id,
 )
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
@@ -178,6 +179,11 @@ class DataspaceConnector(Connector):
         The callback API key is inlined into the data address as ``authCode``
         so the EDC data plane can authenticate to the dedicated
         ``GET /dataspace/node`` callback endpoint.
+
+        The asset id includes this dataspace node and its workspace
+        (:func:`edc_asset_id`). An existing asset with that id is updated only
+        if it was published by this dataspace node in this workspace;
+        otherwise ``EDCAssetOwnedElsewhere`` is raised (BE-15).
         """
         asset_payload = build_http_asset(
             node,
@@ -186,7 +192,9 @@ class DataspaceConnector(Connector):
             workspace_uri=self.sindit_workspace_uri,
             callback_api_key=self.__sindit_callback_key,
         )
-        asset_id = self.client.create_asset(asset_payload)
+        asset_id = self.client.create_asset(
+            asset_payload, may_replace=self._published_here
+        )
         self.client.create_contract_definition(
             build_contract_definition(asset_id, DEFAULT_PUBLIC_POLICY_ID)
         )
@@ -198,8 +206,16 @@ class DataspaceConnector(Connector):
         )
         return asset_id
 
+    def _asset_id(self, node_uri: str) -> str:
+        return edc_asset_id(node_uri, self.uri, self.sindit_workspace_uri)
+
+    def _published_here(self, asset: Any) -> bool:
+        """True if ``asset`` was published by this dataspace node in this
+        workspace (an asset without a workspace does not count)."""
+        return asset_belongs_to(asset, self.uri, self.sindit_workspace_uri, strict=True)
+
     def unpublish_node(self, node_uri: str) -> bool:
-        asset_id = sindit_uri_to_edc_asset_id(node_uri)
+        asset_id = self._asset_id(node_uri)
         cd_id = contract_definition_id_for(asset_id)
         cd_deleted = self.client.delete_contract_definition(cd_id)
         asset_deleted = self.client.delete_asset(asset_id)
@@ -243,6 +259,13 @@ class DataspaceConnector(Connector):
         - Re-publishes every locally listed node (the static API key never
           changes so this mainly serves to reconcile the EDC catalog).
         - Removes any SINDIT-prefixed asset in the EDC that isn't listed.
+        - Moves offers published under the id scheme before decision 4
+          (:func:`legacy_edc_asset_id`) to the current ids: once a listed
+          node is published under its current id, the old asset of that node
+          (if this dataspace published it) loses its contract definition and
+          is deleted, unless a contract agreement references it: then it is
+          kept, so the agreement still works. Nothing is done twice, so every
+          sync can run it (see README, "Dataspace offers").
         Returns a small summary dict for logging / API responses.
         """
         self._ensure_public_policy()
@@ -250,7 +273,8 @@ class DataspaceConnector(Connector):
         local_uris = _extract_node_uris(
             getattr(dataspace_node, "dataspaceAssets", None)
         )
-        local_asset_ids = {sindit_uri_to_edc_asset_id(u): u for u in local_uris}
+        local_asset_ids = {self._asset_id(u): u for u in local_uris}
+        legacy_asset_ids = {legacy_edc_asset_id(u): u for u in local_uris}
 
         # Inventory of what's currently in EDC under our prefix.
         try:
@@ -269,6 +293,7 @@ class DataspaceConnector(Connector):
         # Always re-publish every locally listed node to keep the EDC catalog
         # in sync with the KG. EDC's create-asset upsert (409 -> PUT) makes this safe.
         published = 0
+        published_uris: set[str] = set()
         for asset_id, node_uri in local_asset_ids.items():
             try:
                 node = (
@@ -283,11 +308,19 @@ class DataspaceConnector(Connector):
                     continue
                 self.publish_node(node)
                 published += 1
+                published_uris.add(node_uri)
             except Exception as e:
                 logger.error("Failed to publish %s during sync: %s", node_uri, e)
 
         removed = 0
         for asset_id in remote_ids - set(local_asset_ids.keys()):
+            node_uri = legacy_asset_ids.get(asset_id)
+            if node_uri is not None:
+                # Still listed: the offer moves to its current id only once
+                # that is published, and keeps its agreements.
+                if node_uri in published_uris:
+                    self._retire_legacy_asset(asset_id, node_uri)
+                continue
             try:
                 self.client.delete_contract_definition(
                     contract_definition_id_for(asset_id)
@@ -305,6 +338,31 @@ class DataspaceConnector(Connector):
         }
         logger.info("Dataspace %s sync: %s", self.uri, summary)
         return summary
+
+    def _retire_legacy_asset(self, asset_id: str, node_uri: str) -> None:
+        """Remove the offer of ``node_uri`` under its pre-decision-4 id:
+        its contract definition, then the asset unless a contract agreement
+        references it (decision 11 is open, so agreements are not deleted)."""
+        try:
+            self.client.delete_contract_definition(contract_definition_id_for(asset_id))
+            if self.client.delete_asset(asset_id, delete_agreements=False):
+                logger.info(
+                    "Dataspace %s: moved %s from EDC asset %s to %s",
+                    self.uri,
+                    node_uri,
+                    asset_id,
+                    self._asset_id(node_uri),
+                )
+            else:
+                logger.info(
+                    "Dataspace %s: kept EDC asset %s (old id of %s) for its "
+                    "contract agreements; it is no longer offered",
+                    self.uri,
+                    asset_id,
+                    node_uri,
+                )
+        except EDCManagementClientError as e:
+            logger.error("Failed to move EDC asset %s: %s", asset_id, e)
 
 
 def _extract_node_uris(dataspace_assets: Iterable[Any] | None) -> list[str]:
