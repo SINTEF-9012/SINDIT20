@@ -4,7 +4,8 @@ The Telegraf configurations read their InfluxDB tokens from the environment,
 and the repository's gitleaks configuration (`.gitleaks.toml`, used by the
 pre-commit hook) flags a literal token in them.
 
-The configuration checks only read files. The gitleaks checks run the hook's
+The configuration checks only read files. The allowlist exempts no file, only
+the SonarQube badge links in the top-level README. The gitleaks checks run the hook's
 command (`gitleaks protect --staged` with the repository config) on staged
 files in a temporary git repository; they need a gitleaks binary, named by
 `GITLEAKS_BIN` or found on PATH, and are skipped without one. Their tokens are
@@ -46,6 +47,11 @@ GITLEAKS_V8_ALLOWLIST_KEYS = {
     "commits",
     "stopwords",
 }
+
+
+def _random_token():
+    """A token shaped like an InfluxDB API token (URL-safe base64, 64 bytes)."""
+    return base64.urlsafe_b64encode(secrets.token_bytes(64)).decode()
 
 
 def _credential_values(node, where=""):
@@ -94,17 +100,41 @@ def test_gitleaks_config_has_rules():
     )
 
 
-def test_gitleaks_allowlist_is_exact():
-    config = tomllib.loads(GITLEAKS_CONFIG.read_text())
-    allowlist = config.get("allowlist", {})
+def _allowlist():
+    return tomllib.loads(GITLEAKS_CONFIG.read_text()).get("allowlist", {})
+
+
+def test_gitleaks_allowlist_exempts_no_file():
+    allowlist = _allowlist()
     unknown = set(allowlist) - GITLEAKS_V8_ALLOWLIST_KEYS
     assert not unknown, f"keys gitleaks v8 ignores: {sorted(unknown)}"
-    paths = allowlist.get("paths", [])
-    assert paths == [r"^README\.md$"]
-    for pattern in paths:
-        assert pattern.startswith("^") and pattern.endswith("$"), pattern
-        for path in (TOYFACTORY_CONF, "ruuvitag/README.md", DEV_ENV):
-            assert not re.search(pattern, path), (pattern, path)
+    assert not allowlist.get("paths"), "no file may be exempt"
+    assert not allowlist.get("commits")
+    assert not allowlist.get("stopwords")
+
+
+def test_gitleaks_allowlist_covers_only_badge_links():
+    allowlist = _allowlist()
+    assert allowlist.get("regexTarget") == "line"
+    patterns = [re.compile(pattern) for pattern in allowlist.get("regexes", [])]
+    assert len(patterns) == 1
+    badge_lines = [
+        line
+        for line in (REPO / "README.md").read_text().splitlines()
+        if "project_badges" in line
+    ]
+    assert badge_lines, "the README's badge links are gone; drop the exception"
+    # Booleans only, so no line is printed.
+    assert [bool(patterns[0].search(line)) for line in badge_lines] == [True] * len(
+        badge_lines
+    )
+    token = _random_token()
+    for line in (
+        f'    token = "{token}"',
+        f"INFLUX_TOKEN={token}",
+        f"https://example.org/api/project_badges/measure?token={token}",
+    ):
+        assert not patterns[0].search(line), "the exception covers a plain token"
 
 
 # --- gitleaks itself, as the pre-commit hook runs it -------------------------
@@ -118,11 +148,6 @@ needs_gitleaks = pytest.mark.skipif(
     _gitleaks() is None or shutil.which("git") is None,
     reason="gitleaks (GITLEAKS_BIN or PATH) and git are needed",
 )
-
-
-def _random_token():
-    """A token shaped like an InfluxDB API token (URL-safe base64, 64 bytes)."""
-    return base64.urlsafe_b64encode(secrets.token_bytes(64)).decode()
 
 
 def _scan_staged(tmp_path, files):
@@ -164,7 +189,8 @@ def _scan_staged(tmp_path, files):
 @needs_gitleaks
 def test_gitleaks_flags_literal_token_in_telegraf_config(tmp_path):
     committed = (REPO / TOYFACTORY_CONF).read_text()
-    assert "${INFLUX_TOKEN}" in committed
+    has_placeholder = "${INFLUX_TOKEN}" in committed
+    assert has_placeholder, f"{TOYFACTORY_CONF} has no ${{INFLUX_TOKEN}}"
     leaked = committed.replace("${INFLUX_TOKEN}", _random_token())
     findings = _scan_staged(tmp_path, {TOYFACTORY_CONF: leaked})
     assert [file for _, file in findings] == [TOYFACTORY_CONF]
@@ -172,25 +198,29 @@ def test_gitleaks_flags_literal_token_in_telegraf_config(tmp_path):
 
 @needs_gitleaks
 def test_gitleaks_passes_committed_ruuvitag_files(tmp_path):
-    files = {
-        str(path.relative_to(REPO)): path.read_text()
-        for path in sorted((REPO / "ruuvitag").rglob("*"))
-        if path.is_file() and path.suffix in {".conf", ".md", ".py"}
-    }
+    tracked = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "-z", "--", "ruuvitag"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split("\0")
+    files = {path: (REPO / path).read_text() for path in tracked if path}
     assert TOYFACTORY_CONF in files
-    assert _scan_staged(tmp_path, files) == []
+    findings = _scan_staged(tmp_path, files)
+    assert findings == []
 
 
 @needs_gitleaks
 def test_gitleaks_passes_top_level_readme(tmp_path):
-    files = {"README.md": (REPO / "README.md").read_text()}
-    assert _scan_staged(tmp_path, files) == []
+    findings = _scan_staged(tmp_path, {"README.md": (REPO / "README.md").read_text()})
+    assert findings == []
 
 
 @needs_gitleaks
 @pytest.mark.parametrize(
     "path, line",
     [
+        ("README.md", 'token = "{token}"\n'),
         ("ruuvitag/README.md", 'token = "{token}"\n'),
         (DEV_ENV, "INFLUX_TOKEN={token}\n"),
     ],

@@ -39,6 +39,9 @@ telegraf --config telegraf.d/toyfactory.telegraf.conf
 If the variable is not set, Telegraf sends an empty token and InfluxDB refuses the writes.
 Never write a token into these files: the repository's gitleaks hook (`.gitleaks.toml`) rejects a commit that contains one.
 
+**Upgrading:** earlier versions of `toyfactory.telegraf.conf` contained a token, which stays public in the git history.
+On every InfluxDB instance that accepted it: create a new token, start Telegraf with it as above, check that new points arrive in the buckets, then delete the old token in InfluxDB.
+
 ## Mosquitto MQTT broker
 
 install the Mosquitto MQTT broker, and start the broker:

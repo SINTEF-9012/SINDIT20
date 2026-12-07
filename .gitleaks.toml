@@ -5,11 +5,12 @@ title = "SINDIT Gitleaks Config"
 [extend]
 useDefault = true
 
-# Paths are regular expressions on the repository-relative path; keep them
-# anchored so they name exact files. Only the top-level README is exempt: its
-# SonarQube badge links carry read-only badge tokens.
+# No file is exempt. The only exception is a SonarQube project badge link of
+# this project (top-level README): its `sqb_` token only reads badges and is
+# public by design. The pattern is matched against the whole line.
 [allowlist]
-description = "SINDIT exceptions"
-paths = [
-  '''^README\.md$''',
+description = "SINDIT SonarQube badge links"
+regexTarget = "line"
+regexes = [
+  '''https://kubikk-ekkolodd\.sintef\.cloud/api/project_badges/measure\?project=SINDIT&metric=[a-z_]+&token=sqb_[0-9a-f]{40}"''',
 ]
