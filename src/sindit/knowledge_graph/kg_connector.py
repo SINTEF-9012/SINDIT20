@@ -910,9 +910,11 @@ class SINDITKGConnector:
     def _value_triples(cls, node: RDFModel, keys, required: bool = False):
         """The triples of ``node``'s values for ``keys`` and their
         predicates. Values must not be blank nodes (nested objects)."""
+        g, predicates = Graph(), []
+        if not keys:
+            return g, predicates
         subject = URIRef(str(node.uri))
         g_full = node.g()
-        g, predicates = Graph(), []
         for key in keys:
             predicate = cls._predicate(node, key)
             predicates.append(predicate)
