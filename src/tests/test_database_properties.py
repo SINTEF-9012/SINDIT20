@@ -343,6 +343,8 @@ def _identifiers(**identifiers):
         {"field": []},
         {"field": '"f\x00"'},
         {"table": ""},
+        {"orderBy": "ts DESC; DELETE FROM t"},
+        {"orderBy": ["ts"]},
     ],
 )
 def test_names_that_are_not_names_are_not_built(identifiers, caplog):
@@ -364,12 +366,13 @@ def test_a_refused_name_is_not_logged(caplog):
         {"table": f"{marker}; x"},
         {"field": f"{marker} x"},
         {"conditions": {f"{marker} = 1 OR k": "x"}},
+        {"orderBy": f"{marker} x"},
     ):
         with caplog.at_level(logging.ERROR, logger="sindit"):
             assert _build("postgresql", _identifiers(**identifiers)) is None
 
     assert marker not in caplog.text
-    for what in ("table", "field", "condition name"):
+    for what in ("table", "field", "condition name", "orderBy column"):
         assert f"the {what} is not a table or column name" in caplog.text
 
 
@@ -657,6 +660,49 @@ def test_flux_string_escapes_what_ends_or_interpolates():
 
 
 # B3.7c
+
+
+@pytest.mark.parametrize(
+    "identifiers, executed",
+    [
+        (
+            {"orderBy": "ts"},
+            'SELECT "f" FROM "t" ORDER BY "ts" DESC NULLS LAST LIMIT 1',
+        ),
+        (
+            {"orderBy": '"Time %"', "conditions": {"k": "x"}},
+            (
+                'SELECT "f" FROM "t" WHERE "k"=%s '
+                'ORDER BY "Time %%" DESC NULLS LAST LIMIT 1',
+                ["x"],
+            ),
+        ),
+    ],
+)
+def test_the_newest_row_is_read_by_its_order_column(identifiers, executed, caplog):
+    """BE-50, decision 27: with ``orderBy``, the row with the largest value in
+    that column is read, and one row only is fetched."""
+    db = FakeDatabase(rows=((22.5,), (21.5,)))
+    with caplog.at_level(logging.WARNING, logger="sindit"):
+        prop = _build("postgresql", _identifiers(**identifiers))
+
+    assert _polled(prop, _postgresql(db)) == 22.5
+    assert db.executed == [*BEFORE, executed, *AFTER]
+    assert "orderBy" not in caplog.text
+
+
+@pytest.mark.parametrize("order_by", [None, ""])
+def test_without_an_order_column_one_row_is_read_and_a_warning_logged(order_by, caplog):
+    """Stored properties without ``orderBy`` still work (decision 27): one
+    row is read, and building them warns that it is any row."""
+    identifiers = {} if order_by is None else {"orderBy": order_by}
+    with caplog.at_level(logging.WARNING, logger="sindit"):
+        prop = _build("postgresql", _identifiers(**identifiers))
+    db = FakeDatabase()
+
+    assert _polled(prop, _postgresql(db)) == 21.5
+    assert db.executed == [*BEFORE, 'SELECT "f" FROM "t" LIMIT 1', *AFTER]
+    assert PROPERTY in caplog.text and "no orderBy" in caplog.text
 
 
 class FakeKG:

@@ -154,12 +154,19 @@ def quote_name(name: str, what: str = "name") -> str:
         i += 1
 
 
-def select_query(table: str, field: str | list, conditions: dict | None) -> str:
+def select_query(
+    table: str,
+    field: str | list,
+    conditions: dict | None,
+    order_by: str | None = None,
+) -> str:
     """The SELECT a property with ``table``, ``field`` (one name or a list)
     and ``conditions`` (column name to value) runs, with every name quoted
     (``quote_name``) and a ``%s`` for each condition value, which is bound
-    as a parameter (as text). With conditions, a ``%`` in a name is doubled
-    for psycopg2; without, the query is sent without parameters, as is.
+    as a parameter (as text). It reads one row: with ``order_by`` (a column
+    name), the one with the largest value in that column (BE-50, decision
+    27), else any. With conditions, a ``%`` in a name is doubled for
+    psycopg2; without, the query is sent without parameters, as is.
     Raises ValueError for unusable names, without the names."""
     fields = field if isinstance(field, list) else [field]
     if not fields:
@@ -169,13 +176,18 @@ def select_query(table: str, field: str | list, conditions: dict | None) -> str:
     names = [quote_name(f, "field") for f in fields]
     names.append(quote_name(table, "table"))
     keys = [quote_name(key, "condition name") for key in conditions or {}]
+    order = None if order_by is None else quote_name(order_by, "orderBy column")
     if keys:
         names = [name.replace("%", "%%") for name in names]
         keys = [key.replace("%", "%%") for key in keys]
+        if order is not None:
+            order = order.replace("%", "%%")
     query = f"SELECT {', '.join(names[:-1])} FROM {names[-1]}"
     if keys:
         query += " WHERE " + " AND ".join(f"{key}=%s" for key in keys)
-    # One row is read (BE-50).
+    if order is not None:
+        # Rows without a value in the column come last.
+        query += f" ORDER BY {order} DESC NULLS LAST"
     query += " LIMIT 1"
     return check_read_query(query, len(keys) if keys else None)
 
