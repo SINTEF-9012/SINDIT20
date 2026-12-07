@@ -9,6 +9,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 
 
 from sindit.authentication.models import User, Token
+from sindit.authentication.workspace_service import UsernameCollisionError
 
 
 from sindit.initialize_kg_connectors import sindit_kg_connector
@@ -27,7 +28,13 @@ async def get_current_active_user(
 ):
     if current_user.disabled:
         raise HTTPException(status_code=400, detail="Inactive user")
-    current_workspace = workspaceService.get_current_workspace(current_user)
+    try:
+        current_workspace = workspaceService.get_current_workspace(current_user)
+    except UsernameCollisionError as e:
+        # Another account owns the workspace graph name this username maps to
+        # (BE-13): the account is refused on every route, before any graph is
+        # selected.
+        raise HTTPException(status_code=403, detail=str(e))
     sindit_kg_connector.set_graph_uri(current_workspace.uri.strip())
     return current_user
 

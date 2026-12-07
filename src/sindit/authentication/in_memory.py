@@ -8,6 +8,7 @@ from sindit.util.environment_and_configuration import (
 )
 import base64
 from sindit.authentication.authentication_service import AuthService
+from sindit.authentication.workspace_service import graph_name
 import jwt
 import os
 from passlib.context import CryptContext
@@ -139,6 +140,7 @@ class InMemoryAuthService(AuthService):
                 logger.error("Error decoding JSON from %s", self.USER_PATH)
                 self.users_db = {}
             self._warn_about_unusable_hashes()
+            self._warn_about_graph_name_collisions()
         elif _is_dev_user_file(self.USER_PATH):
             # A local run: the development accounts are no longer in the
             # repository, and an empty file would only make every login fail.
@@ -186,6 +188,27 @@ class InMemoryAuthService(AuthService):
                     "cannot log in. Put a hash made by password_hash.py in its "
                     "hashed_password (README: 'Add a user')",
                     position,
+                    self.USER_PATH,
+                )
+
+    def _warn_about_graph_name_collisions(self):
+        """Report accounts whose usernames map to the same workspace graph name
+        (BE-13): only the one that uses SINDIT first gets workspaces, the
+        others are refused (403). Named by position in the file."""
+        if not isinstance(self.users_db, dict):
+            return
+        positions: dict[str, list[int]] = {}
+        for position, username in enumerate(self.users_db, 1):
+            positions.setdefault(graph_name(username), []).append(position)
+        for shared in positions.values():
+            if len(shared) > 1:
+                logger.warning(
+                    "Accounts number %s in %s have usernames that map to the "
+                    "same workspace graph name: only the first of them to use "
+                    "SINDIT gets workspaces, the others are refused. Give the "
+                    "others different usernames (README: 'Usernames and "
+                    "workspace graphs')",
+                    ", ".join(str(position) for position in shared),
                     self.USER_PATH,
                 )
 
