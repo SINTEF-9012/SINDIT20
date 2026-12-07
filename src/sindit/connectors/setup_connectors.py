@@ -14,7 +14,7 @@ from sindit.initialize_vault import (
 )
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import logger
 
@@ -72,12 +72,12 @@ def _stop_quietly(connector) -> None:
 
 
 def _load_optional(kg: SINDITKGConnector, uri: str):
-    """Node ``uri`` of ``kg``'s workspace, or None if it is not stored (the
-    loader raises ValueError then); other errors of the knowledge graph
-    reach the caller."""
+    """Node ``uri`` of ``kg``'s workspace, or None if it is not stored
+    (``NodeNotFound``); other errors, such as a stored node of an unknown
+    class, reach the caller."""
     try:
         return kg.load_node_by_uri(uri)
-    except ValueError:
+    except NodeNotFound:
         return None
 
 
@@ -127,9 +127,12 @@ def update_property_node(
 
     def _update():
         try:
-            return _update_property_sync(
-                key, ticket, node, replace, username, kg_connector, reload
-            )
+            # One update of a property at a time: an older one finishes (and,
+            # superseded, gives way) before a newer one attaches.
+            with _property_tickets.lock(key):
+                return _update_property_sync(
+                    key, ticket, node, replace, username, kg_connector, reload
+                )
         finally:
             _property_tickets.release(key, ticket)
 
@@ -300,13 +303,14 @@ def _restore_orphans(
         ]
     for uri in orphans:
         try:
-            node = _load_optional(kg_connector, uri)
-            if not isinstance(node, AbstractAssetProperty):
-                with _registry_lock:
-                    _orphaned_properties.pop((connection_key[0], uri), None)
-                continue
+            # Read when its update runs (under its ticket): a property deleted
+            # meanwhile is forgotten, not rebuilt.
             update_property_node(
-                node, replace=False, username=username, kg_connector=kg_connector
+                URIRefNode(uri=uri),
+                replace=False,
+                username=username,
+                kg_connector=kg_connector,
+                reload=True,
             )
         except Exception as e:
             logger.error(f"Property {uri} not rebuilt: {e}")
@@ -374,6 +378,8 @@ def create_property(
             node=node,
         )
         if new_property is None:
+            # Does not fit this connection (its type): waits for another.
+            wait_for_connection()
             return None
         connection.attach(new_property)
         with _registry_lock:
@@ -632,7 +638,20 @@ def _mark_start_failed(key, connector: Connector) -> None:
 def _start_connector_sync(key, connector: Connector):
     """Start connector synchronously; a failed start is recorded with
     ``_mark_start_failed``. A connector replaced or torn down while it
-    started is stopped again."""
+    started is stopped again. One start of a connector at a time: while one
+    runs, another asked for does nothing."""
+    start_lock = getattr(connector, "start_lock", None)
+    if start_lock is not None and not start_lock.acquire(blocking=False):
+        logger.debug(f"Connector {connector.uri} is starting already")
+        return
+    try:
+        _start_and_check(key, connector)
+    finally:
+        if start_lock is not None:
+            start_lock.release()
+
+
+def _start_and_check(key, connector: Connector):
     try:
         # Stop the connector first to ensure a fresh start
         try:

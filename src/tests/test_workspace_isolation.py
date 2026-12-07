@@ -1292,7 +1292,7 @@ def test_each_workspace_gets_its_own_ai_invokers(ai):
     assert _post_prediction(api, "bob").status_code == 200
     used = []
     bob_property = api.setup_ai.ai_inference_properties[_key(api, "bob", PREDICTION)]
-    bob_property.update_value = lambda invoker: used.append(invoker)
+    bob_property.update_value = lambda invoker, **kw: used.append(invoker)
 
     response = api.client.post(
         "/ai_inference/invoke",
@@ -1608,7 +1608,7 @@ def test_clearing_the_endpoint_stops_the_invoker_until_it_is_set_again(ai):
     prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
     assert new is not old and prop.connector is new
     used = []
-    prop.update_value = lambda invoker: used.append(invoker)
+    prop.update_value = lambda invoker, **kw: used.append(invoker)
     response = api.client.post(
         "/ai_inference/invoke",
         params={"property_uri": PREDICTION},
@@ -1821,11 +1821,17 @@ def test_replacing_a_connection_by_another_type_stops_the_old_one(fresh, monkeyp
         api, "alice", "/kg/connection", {**_mqtt_connection("s3.invalid"), "type": "s3"}
     )
 
-    # Never connected, so not stopped when the test ends.
-    new = api.connectors.connections.pop(_key(api, "alice", CONNECTION))
+    new = api.connectors.connections[_key(api, "alice", CONNECTION)]
     assert isinstance(new, s3) and started == [new]
     assert old.retired and old in stopped
     assert old._observers == {}
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+
+    # Round 2, finding 5: back to MQTT, the property waiting runs again.
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    mqtt = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+    assert prop.connector is mqtt and new.retired
 
 
 def test_a_replaced_connector_writes_no_status(fresh):
@@ -1880,7 +1886,7 @@ def test_invoke_uses_the_deployment_the_property_names_now(ai, monkeypatch):
     monkeypatch.setattr(
         api.setup_ai.AIInferencePropertyInvoker,
         "update_value",
-        lambda self, invoker: used.append(invoker),
+        lambda self, invoker, **kw: used.append(invoker),
     )
 
     response = api.client.post(
@@ -1997,3 +2003,72 @@ def test_a_property_saved_before_its_deployment_waits_for_it(ai):
 
     prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
     assert prop.connector is api.setup_ai.ai_model_invokers[_key(api, "alice", later)]
+
+
+# Review round 2 of !22.
+
+
+def test_a_missing_node_is_told_apart_from_an_unknown_class(fresh):
+    """Findings 10 and 13: only a node that is not stored counts as missing
+    (``NodeNotFound``); a stored node of a class the model does not know
+    raises another error, so recovery does not forget it."""
+    api = fresh
+    alice = _in_graph(api, "alice")
+    with pytest.raises(kg_connector_module.NodeNotFound):
+        alice.load_node_by_uri(EX + "nothing-here")
+    api.kg_service.dataset.graph(URIRef(api.workspaces["alice"])).add(
+        (URIRef(NEW), URIRef(EX + "p"), URIRef(EX + "o"))
+    )
+    with pytest.raises(ValueError) as raised:
+        alice.load_node_by_uri(NEW)
+    assert not isinstance(raised.value, kg_connector_module.NodeNotFound)
+
+
+def test_inputs_go_only_to_the_deployment_the_property_names(ai):
+    """Finding 8: a poll of the old deployment's invoker, for a property
+    that names another deployment in the read it acts on, calls no model."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    deployment = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    moved = AIInferenceProperty(
+        uri=PREDICTION, inferenceDeployment={"uri": EX + "other-deployment"}
+    )
+
+    prop.update_value(deployment, node=moved)
+
+    assert api.model_calls == []
+    prop.update_value(deployment)  # the stored property names this one
+    assert api.model_calls == [DEPLOYMENT]
+
+
+def test_saving_an_inference_property_again_keeps_it_polled(ai):
+    """Finding 14: Alice saves her inference property again on the same
+    deployment; the new property invoker is the one attached to it."""
+    api = ai
+    for _ in range(2):
+        assert _post_prediction(api, "alice").status_code == 200
+    deployment = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+
+    assert deployment._observers == {PREDICTION: prop}
+    assert prop.connector is deployment
+
+
+def test_a_connector_is_started_once_at_a_time(fresh, monkeypatch):
+    """Finding 15: while a start of Alice's connector runs, another start of
+    the same connector does nothing."""
+    api = fresh
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    key = _key(api, "alice", CONNECTION)
+    connector = api.connectors.connections[key]
+    started = []
+    monkeypatch.setattr(
+        connector_mqtt.MQTTConnector, "start", lambda self, **kw: started.append(1)
+    )
+
+    with connector.start_lock:  # a start in progress
+        api.connectors._start_connector_sync(key, connector)
+    assert started == []
+    api.connectors._start_connector_sync(key, connector)
+    assert started == [1]

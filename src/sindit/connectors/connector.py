@@ -24,6 +24,9 @@ class Connector:
         # Held while a status is written and while the connector is retired,
         # so no write of a retired connector lands after ``retire`` returns.
         self.status_lock = threading.Lock()
+        # Held while the connector starts (setup_connectors): one start at a
+        # time.
+        self.start_lock = threading.Lock()
 
     def retire(self) -> None:
         """Mark this connector as replaced or removed: it writes no status

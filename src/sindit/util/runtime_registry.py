@@ -27,7 +27,7 @@ class Tickets:
     def __init__(self):
         self._lock = threading.Lock()
         self._last = 0
-        # key -> [newest ticket, requests in progress]
+        # key -> [newest ticket, requests in progress, the key's lock]
         self._keys: dict = {}
 
     def take(self, key: Hashable, supersede: bool = True) -> int | None:
@@ -39,11 +39,18 @@ class Tickets:
             if entry is not None and not supersede:
                 return None
             if entry is None:
-                entry = self._keys[key] = [0, 0]
+                entry = self._keys[key] = [0, 0, threading.RLock()]
             self._last += 1
             entry[0] = self._last
             entry[1] += 1
             return self._last
+
+    def lock(self, key: Hashable):
+        """A lock of ``key``, for requests that must not overlap; only while
+        holding a ticket of ``key`` (it lives as long as the key's
+        requests)."""
+        with self._lock:
+            return self._keys[key][2]
 
     def is_current(self, key: Hashable, ticket: int) -> bool:
         with self._lock:

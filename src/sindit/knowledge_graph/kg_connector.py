@@ -72,6 +72,13 @@ def _read_query(query_file: str) -> str:
         return f.read()
 
 
+class NodeNotFound(ValueError):
+    """The node to load is not stored in the workspace graph. A
+    ``ValueError`` with the loader's earlier message, so callers that catch
+    that keep working; ``load_node_by_uri`` raised a plain ``ValueError``
+    for this before, as it still does for a node whose class is unknown."""
+
+
 class NoWorkspaceGraph(RuntimeError):
     """A workspace query was sent through the root KG connector, which has no
     workspace graph (BE-01, decision 26). The caller must use the connector
@@ -283,6 +290,14 @@ class SINDITKGConnector:
         query_result = self.__kg_service.graph_query(query, "application/x-trig")
         full_graph = Graph()
         full_graph.parse(data=query_result, format="trig")
+        if node_class is None and (URIRef(node_uri), None, None) not in full_graph:
+            raise NodeNotFound(
+                "Cannot determine node_class from class_uri "
+                "or node_uri. "
+                "Either the class_uri is not defined in the model "
+                "or the node does not exist "
+                "in the knowledge graph"
+            )
 
         # Deserialize the complete graph
         ret = RDFModel.deserialize(

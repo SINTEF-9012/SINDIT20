@@ -88,25 +88,43 @@ class AIInferencePropertyInvoker(Property):
         """Called by ``Connector.attach()``; no extra setup needed."""
         pass
 
-    def update_value(self, connector: Connector, **kwargs) -> None:
-        """Run one inference step triggered by the ``AIModelInvoker`` poll."""
+    def update_value(self, connector: Connector, node=None, **kwargs) -> None:
+        """Run one inference step triggered by the ``AIModelInvoker`` poll.
+
+        ``node`` is the property as read by the caller (on-demand inference,
+        which checked its deployment); otherwise it is read here."""
         # Import here to avoid circular imports (invoker ↔ setup ↔ invoker).
         from sindit.ai_inference.ai_model_invoker import AIModelInvoker
 
         invoker: AIModelInvoker = connector  # type: ignore[assignment]
 
         # ── 1. Load the AIInferenceProperty node ─────────────────────
-        try:
-            node = self.kg_connector.load_node_by_uri(self.uri, depth=2)
-        except Exception as exc:
-            logger.error(
-                "AIInferencePropertyInvoker %s: cannot load node: %s", self.uri, exc
-            )
-            return
+        if node is None:
+            try:
+                node = self.kg_connector.load_node_by_uri(self.uri, depth=2)
+            except Exception as exc:
+                logger.error(
+                    "AIInferencePropertyInvoker %s: cannot load node: %s",
+                    self.uri,
+                    exc,
+                )
+                return
 
         if node is None:
             logger.warning(
                 "AIInferencePropertyInvoker %s: node not found in KG", self.uri
+            )
+            return
+
+        # Only for the deployment this read of the property names: its inputs
+        # never go to a model it no longer uses.
+        deployment = getattr(node, "inferenceDeployment", None)
+        deployment_uri = getattr(deployment, "uri", deployment)
+        if deployment_uri is None or str(deployment_uri) != str(invoker.uri):
+            logger.warning(
+                "AIInferencePropertyInvoker %s: names another deployment now, "
+                "skipping",
+                self.uri,
             )
             return
 

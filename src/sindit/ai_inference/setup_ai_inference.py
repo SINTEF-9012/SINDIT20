@@ -38,7 +38,7 @@ from sindit.initialize_vault import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import logger
 
@@ -105,11 +105,12 @@ def _deployment_uri_from_ref(ref) -> str | None:
 
 
 def _load_optional(kg: SINDITKGConnector, uri: str):
-    """Node ``uri`` of ``kg``'s workspace, or None if it is not stored (the
-    loader raises ValueError then); other errors reach the caller."""
+    """Node ``uri`` of ``kg``'s workspace, or None if it is not stored
+    (``NodeNotFound``); other errors, such as a stored node of an unknown
+    class, reach the caller."""
     try:
         return kg.load_node_by_uri(uri)
-    except ValueError:
+    except NodeNotFound:
         return None
 
 
@@ -409,7 +410,9 @@ def _update_inference_property_locked(
     _orphaned_properties.pop(key, None)
     if existing is not None:
         del ai_inference_properties[key]
-        unhooked.append(_unhook(existing))
+        # Detached now (not later), so the new invoker can take its place
+        # on the same deployment below.
+        _detach_later([_unhook(existing)])
 
     # Resolve the referenced deployment
     deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
@@ -570,7 +573,7 @@ def invoke_and_update(
     invoker = prop_invoker.connector
 
     # Run inference synchronously
-    prop_invoker.update_value(invoker)
+    prop_invoker.update_value(invoker, node=node)
 
     # Return the freshly written value
     updated = kg.load_node_by_uri(property_uri)
