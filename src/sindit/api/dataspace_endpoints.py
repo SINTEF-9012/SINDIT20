@@ -1,7 +1,9 @@
 import threading
+import time
 from typing import Any, List
 
 from fastapi import Depends, Header, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from sindit.api.api import app
@@ -15,9 +17,10 @@ from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
-    keep_starting_dataspaces,
+    dataspace_lock,
     load_dataspaces_for_current_graph,
     remove_dataspace_node,
+    start_all_dataspaces,
     update_dataspace_node,
 )
 from sindit.initialize_authentication import workspaceService
@@ -42,49 +45,91 @@ def _load_dataspaces(
     return workspace
 
 
-# Startup loading (BE-21): one thread per workspace, stopped on shutdown.
-_startup_stop = threading.Event()
-_startup_loaders: list[threading.Thread] = []
+# Seconds a callback for a dataspace that does not run waits for the first
+# startup attempt of its workspace (BE-21).
+CALLBACK_STARTUP_WAIT = 20.0
+
+
+class _StartupLoading:
+    """The startup loading of one app lifespan (BE-21): its stop event, its
+    coordinator thread and, per workspace graph, an event set when the
+    workspace's first attempt has ended."""
+
+    def __init__(self):
+        self.stop = threading.Event()
+        self.loader: threading.Thread | None = None
+        self.first_attempts: dict[str, threading.Event] = {}
+
+    def wait_for(self, workspace_uri: str | None, timeout: float) -> None:
+        """Wait (up to ``timeout`` in all) until the first attempt of
+        ``workspace_uri`` (of every workspace when ``None``) has ended."""
+        if workspace_uri is not None:
+            events = [self.first_attempts.get(workspace_uri)]
+        else:
+            events = list(self.first_attempts.values())
+        deadline = time.monotonic() + timeout
+        for event in events:
+            if event is not None:
+                event.wait(max(0.0, deadline - time.monotonic()))
+
+    def waiting(self, workspace_uri: str | None) -> bool:
+        """Whether a first attempt (of ``workspace_uri``, or of any
+        workspace) has not ended yet."""
+        if workspace_uri is not None:
+            event = self.first_attempts.get(workspace_uri)
+            return event is not None and not event.is_set()
+        return any(not e.is_set() for e in self.first_attempts.values())
+
+
+_startup = _StartupLoading()
 
 
 def _start_dataspaces_at_startup() -> None:
     """Start the dataspace connectors of every stored workspace, so the EDC
     callback works after a restart before the owner sends a request (BE-21).
 
-    Each workspace is loaded in its own background thread, bound to its
-    workspace graph and with its owner's vault, and tried again while one of
-    its dataspaces does not run (``STARTUP_RETRY_DELAYS``): startup does not
-    wait for GraphDB, the vault or an EDC, and one failing workspace does not
-    hold up the others. The requests' loading (``_load_dataspaces``) stays as
-    the fallback.
+    The workspaces are read here; their dataspaces are started in the
+    background (``start_all_dataspaces``: a few workspaces at a time, each
+    bound to its workspace graph and with its owner's vault, tried again
+    while one of its dataspaces does not run), so startup does not wait for
+    GraphDB, the vault or an EDC. A callback that arrives before its
+    workspace's first attempt has ended waits for it. The requests' loading
+    (``_load_dataspaces``) stays as the fallback.
     """
-    _startup_stop.clear()
-    _startup_loaders.clear()
+    global _startup
+    _startup.stop.set()  # an earlier lifespan's loading, if any
+    _startup = startup = _StartupLoading()
+    workspaces = []
     try:
-        workspaces = workspaceService.stored_workspaces()
+        stored = workspaceService.stored_workspaces()
     except Exception as e:  # noqa: BLE001
         logger.error("Dataspaces not started at startup: %s", e)
         return
-    for username, workspace_uri in workspaces:
+    for username, workspace_uri in stored:
         try:
             kg = sindit_kg_connector.for_graph(workspace_uri.strip())
         except Exception as e:  # noqa: BLE001
             logger.error("Dataspaces of a stored workspace not started: %s", e)
             continue
-        loader = threading.Thread(
-            target=keep_starting_dataspaces,
-            args=(username, kg),
-            kwargs={"stop": _startup_stop},
-            name="dataspace-startup",
-            daemon=True,
-        )
-        _startup_loaders.append(loader)
-        loader.start()
-    logger.info("Starting the dataspaces of %d workspace(s)", len(_startup_loaders))
+        workspaces.append((username, kg))
+        startup.first_attempts[kg.get_graph_uri()] = threading.Event()
+    startup.loader = threading.Thread(
+        target=start_all_dataspaces,
+        args=(workspaces,),
+        kwargs={"stop": startup.stop, "first_attempts": startup.first_attempts},
+        name="dataspace-startup",
+        daemon=True,
+    )
+    startup.loader.start()
+    logger.info("Starting the dataspaces of %d workspace(s)", len(workspaces))
+
+
+def _stop_startup_loading() -> None:
+    _startup.stop.set()
 
 
 app.add_event_handler("startup", _start_dataspaces_at_startup)
-app.add_event_handler("shutdown", _startup_stop.set)
+app.add_event_handler("shutdown", _stop_startup_loading)
 
 
 class DataspacePublishRequest(BaseModel):
@@ -226,15 +271,18 @@ async def delete_dataspace_management(
     ds_node = _get_dataspace_node_or_404(uri, ws)
     node_uri = str(ds_node.uri)
 
-    # 1) Stop the in-process connector and remove it from the registry.
-    remove_dataspace_node(node_uri, workspace_uri=ws.uri)
+    # Under the dataspace's lock: a start that read the node before it is
+    # deleted cannot install its connector afterwards (BE-21).
+    with dataspace_lock(ws.uri, node_uri):
+        # 1) Stop the in-process connector and remove it from the registry.
+        remove_dataspace_node(node_uri, workspace_uri=ws.uri)
 
-    # 2) Delete the KG node.
-    try:
-        result = ws.kg.delete_node(node_uri)
-    except Exception as e:
-        logger.error(f"Error deleting dataspace node {node_uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        # 2) Delete the KG node.
+        try:
+            result = ws.kg.delete_node(node_uri)
+        except Exception as e:
+            logger.error(f"Error deleting dataspace node {node_uri}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
     return {"result": result}
 
 
@@ -449,22 +497,16 @@ async def dataspace_node_callback(
 
     ``workspace_uri`` is required for reliable multi-workspace disambiguation:
     X-Api-Key is user-defined and therefore not guaranteed to be unique across
-    workspaces, so it cannot be used as the sole lookup key.
+    workspaces. Without it (older offers), a dataspace URI that several
+    workspaces run is resolved by the key, and gets 404 if the key does not
+    single one out. A callback that arrives while the backend is still
+    starting its workspace's dataspaces waits for that (BE-21).
     """
-    if workspace_uri:
-        key = _connector_key(workspace_uri, dataspace_uri)
-        connector = dataspace_connectors.get(key)
-    else:
-        # No workspace supplied — fall back to scanning by dataspace URI.
-        # Works for single-workspace deployments and is kept for compatibility.
-        connector = next(
-            (
-                c
-                for k, c in dataspace_connectors.items()
-                if k.endswith(f"::{dataspace_uri}")
-            ),
-            None,
-        )
+    connector = _callback_connector(dataspace_uri, workspace_uri, x_api_key)
+    if connector is None and _startup.waiting(workspace_uri):
+        # Started at startup: wait for its workspace's first attempt (BE-21).
+        await run_in_threadpool(_startup.wait_for, workspace_uri, CALLBACK_STARTUP_WAIT)
+        connector = _callback_connector(dataspace_uri, workspace_uri, x_api_key)
     if connector is None:
         raise HTTPException(
             status_code=404,
@@ -495,6 +537,31 @@ async def dataspace_node_callback(
     if node is None:
         raise not_found
     return node
+
+
+def _callback_connector(dataspace_uri: str, workspace_uri: str | None, key: str | None):
+    """The running connector a callback is for. Without ``workspace_uri``
+    (older offers), the dataspace URI alone; if several workspaces run a
+    dataspace with that URI, only the one whose callback key is ``key`` is
+    chosen, and none if that is not exactly one: registration order never
+    decides (BE-21)."""
+    if workspace_uri:
+        return dataspace_connectors.get(_connector_key(workspace_uri, dataspace_uri))
+    matches = [
+        c
+        for k, c in list(dataspace_connectors.items())
+        if k.endswith(f"::{dataspace_uri}")
+    ]
+    if len(matches) <= 1:
+        return matches[0] if matches else None
+    keyed = []
+    for connector in matches:
+        try:
+            if connector.validate_callback_key(key):
+                keyed.append(connector)
+        except ValueError:
+            continue
+    return keyed[0] if len(keyed) == 1 else None
 
 
 # Loading a node that is not in the graph raises one of these (the RDF model
