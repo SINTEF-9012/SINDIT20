@@ -33,9 +33,10 @@ GraphDB runs with security off, so anyone who can reach its port can read and de
 ### Accounts (in-memory authentication)
 The image contains no accounts and no development files: the Docker entrypoint copies nothing into `./data_sindit`, and the image does not include `user.json`, the `*.env` files or local vault and workspace files from `src/sindit/environment_and_configuration` (`.dockerignore`). On a new installation the backend creates an empty `./data_sindit/user.json` (mode 0600) on first start, and nobody can log in until you add the first account there (see [Add a user](#add-a-user)) and restart the backend.
 
-- When it starts, the backend removes group and other permissions from an existing account file (this also applies to the tracked file below in a local checkout). If it may not change the file (for example a read-only mount or another owner), it logs a warning and goes on: restrict the file on the host yourself (`chmod 600`).
-- `src/sindit/environment_and_configuration/user.json` holds development accounts for running the backend locally outside Docker. Their passwords are known from the repository: never use that file on a machine others can reach.
-- **Upgrading a deployment:** a `./data_sindit/user.json` created by an earlier image holds those development accounts. Delete them from the file, or give them new passwords, and restart the backend.
+- When it starts, the backend removes group and other permissions from an existing account file (this also applies to your [local account file](#local-account) outside Docker). If it may not change the file (for example a read-only mount or another owner), it logs a warning and goes on: restrict the file on the host yourself (`chmod 600`).
+- The repository holds no accounts: for a run outside Docker each developer creates their own (see [Local account](#local-account)).
+- An account whose `hashed_password` is not a bcrypt hash (such as the placeholder of `user.example.json`) cannot log in; the backend names it in a warning when it starts.
+- **Upgrading a deployment:** a `./data_sindit/user.json` created by an earlier image holds the development accounts the repository used to contain; their passwords are known from the repository's history. Delete them from the file, or give them new passwords, and restart the backend.
 
 ### Keycloak with Docker Compose
 With `USE_KEYCLOAK=True` in `docker_environment_backend.env`:
@@ -73,6 +74,18 @@ python run_test.py
 ```
 
 Go to localhost:7200 to configure graphdb
+
+### Local account
+With in-memory authentication (`USE_KEYCLOAK=False`, the default of `dev_environment_backend.env`), a local run reads its accounts from `src/sindit/environment_and_configuration/user.json`. That file is not in the repository (it is git-ignored): each developer creates their own. Without it the backend stops at startup with an error that names the file and these steps. (After pulling the change that removed the tracked file, git deletes the old file from your checkout; its development accounts had passwords known from the repository and are gone on purpose.)
+
+1. Copy the example: `cp src/sindit/environment_and_configuration/user.example.json src/sindit/environment_and_configuration/user.json`.
+2. Make a password hash. The script asks for the password twice without showing it and prints only the hash; the password is never written to a file or to your shell history:
+   ```bash
+   uv run python src/sindit/authentication/password_hash.py
+   ```
+3. In `user.json`, replace `example_user` (the key and `username`), the name and the e-mail with your own, and the `hashed_password` placeholder with the printed hash. Restart the backend.
+
+To use another file, set `USER_PATH` (relative paths are taken from `src/sindit`). A missing file at any other path is created empty, as for Docker (see [Add a user](#add-a-user)). Keep `user.json` out of commits: the repository's tests fail when a tracked file contains a bcrypt hash.
 
 ### API uvicorn server
 
@@ -171,7 +184,7 @@ The API rejects empty paths, empty segments (`a//b`, `/a`) and control character
 ---
 
 ### Add a user
-With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally. To add one, create a bcrypt hash of its password without writing the password to a file (with Docker, run it in the container: `docker compose exec sindit python -c ...`):
+With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally (see [Local account](#local-account)). To add one, create a bcrypt hash of its password without writing the password to a file: in a local checkout with `uv run python src/sindit/authentication/password_hash.py`, or with this one-liner (with Docker, run it in the container: `docker compose exec sindit python -c ...`):
 
 ```bash
 uv run python -c "import getpass; from passlib.context import CryptContext; print(CryptContext(schemes=['bcrypt']).hash(getpass.getpass()))"
