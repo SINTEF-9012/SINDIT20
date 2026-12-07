@@ -174,7 +174,7 @@ All endpoints require OAuth2 authentication token.
 - `POST /kg/asset`, `/kg/connection`, `/kg/timeseries_property`, etc. - Create entities
 - `POST /kg/node` - Update a node (PATCH-style). If it changes the stored value of a setting of a connection or property (any key but `label`, descriptions, `propertyName`, `propertySemanticID`, `propertyUnit`, values, status: `_DESCRIPTIVE_KEYS` in `kg_endpoints.py`; `update_node(changed_keys=...)` reports what changed), the node's runtime is rebuilt from the stored node in the caller's workspace, as its create endpoint does (BE-18); a changed S3 object reference clears the old URL in the same graph update (`clear_when_changed`). Nested nodes in the body and AI nodes are not refreshed. An MQTT property without a topic gets no runtime; a topic filter no attached property uses any more is unsubscribed
 - `DELETE /kg/node` - Delete by URI
-- `GET /kg/stream` - SSE streaming for real-time properties (streaming, timeseries and AI inference properties)
+- `GET /kg/stream` - A stream of JSON chunks (not SSE), one per new value of a streaming, timeseries or AI inference property
 - `GET /kg/advanced_search_node` - Search with filters
 - The node routes (`/kg/node`, `/kg/nodes`, `/kg/nodes_by_type`, advanced search) answer with one union of every node class, `AnyNode` in `kg_endpoints.py`; a class added to `NodeURIClassMapping` goes there too
 

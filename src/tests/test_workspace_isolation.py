@@ -1173,6 +1173,21 @@ def test_a_write_changes_only_the_callers_workspace(seeded, name):
     assert _triples(api, "bob", uri) == bob_before
 
 
+def _first_chunk(api, monkeypatch):
+    """Stop the route's generator, which loops until the client leaves,
+    after its first chunk; fail if none comes."""
+    real = api.kg_endpoints.get_streaming_property
+
+    async def first_chunk(**kwargs):
+        chunks = real(**kwargs)
+        try:
+            yield await asyncio.wait_for(chunks.__anext__(), timeout=MEET_TIMEOUT)
+        finally:
+            await chunks.aclose()
+
+    monkeypatch.setattr(api.kg_endpoints, "get_streaming_property", first_chunk)
+
+
 def test_a_stream_reads_the_callers_workspace(seeded, monkeypatch):
     """``/kg/stream`` checks the node and hands its generator the caller's
     workspace, which it keeps reading whatever later requests do. Bob has no
@@ -1185,16 +1200,7 @@ def test_a_stream_reads_the_callers_workspace(seeded, monkeypatch):
             propertyValueTimestamp="2026-12-07T10:00:00",
         )
     )
-    real = api.kg_endpoints.get_streaming_property
-
-    async def first_chunk(**kwargs):
-        # The route's generator loops until the client leaves; stop after
-        # its first chunk.
-        chunks = real(**kwargs)
-        yield await chunks.__anext__()
-        await chunks.aclose()
-
-    monkeypatch.setattr(api.kg_endpoints, "get_streaming_property", first_chunk)
+    _first_chunk(api, monkeypatch)
 
     response = api.client.get(
         "/kg/stream", params={"node_uri": PROPERTY}, headers=_auth(api, "alice")
@@ -1286,19 +1292,6 @@ def test_an_advanced_search_returns_matching_ai_nodes(seeded, attribute, value, 
     assert node[field] == value
 
 
-def _first_chunk(api, monkeypatch):
-    """Stop the route's generator, which loops until the client leaves,
-    after its first chunk."""
-    real = api.kg_endpoints.get_streaming_property
-
-    async def first_chunk(**kwargs):
-        chunks = real(**kwargs)
-        yield await chunks.__anext__()
-        await chunks.aclose()
-
-    monkeypatch.setattr(api.kg_endpoints, "get_streaming_property", first_chunk)
-
-
 def test_a_stream_accepts_an_inference_property(seeded, monkeypatch):
     api = seeded
     _in_graph(api, "alice").save_node(
@@ -1326,6 +1319,9 @@ def test_a_stream_still_refuses_a_node_that_is_no_streamed_property(
     )
 
     assert response.status_code >= 400
+    assert "is not a streaming, timeseries or AI inference property" in (
+        response.json()["detail"]
+    )
 
 
 def test_invoke_passes_the_callers_workspace(seeded, monkeypatch):
