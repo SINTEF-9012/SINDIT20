@@ -18,7 +18,6 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.initialize_authentication import authService, workspaceService
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 
-
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
 
@@ -56,9 +55,10 @@ async def get_request_workspace(
         # selected.
         raise HTTPException(status_code=403, detail=str(e))
     kg = sindit_kg_connector.for_graph(current_workspace.uri.strip())
-    # Legacy (BE-01): code that is not given ``kg`` yet reads the shared
-    # connector's graph, so every login still selects it, as before. Removed
-    # once every request path and worker carries its workspace (B2.1).
+    # Legacy (BE-01): background workers that are not given ``kg`` yet read
+    # the shared connector's graph, so every login still selects it, as
+    # before. The routes no longer use it. Removed at the end of B2.1b, once
+    # every worker carries its workspace (decision 26).
     sindit_kg_connector.set_graph_uri(kg.get_graph_uri())
     return RequestWorkspace(user=current_user, uri=kg.get_graph_uri(), kg=kg)
 

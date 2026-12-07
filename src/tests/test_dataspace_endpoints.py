@@ -54,6 +54,7 @@ _FRESH = (
     "sindit.api.authentication_endpoints",
     "sindit.api.dataspace_endpoints",
     "sindit.api.kg_endpoints",
+    "sindit.api.workspace_endpoints",
     "sindit.connectors.setup_connectors",
     "sindit.dataspace.setup_dataspace",
     "sindit.initialize_authentication",
@@ -159,6 +160,7 @@ def api(tmp_path_factory):
             import sindit.api.authentication_endpoints as auth_endpoints
             import sindit.api.dataspace_endpoints as ds_endpoints
             import sindit.api.kg_endpoints  # noqa: F401 - POST /kg/connection
+            import sindit.api.workspace_endpoints  # noqa: F401 - POST /ws/switch
             import sindit.connectors.setup_connectors as setup_connectors
             import sindit.dataspace.setup_dataspace as setup_dataspace
             from sindit.initialize_authentication import workspaceService
@@ -196,6 +198,7 @@ def api(tmp_path_factory):
                 workspaces=workspaces,
                 callback_keys=callback_keys,
                 vault=initialize_vault,
+                workspace_service=workspaceService,
                 user_vault=vault_service.get_vault,
             )
         finally:
@@ -361,9 +364,9 @@ def _shared_graph_moves_to_bob_after_login(api):
     real = api.ds_endpoints._load_dataspaces
 
     def switched(
-        current_user=Depends(api.auth_endpoints.get_current_active_user),
+        request_workspace=Depends(api.auth_endpoints.get_request_workspace),
     ):
-        workspace = real(current_user)
+        workspace = real(request_workspace)
         api.kg.set_graph_uri(api.workspaces["bob"])
         return workspace
 
@@ -411,6 +414,65 @@ def test_loading_reads_the_given_workspace_whatever_the_shared_graph(fresh):
     assert api.kg.get_graph_uri() == api.workspaces["bob"]
 
 
+def test_a_dataspace_route_reads_the_callers_workspace_once(fresh, monkeypatch):
+    """The dataspace routes use the login dependency's workspace (BE-01,
+    B2.1a) instead of reading the registry a second time."""
+    api = fresh
+    service = api.workspace_service
+    calls = []
+    real = service.get_current_workspace
+
+    def counted(user):
+        calls.append(user.username)
+        return real(user)
+
+    monkeypatch.setattr(service, "get_current_workspace", counted)
+
+    response = api.client.get("/dataspace", headers=_auth(api, "alice"))
+
+    assert response.status_code == 200, response.text
+    assert calls == ["alice"]
+
+
+def test_switch_loads_the_dataspaces_of_the_new_workspace(fresh, monkeypatch):
+    """``POST /ws/switch`` starts the dataspaces stored in the workspace it
+    switches to, read from that workspace's graph, and selects no graph on
+    the shared connector (BE-01, B2.1a): later requests read the new
+    workspace from the registry."""
+    api = fresh
+    base, current_name = api.workspaces["alice"].rsplit("/", 1)
+    second = f"{base}/second"
+    dataspace_uri = EX + "second-dataspace"
+    _in_graph(api, second).save_node(
+        DataspaceManagement(**_dataspace_body(dataspace_uri))
+    )
+    selected = []
+    select = api.kg.set_graph_uri
+    monkeypatch.setattr(
+        api.kg, "set_graph_uri", lambda uri: selected.append(uri) or select(uri)
+    )
+    try:
+        response = api.client.post(
+            "/ws/switch",
+            params={"workspace_name": "second"},
+            headers=_auth(api, "alice"),
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["uri"] == second
+        connector = api.registry[f"{second}::{dataspace_uri}"]
+        assert connector.kg_connector.get_graph_uri() == second
+        assert second not in selected
+    finally:
+        response = api.client.post(
+            "/ws/switch",
+            params={"workspace_name": current_name},
+            headers=_auth(api, "alice"),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["uri"] == api.workspaces["alice"]
+
+
 # ------------------------------------------------------------------- BE-05
 
 
@@ -419,6 +481,22 @@ def test_callback_serves_a_published_node(published):
     response = _callback(api, api.dataspace_uri, PUBLISHED, api.callback_keys["alice"])
     assert response.status_code == 200, response.text
     assert response.json()["uri"] == PUBLISHED
+
+
+def test_callback_reads_through_the_dataspace_connectors_own_kg(published, monkeypatch):
+    """The callback reads the published list and the node through the
+    dataspace connector's own bound KG connector, the one its sync and status
+    writes use (B2.1a); here that connector reads Bob's graph, where the
+    dataspace is not stored."""
+    api = published
+    connector = api.registry[f"{api.workspaces['alice']}::{api.dataspace_uri}"]
+    monkeypatch.setattr(
+        connector, "kg_connector", _in_graph(api, api.workspaces["bob"])
+    )
+
+    response = _callback(api, api.dataspace_uri, PUBLISHED, api.callback_keys["alice"])
+
+    assert response.status_code == 404, response.text
 
 
 def test_callback_rejects_an_unpublished_node(published):

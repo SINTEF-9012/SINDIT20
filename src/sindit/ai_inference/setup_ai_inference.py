@@ -39,6 +39,7 @@ from sindit.initialize_vault import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
+from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import logger
 
 # ---------------------------------------------------------------------------
@@ -58,14 +59,24 @@ _tasks_lock = threading.Lock()
 # ---------------------------------------------------------------------------
 
 
-def _iter_nodes_by_class(class_uri: str, batch_size: int = 50):
+def _kg(kg_connector: SINDITKGConnector | None) -> SINDITKGConnector:
+    """The KG connector bound to the node's workspace, given by the request
+    that called (BE-01); the shared one for callers that give none yet (until
+    B2.1b)."""
+    return kg_connector if kg_connector is not None else sindit_kg_connector
+
+
+def _iter_nodes_by_class(
+    class_uri: str,
+    batch_size: int = 50,
+    kg_connector: SINDITKGConnector | None = None,
+):
     """Yield all KG nodes of a given class, handling pagination."""
+    kg = _kg(kg_connector)
     skip = 0
     seen: set[str] = set()
     while True:
-        batch = sindit_kg_connector.load_nodes_by_class(
-            class_uri, skip=skip, limit=batch_size
-        )
+        batch = kg.load_nodes_by_class(class_uri, skip=skip, limit=batch_size)
         if not batch:
             break
         for node in batch:
@@ -101,6 +112,7 @@ def update_deployment_invoker(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> AIModelInvoker | None:
     """Create or refresh an ``AIModelInvoker`` for the given deployment node.
 
@@ -108,23 +120,26 @@ def update_deployment_invoker(
     call unconditionally after saving any ``AIModelDeployment``.
 
     ``username`` is the node's owner, whose vault holds ``apiKeyPath``; it is
-    required (``VaultOwnerRequired`` otherwise).
+    required (``VaultOwnerRequired`` otherwise). ``kg_connector`` is bound to
+    the node's workspace; a new invoker reads and writes through it.
     """
     require_vault_owner(username)
     if not node.endpointUrl:
         return None
 
     if async_start:
-        _update_deployment_invoker_async(node, replace, username)
+        _update_deployment_invoker_async(node, replace, username, kg_connector)
         return None
-    return _update_deployment_invoker_sync(node, replace, username)
+    return _update_deployment_invoker_sync(node, replace, username, kg_connector)
 
 
 def _update_deployment_invoker_sync(
     node: AIModelDeployment,
     replace: bool = True,
     username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> AIModelInvoker | None:
+    kg = _kg(kg_connector)
     node_uri = str(node.uri)
 
     if node_uri in ai_model_invokers and not replace:
@@ -165,7 +180,7 @@ def _update_deployment_invoker_sync(
         deployment_node=node,
         api_key=api_key,
         uri=node_uri,
-        kg_connector=sindit_kg_connector,
+        kg_connector=kg,
         update_interval=update_interval,
     )
 
@@ -185,7 +200,7 @@ def _update_deployment_invoker_sync(
         )
         try:
             node.isActive = False
-            sindit_kg_connector.save_node(node)
+            kg.save_node(node)
         except Exception:
             pass
 
@@ -196,6 +211,7 @@ def _update_deployment_invoker_async(
     node: AIModelDeployment,
     replace: bool = True,
     username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> None:
     node_uri = str(node.uri)
 
@@ -207,7 +223,7 @@ def _update_deployment_invoker_async(
 
     def _run():
         try:
-            _update_deployment_invoker_sync(node, replace, username)
+            _update_deployment_invoker_sync(node, replace, username, kg_connector)
         except Exception as exc:
             logger.error(
                 "update_deployment_invoker (async): failed for %s: %s",
@@ -245,13 +261,17 @@ def update_inference_property_node(
     node: AIInferenceProperty,
     replace: bool = True,
     username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> AIInferencePropertyInvoker | None:
     """Create or refresh an ``AIInferencePropertyInvoker`` for the given node.
 
     ``username`` is the node's owner; it is required (``VaultOwnerRequired``
     otherwise), since the deployment it uses may be built here.
+    ``kg_connector`` is bound to the node's workspace: the deployment is read
+    from it and a new invoker reads and writes through it.
     """
     require_vault_owner(username)
+    kg = _kg(kg_connector)
     node_uri = str(node.uri)
 
     if node_uri in ai_inference_properties and not replace:
@@ -268,7 +288,7 @@ def update_inference_property_node(
 
     # Ensure a deployment invoker exists
     if deployment_uri not in ai_model_invokers:
-        deployment_node = sindit_kg_connector.load_node_by_uri(deployment_uri)
+        deployment_node = kg.load_node_by_uri(deployment_uri)
         if not isinstance(deployment_node, AIModelDeployment):
             logger.warning(
                 "update_inference_property_node: %s references deployment %s "
@@ -277,7 +297,9 @@ def update_inference_property_node(
                 deployment_uri,
             )
             return None
-        update_deployment_invoker(deployment_node, replace=False, username=username)
+        update_deployment_invoker(
+            deployment_node, replace=False, username=username, kg_connector=kg
+        )
 
     invoker = ai_model_invokers.get(deployment_uri)
     if invoker is None:
@@ -295,7 +317,7 @@ def update_inference_property_node(
 
     prop_invoker = AIInferencePropertyInvoker(
         uri=node_uri,
-        kg_connector=sindit_kg_connector,
+        kg_connector=kg,
     )
     invoker.attach(prop_invoker)
     ai_inference_properties[node_uri] = prop_invoker
@@ -322,23 +344,33 @@ def initialize_ai_inference(
     batch_size: int = 50,
     async_start: bool = False,
     username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
 ) -> None:
     """Initialise all AI inference deployments and properties from the KG.
 
     Deployments with a non-null ``endpointUrl`` are initialised first so
     their invokers exist when inference-property invokers attach to them.
+    ``kg_connector`` is bound to the caller's workspace: the nodes are read
+    from it and the invokers built here read and write through it.
     """
-    for node in _iter_nodes_by_class(str(AIModelDeployment.CLASS_URI), batch_size):
+    for node in _iter_nodes_by_class(
+        str(AIModelDeployment.CLASS_URI), batch_size, kg_connector
+    ):
         if node.endpointUrl:
             update_deployment_invoker(
                 node,
                 replace=replace,
                 async_start=async_start,
                 username=username,
+                kg_connector=kg_connector,
             )
 
-    for node in _iter_nodes_by_class(str(AIInferenceProperty.CLASS_URI), batch_size):
-        update_inference_property_node(node, replace=replace, username=username)
+    for node in _iter_nodes_by_class(
+        str(AIInferenceProperty.CLASS_URI), batch_size, kg_connector
+    ):
+        update_inference_property_node(
+            node, replace=replace, username=username, kg_connector=kg_connector
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -346,17 +378,24 @@ def initialize_ai_inference(
 # ---------------------------------------------------------------------------
 
 
-def invoke_and_update(property_uri: str, username: str | None = None) -> dict:
+def invoke_and_update(
+    property_uri: str,
+    username: str | None = None,
+    kg_connector: SINDITKGConnector | None = None,
+) -> dict:
     """Run one inference step immediately for the given ``AIInferenceProperty``.
 
-    Creates transient invokers on the fly when none exist yet.
+    Creates transient invokers on the fly when none exist yet. The property
+    is read from ``kg_connector`` (bound to the caller's workspace), before
+    and after the step.
 
     Returns
     -------
     dict
         ``{ "property_uri": ..., "value": ..., "timestamp": ... }``
     """
-    node = sindit_kg_connector.load_node_by_uri(property_uri, depth=2)
+    kg = _kg(kg_connector)
+    node = kg.load_node_by_uri(property_uri, depth=2)
     if not isinstance(node, AIInferenceProperty):
         raise ValueError(f"No AIInferenceProperty found at URI: {property_uri}")
 
@@ -364,7 +403,7 @@ def invoke_and_update(property_uri: str, username: str | None = None) -> dict:
     prop_invoker = ai_inference_properties.get(property_uri)
     if prop_invoker is None:
         prop_invoker = update_inference_property_node(
-            node, replace=False, username=username
+            node, replace=False, username=username, kg_connector=kg
         )
     if prop_invoker is None:
         raise RuntimeError(
@@ -382,7 +421,7 @@ def invoke_and_update(property_uri: str, username: str | None = None) -> dict:
     prop_invoker.update_value(invoker)
 
     # Return the freshly written value
-    updated = sindit_kg_connector.load_node_by_uri(property_uri)
+    updated = kg.load_node_by_uri(property_uri)
     return {
         "property_uri": property_uri,
         "value": updated.propertyValue if updated else None,

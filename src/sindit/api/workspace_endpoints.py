@@ -119,14 +119,14 @@ async def switch_workspace(
     Switch to a new workspace.
     """
     try:
-        # graph_uri = sindit_kg_connector.set_graph_uri(workspace_uri.strip())
-        # return {"workspace_uri": graph_uri}
         new_workspace = workspaceService.create_workspace(current_user, workspace_name)
-        sindit_kg_connector.set_graph_uri(new_workspace.uri.strip())
+        # The dataspaces of the workspace switched to, read through a
+        # connector bound to it; no shared graph is selected (BE-01). Later
+        # requests read the new workspace from the registry.
         load_dataspaces_for_current_graph(
             force=True,
             username=current_user.username,
-            workspace_uri=new_workspace.uri.strip(),
+            kg_connector=sindit_kg_connector.for_graph(new_workspace.uri.strip()),
         )
         return new_workspace
         # TODO: switching to a new workspace should also

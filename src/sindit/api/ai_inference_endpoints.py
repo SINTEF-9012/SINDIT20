@@ -27,8 +27,10 @@ from sindit.ai_inference.setup_ai_inference import (
     update_inference_property_node,
 )
 from sindit.api.api import app
-from sindit.api.authentication_endpoints import User, get_current_active_user
-from sindit.initialize_kg_connectors import sindit_kg_connector
+from sindit.api.authentication_endpoints import (
+    RequestWorkspace,
+    get_request_workspace,
+)
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
 from sindit.util.log import logger
 
@@ -38,7 +40,7 @@ _DEFAULT_DEPTH = 2
 @app.post("/ai_inference/property", tags=["AI"])
 async def create_ai_inference_property(
     node: AIInferenceProperty,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Create or replace an ``AIInferenceProperty`` and attach its runtime invoker.
 
@@ -46,10 +48,13 @@ async def create_ai_inference_property(
     predictions begin polling on the next ``updateInterval`` tick.
     """
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
             update_inference_property_node(
-                node, replace=True, username=current_user.username
+                node,
+                replace=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
         return {"result": result}
     except Exception as exc:
@@ -67,11 +72,11 @@ async def create_ai_inference_property(
 async def get_ai_inference_property(
     node_uri: str,
     depth: int = _DEFAULT_DEPTH,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """Load a single ``AIInferenceProperty`` by URI."""
     try:
-        node = sindit_kg_connector.load_node_by_uri(node_uri, depth=depth)
+        node = workspace.kg.load_node_by_uri(node_uri, depth=depth)
         if not isinstance(node, AIInferenceProperty):
             raise HTTPException(
                 status_code=404,
@@ -96,11 +101,11 @@ async def list_ai_inference_properties(
     depth: int = _DEFAULT_DEPTH,
     skip: int = 0,
     limit: int = 10,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> list:
     """List all ``AIInferenceProperty`` nodes (paginated)."""
     try:
-        return sindit_kg_connector.load_nodes_by_class(
+        return workspace.kg.load_nodes_by_class(
             str(AIInferenceProperty.CLASS_URI),
             depth=depth,
             skip=skip,
@@ -114,7 +119,7 @@ async def list_ai_inference_properties(
 @app.post("/ai_inference/invoke", tags=["AI"])
 async def invoke_inference(
     property_uri: str,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Immediately run one inference step and return the updated value.
 
@@ -123,7 +128,11 @@ async def invoke_inference(
     result back to this property's ``propertyValue``.
     """
     try:
-        return invoke_and_update(property_uri, username=current_user.username)
+        return invoke_and_update(
+            property_uri,
+            username=workspace.user.username,
+            kg_connector=workspace.kg,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except RuntimeError as exc:
@@ -136,7 +145,7 @@ async def invoke_inference(
 @app.post("/ai_inference/refresh", tags=["AI"])
 async def refresh_ai_inference(
     replace: bool = False,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ) -> dict:
     """Reinitialise all AI inference deployments and properties in the background.
@@ -154,7 +163,8 @@ async def refresh_ai_inference(
             initialize_ai_inference(
                 replace=replace,
                 async_start=True,
-                username=current_user.username,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
             logger.info("AI inference refresh completed")
         except Exception as exc:

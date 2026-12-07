@@ -17,8 +17,11 @@ whose ``kg`` is bound to the caller's graph (``SINDITKGConnector.for_graph``),
 ``GET /kg/node`` reads through it, and a property created by
 ``POST /kg/streaming_property`` keeps the bound connector of the request that
 created it, as does a connection it starts (status writes, failed start).
-The other routes and workers still use the shared connector until
-B2.1a/B2.1b.
+Since B2.1a every route that reads or writes a workspace does so through
+``workspace.kg`` and passes it to what it calls or queues (the ``/kg/stream``
+generator, AI invokers); before, they used the shared connector, whose graph
+another user's request could have selected in the meantime. Workers not
+created by a request still use the shared connector until B2.1b.
 
 The routes are tested over HTTP without GraphDB or an MQTT broker, as in
 test_dataspace_endpoints.py: the API modules are imported against a stand-in
@@ -28,6 +31,7 @@ paho client is replaced by a fake, and a message is delivered by calling the
 connector's ``on_message`` callback, as paho's network thread does.
 """
 
+import asyncio
 import importlib
 import json
 import secrets
@@ -43,12 +47,18 @@ from rdflib import Dataset, URIRef
 
 import sindit.connectors.connector_mqtt as connector_mqtt
 import sindit.knowledge_graph.kg_connector as kg_connector_module
+from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
+from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.graph_model import (
     AbstractAsset,
     Connection,
     StreamingProperty,
 )
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.relationship_model import (
+    AbstractRelationship,
+    ConnectedToRelationship,
+)
 
 PASSWORD = "only-for-this-test"
 USERS = ("alice", "bob")
@@ -57,15 +67,24 @@ NODE = EX + "same-node"
 CONNECTION = EX + "mqtt-connection"
 PROPERTY = EX + "temperature"
 TOPIC = "factory/line-1/temperature"
+RELATIONSHIP = EX + "same-relationship"
+DEPLOYMENT = EX + "same-deployment"
+PREDICTION = EX + "same-prediction"
+NEW = EX + "new-node"
+SAMM_EXTENDS = URIRef("urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#extends")
 # Two requests that never meet within this time count as not concurrent.
 MEET_TIMEOUT = 5
 
 # Modules imported fresh here, and restored afterwards.
 _FRESH = (
+    "sindit.ai_inference.setup_ai_inference",
+    "sindit.api.ai_deployment_endpoints",
+    "sindit.api.ai_inference_endpoints",
     "sindit.api.api",
     "sindit.api.authentication_endpoints",
     "sindit.api.connection_endpoints",
     "sindit.api.kg_endpoints",
+    "sindit.api.kg_relationship_endpoints",
     "sindit.connectors.setup_connectors",
     "sindit.dataspace.setup_dataspace",
     "sindit.initialize_authentication",
@@ -191,7 +210,10 @@ def api(tmp_path_factory):
             from sindit.api.api import app
             import sindit.api.authentication_endpoints  # noqa: F401 - /users/me/
             import sindit.api.connection_endpoints  # noqa: F401 - refresh routes
-            import sindit.api.kg_endpoints  # noqa: F401 - node routes
+            import sindit.api.ai_deployment_endpoints  # noqa: F401 - AI routes
+            import sindit.api.ai_inference_endpoints as ai_inference_endpoints
+            import sindit.api.kg_endpoints as kg_endpoints
+            import sindit.api.kg_relationship_endpoints  # noqa: F401
             import sindit.connectors.setup_connectors as setup_connectors
             from sindit.authentication.models import User
             from sindit.initialize_authentication import workspaceService
@@ -213,6 +235,8 @@ def api(tmp_path_factory):
                 app=app,
                 client=client,
                 connectors=setup_connectors,
+                kg_endpoints=kg_endpoints,
+                ai_endpoints=ai_inference_endpoints,
                 kg=stand_in.sindit_kg_connector,
                 kg_service=stand_in.sindit_kg_connector._SINDITKGConnector__kg_service,
                 tokens=tokens,
@@ -258,19 +282,89 @@ def _in_graph(api, user):
     return api.kg.for_graph(api.workspaces[user])
 
 
-# GET /kg/node
+def _seed(api):
+    """Each user's workspace has nodes with the same URIs as the other's,
+    told apart by their texts ("alice's ...", "bob's ...")."""
+    # The part of the SINDIT ontology the relationship queries rely on (in
+    # GraphDB it is preloaded).
+    api.kg_service.dataset.add(
+        (
+            URIRef(ConnectedToRelationship.CLASS_URI),
+            SAMM_EXTENDS,
+            URIRef(AbstractRelationship.CLASS_URI),
+        )
+    )
+    for user in USERS:
+        kg = _in_graph(api, user)
+        kg.save_node(AbstractAsset(uri=NODE, label=f"{user}'s node"))
+        kg.save_node(
+            ConnectedToRelationship(
+                uri=RELATIONSHIP,
+                relationshipDescription=f"{user}'s relationship",
+                relationshipSource={"uri": NODE},
+                relationshipTarget={"uri": NODE},
+            )
+        )
+        kg.save_node(
+            AIModelDeployment(
+                uri=DEPLOYMENT, deploymentDescription=f"{user}'s deployment"
+            )
+        )
+        kg.save_node(AIInferenceProperty(uri=PREDICTION, label=f"{user}'s prediction"))
 
 
+def _only_users(text, user):
+    """``text`` has ``user``'s data and none of the other user's."""
+    other = next(u for u in USERS if u != user)
+    return f"{user}'s" in text and f"{other}'s" not in text
+
+
+# Routes that read a workspace, with their query parameters.
+READS = {
+    "/kg/node": {"node_uri": NODE},
+    "/kg/nodes": {},
+    "/kg/nodes_by_type": {"type_uri": str(AbstractAsset.CLASS_URI)},
+    "/kg/advanced_search_node": {
+        "type_uri": str(AbstractAsset.CLASS_URI),
+        "attribute": "label",
+        "attribute_value": "alice's node",
+        "operator": "contains",
+    },
+    "/kg/relationship_by_node": {"node_uri": NODE},
+    "/kg/relationship": {},
+    "/ai_deployment/deployment": {"node_uri": DEPLOYMENT},
+    "/ai_deployment/deployments": {},
+    "/ai_inference/property": {"node_uri": PREDICTION},
+    "/ai_inference/properties": {},
+}
+
+
+def _read_params(path, user):
+    """The parameters of ``path`` for ``user`` (a search looks for the
+    user's own text)."""
+    return {
+        name: (
+            value.replace("alice's", f"{user}'s")
+            if name == "attribute_value"
+            else value
+        )
+        for name, value in READS[path].items()
+    }
+
+
+# Reads
+
+
+@pytest.mark.parametrize("path", READS)
 def test_concurrent_reads_of_the_same_uri_each_get_their_own_workspace(
-    fresh, monkeypatch
+    fresh, monkeypatch, path
 ):
-    """Alice and Bob read the same node URI at the same time. Bob's request
+    """Alice and Bob read the same URIs at the same time. Bob's request
     selects his graph after Alice's request selected hers and before her
     query is sent (the shared connector's ``set_graph_uri`` waits for the
-    other request's), and both queries are in flight together."""
+    other request's), and both requests' queries are in flight together."""
     api = fresh
-    for user in USERS:
-        _in_graph(api, user).save_node(AbstractAsset(uri=NODE, label=f"{user}'s node"))
+    _seed(api)
 
     both_selected = threading.Barrier(len(USERS), timeout=MEET_TIMEOUT)
     select_shared_graph = api.kg.set_graph_uri
@@ -288,9 +382,9 @@ def test_concurrent_reads_of_the_same_uri_each_get_their_own_workspace(
     def read(user):
         try:
             response = TestClient(api.app).get(
-                "/kg/node", params={"node_uri": NODE}, headers=_auth(api, user)
+                path, params=_read_params(path, user), headers=_auth(api, user)
             )
-            results[user] = (response.status_code, response.json())
+            results[user] = (response.status_code, response.text)
         except Exception as e:  # reported below, with the user
             errors.append((user, e))
 
@@ -303,7 +397,7 @@ def test_concurrent_reads_of_the_same_uri_each_get_their_own_workspace(
     for user in USERS:
         status, body = results[user]
         assert status == 200, body
-        assert body["label"] == f"{user}'s node", user
+        assert _only_users(body, user), (user, body)
 
 
 def test_get_node_reads_the_callers_graph_whatever_the_shared_graph(fresh, monkeypatch):
@@ -627,3 +721,217 @@ def test_a_failed_start_sets_the_status_in_one_update(fresh, monkeypatch):
     assert _statuses(api, "alice") == [False]
     assert runtime.is_connected is False
     assert str(_node(api, "alice", CONNECTION).host) == "broker.invalid"
+
+
+# Every route (B2.1a): the shared connector stays on Bob's graph while Alice
+# calls, as when Bob's requests keep coming in.
+
+
+@pytest.fixture
+def pinned(fresh, monkeypatch):
+    """Both workspaces seeded (``_seed``); the shared connector is on Bob's
+    graph and no login moves it."""
+    api = fresh
+    _seed(api)
+    api.kg.set_graph_uri(api.workspaces["bob"])
+    monkeypatch.setattr(api.kg, "set_graph_uri", lambda uri: uri)
+    return api
+
+
+def _relationship(description):
+    return {
+        "uri": RELATIONSHIP,
+        "relationshipType": "connectedTo",
+        "relationshipDescription": description,
+        "relationshipSource": {"uri": NODE},
+        "relationshipTarget": {"uri": NODE},
+    }
+
+
+# Writes: (method, path, query parameters, JSON body, URI written).
+WRITES = {
+    "create asset": ("post", "/kg/asset", {}, {"uri": NEW, "label": "x"}, NEW),
+    "create sindit_kg": ("post", "/kg/sindit_kg", {}, {"uri": NEW, "label": "x"}, NEW),
+    "update node": (
+        "post",
+        "/kg/node",
+        {},
+        {"uri": NODE, "label": "alice's update"},
+        NODE,
+    ),
+    "delete node": ("delete", "/kg/node", {"node_uri": NODE}, None, NODE),
+    "create relationship": (
+        "post",
+        "/kg/relationship",
+        {},
+        _relationship("alice's update"),
+        RELATIONSHIP,
+    ),
+    "delete relationship": (
+        "delete",
+        "/kg/relationship",
+        {"relationship_uri": RELATIONSHIP},
+        None,
+        RELATIONSHIP,
+    ),
+    "create AI deployment": (
+        "post",
+        "/ai_deployment/deployment",
+        {},
+        {"uri": NEW, "deploymentDescription": "x"},
+        NEW,
+    ),
+    "create AI inference property": (
+        "post",
+        "/ai_inference/property",
+        {},
+        {"uri": NEW, "label": "x"},
+        NEW,
+    ),
+}
+
+
+def _triples(api, user, uri):
+    graph = api.kg_service.dataset.graph(URIRef(api.workspaces[user]))
+    return set(graph.triples((URIRef(uri), None, None)))
+
+
+@pytest.mark.parametrize("name", WRITES)
+def test_a_write_changes_only_the_callers_workspace(pinned, name):
+    api = pinned
+    method, path, params, body, uri = WRITES[name]
+    alice_before = _triples(api, "alice", uri)
+    bob_before = _triples(api, "bob", uri)
+
+    response = api.client.request(
+        method, path, params=params, json=body, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json().get("result") is not False, response.text
+    assert _triples(api, "alice", uri) != alice_before
+    assert _triples(api, "bob", uri) == bob_before
+
+
+def test_a_stream_reads_the_callers_workspace(pinned, monkeypatch):
+    """``/kg/stream`` checks the node and hands its generator the caller's
+    workspace, which it keeps reading whatever graph later requests select.
+    Bob has no property at that URI, so a check in his graph fails."""
+    api = pinned
+    _in_graph(api, "alice").save_node(
+        StreamingProperty(
+            **_streaming_property("alice's"),
+            propertyValue="21.5",
+            propertyValueTimestamp="2026-12-07T10:00:00",
+        )
+    )
+    real = api.kg_endpoints.get_streaming_property
+
+    async def first_chunk(**kwargs):
+        # The route's generator loops until the client leaves; stop after
+        # its first chunk.
+        chunks = real(**kwargs)
+        yield await chunks.__anext__()
+        await chunks.aclose()
+
+    monkeypatch.setattr(api.kg_endpoints, "get_streaming_property", first_chunk)
+
+    response = api.client.get(
+        "/kg/stream", params={"node_uri": PROPERTY}, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(response.text)["propertyDescription"] == "alice's"
+
+
+def test_the_stream_generator_keeps_its_workspace(pinned):
+    api = pinned
+    alice = _in_graph(api, "alice")
+    alice.save_node(
+        StreamingProperty(
+            **_streaming_property("alice's"),
+            propertyValue="21.5",
+            propertyValueTimestamp="2026-12-07T10:00:00",
+        )
+    )
+
+    async def first():
+        chunks = api.kg_endpoints.get_streaming_property(
+            kg=alice, node_uri=PROPERTY, refresh_rate=1
+        )
+        try:
+            return await chunks.__anext__()
+        finally:
+            await chunks.aclose()
+
+    assert json.loads(asyncio.run(first()))["propertyDescription"] == "alice's"
+
+
+@pytest.mark.parametrize(
+    "path, params, called",
+    [
+        ("/ai_inference/invoke", {"property_uri": PREDICTION}, "invoke_and_update"),
+        ("/ai_inference/refresh", {}, "initialize_ai_inference"),
+    ],
+)
+def test_ai_routes_pass_the_callers_workspace(
+    pinned, monkeypatch, path, params, called
+):
+    """The AI routes hand what they call (also in a background task) the
+    caller's workspace, not the shared connector."""
+    api = pinned
+    given = []
+
+    def record(*args, kg_connector=None, **kwargs):
+        given.append(kg_connector)
+        return {}
+
+    monkeypatch.setattr(api.ai_endpoints, called, record)
+
+    response = api.client.post(path, params=params, headers=_auth(api, "alice"))
+
+    assert response.status_code == 200, response.text
+    assert len(given) == 1
+    assert given[0] is not api.kg
+    assert given[0].get_graph_uri() == api.workspaces["alice"]
+
+
+def test_an_ai_invoker_reads_and_writes_the_callers_workspace(pinned, monkeypatch):
+    """Alice's inference property uses her deployment (Bob's at the same URI
+    has no endpoint); the invokers built for it are bound to her workspace,
+    and the deployment's status lands there."""
+    api = pinned
+    setup_ai = sys.modules["sindit.ai_inference.setup_ai_inference"]
+    monkeypatch.setattr(setup_ai.AIModelInvoker, "_poll_loop", lambda self: None)
+    _in_graph(api, "alice").save_node(
+        AIModelDeployment(
+            uri=DEPLOYMENT,
+            deploymentDescription="alice's deployment",
+            endpointUrl="http://model.invalid/predict",
+        )
+    )
+    bob_before = _triples(api, "bob", DEPLOYMENT)
+    try:
+        response = api.client.post(
+            "/ai_inference/property",
+            json={
+                "uri": PREDICTION,
+                "label": "alice's prediction",
+                "inferenceDeployment": {"uri": DEPLOYMENT},
+            },
+            headers=_auth(api, "alice"),
+        )
+
+        assert response.status_code == 200, response.text
+        for runtime in (
+            setup_ai.ai_model_invokers[DEPLOYMENT],
+            setup_ai.ai_inference_properties[PREDICTION],
+        ):
+            assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
+        assert _node(api, "alice", DEPLOYMENT).isActive is True
+        assert _triples(api, "bob", DEPLOYMENT) == bob_before
+    finally:
+        for invoker in setup_ai.ai_model_invokers.values():
+            invoker.stop(no_update_connection_status=True)
+        setup_ai.ai_model_invokers.clear()
+        setup_ai.ai_inference_properties.clear()
