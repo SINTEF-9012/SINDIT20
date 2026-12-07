@@ -483,3 +483,52 @@ def test_unpublish_deletes_its_own_offer():
 
     assert connector.client.assets == {}
     assert connector.client.contracts == {}
+
+
+# -------------------------------------------------------------- withdraw
+
+
+def test_withdraw_removes_only_its_own_offers_and_keeps_agreements():
+    """Withdrawing (a deleted dataspace, BE-20): its offers under the current
+    and the old id go; an asset with a contract agreement stays, no longer
+    offered; offers of another dataspace or workspace stay."""
+    connector = _connector(client=InMemoryEDC())
+    connector.publish_node(SimpleNamespace(uri=NODE))
+    connector.publish_node(SimpleNamespace(uri=OTHER_NODE))
+    edc = connector.client
+    agreed = edc_asset_id(OTHER_NODE, DS_A, WS_A)
+    edc.agreements.add(agreed)
+    edc._add(_legacy(NODE, DS_A, WS_A))
+    foreign = [_asset(NODE, DS_B, WS_A), _legacy(OTHER_NODE, DS_A, WS_B)]
+    for asset in foreign:
+        edc._add(asset)
+    foreign.append(_asset(NODE, DS_A, WS_B))
+    edc._add(foreign[-1])
+
+    assert connector.withdraw_offers([NODE, OTHER_NODE]) == []
+
+    assert set(edc.assets) == {agreed} | {a["@id"] for a in foreign}
+    assert not _offered(edc, agreed)
+    assert all(_offered(edc, a["@id"]) for a in foreign)
+    assert edc.deleted_agreements == []
+
+
+@pytest.mark.parametrize("failing", ["contract", "asset", "old asset"])
+def test_withdraw_reports_offers_it_could_not_remove(failing):
+    connector = _connector(client=InMemoryEDC())
+    connector.publish_node(SimpleNamespace(uri=NODE))
+    connector.publish_node(SimpleNamespace(uri=OTHER_NODE))
+    edc = connector.client
+    edc._add(_legacy(NODE, DS_A, WS_A))
+    asset_id = edc_asset_id(NODE, DS_A, WS_A)
+    edc.failing.add(
+        {
+            "contract": contract_definition_id_for(asset_id),
+            "asset": asset_id,
+            "old asset": legacy_edc_asset_id(NODE),
+        }[failing]
+    )
+
+    assert connector.withdraw_offers([NODE, OTHER_NODE]) == [NODE]
+
+    assert edc_asset_id(OTHER_NODE, DS_A, WS_A) not in edc.assets

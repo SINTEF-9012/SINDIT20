@@ -15,7 +15,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from sindit.dataspace.connector_dataspace import DataspaceConnector
+from sindit.dataspace.connector_dataspace import DataspaceConnector, _extract_node_uris
 from sindit.initialize_vault import (
     UnresolvedSecret,
     require_vault_owner,
@@ -110,6 +110,30 @@ def forget_dataspace(workspace_uri: str, node_uri: str) -> None:
         _incomplete.discard(_connector_key(workspace_uri, str(node_uri)))
 
 
+def reconcile_dataspace(workspace_uri: str, node_uri: str) -> None:
+    """Have the next request of the workspace start the dataspace again if
+    it does not run, or start and sync it again if it does, so its EDC
+    offers follow its stored node: after a change whose outcome in the
+    knowledge graph or the EDC is not known (BE-20, BE-63)."""
+    key = _connector_key(workspace_uri, str(node_uri))
+    with _lock:
+        if key in dataspace_connectors:
+            _incomplete.add(key)
+        _initialized_workspaces.discard(workspace_uri)
+        _lazy_retry_at.pop(workspace_uri, None)
+
+
+def _settled(workspace_uri: str) -> bool:
+    """Whether no dataspace of the workspace waits to be started or synced
+    again (a load that checked them earlier must not mark the workspace as
+    loaded over a later :func:`reconcile_dataspace`); call with ``_lock``
+    held."""
+    prefix = f"{workspace_uri}::"
+    return not _not_started.get(workspace_uri) and not any(
+        key.startswith(prefix) for key in _incomplete
+    )
+
+
 def _record_started(workspace_uri: str, node_uri: str, gone: bool = False) -> None:
     """Record whether the dataspace runs (or is ``gone``) after a start."""
     key = _connector_key(workspace_uri, node_uri)
@@ -132,11 +156,17 @@ def dataspace_lock(workspace_uri: str, node_uri: str) -> threading.RLock:
 
 # --------------------------------------------------------------------- helpers
 
+# The callback URL a withdraw-only connector is built with when its node has
+# none; it never publishes, so it is never sent.
+WITHDRAW_ONLY_BASE_URL = "http://withdraw-only.invalid"
+
 
 def _build_connector_from_node(
     node: DataspaceManagement,
     username: str | None,
     kg_connector: SINDITKGConnector,
+    *,
+    withdraw_only: bool = False,
 ) -> DataspaceConnector | None:
     """Instantiate a :class:`DataspaceConnector` from the KG node alone.
 
@@ -150,6 +180,10 @@ def _build_connector_from_node(
     without its key; a missing ``username`` raises ``VaultOwnerRequired``.
     The connector reads and writes through ``kg_connector``, bound to the
     node's workspace.
+
+    ``withdraw_only`` builds a connector that only withdraws offers (a
+    deleted dataspace that does not run): it needs the management settings
+    and key only, not the callback URL and key, and must not publish.
     """
     require_vault_owner(username)
     if node is None or not getattr(node, "endpoint", None):
@@ -158,6 +192,10 @@ def _build_connector_from_node(
     sindit_api_base_url = (
         str(node.sinditApiBaseUrl) if getattr(node, "sinditApiBaseUrl", None) else None
     )
+    if withdraw_only:
+        # Used only in the data address of a publish, which this connector
+        # never makes.
+        sindit_api_base_url = sindit_api_base_url or WITHDRAW_ONLY_BASE_URL
     if not sindit_api_base_url:
         logger.error(
             "Dataspace %s is missing sinditApiBaseUrl; cannot build connector",
@@ -169,8 +207,12 @@ def _build_connector_from_node(
         auth_key = resolve_user_secret(
             username, getattr(node, "authenticationKeyPath", None)
         )
-        callback_key = resolve_user_secret(
-            username, getattr(node, "sinditCallbackKeyPath", None)
+        callback_key = (
+            None
+            if withdraw_only
+            else resolve_user_secret(
+                username, getattr(node, "sinditCallbackKeyPath", None)
+            )
         )
     except UnresolvedSecret as e:
         logger.error("Dataspace %s not started: %s", node.uri, e)
@@ -336,6 +378,55 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
     return True
 
 
+def take_down_dataspace(
+    node: DataspaceManagement,
+    username: str | None,
+    *,
+    kg_connector: SINDITKGConnector,
+) -> list[str]:
+    """Stop the dataspace ``node`` of ``kg_connector``'s workspace and
+    withdraw its EDC offers of the nodes it lists, before its node is
+    deleted (BE-20). Call with the dataspace's lock held.
+
+    Only a registered connector is stopped; the workspace's other dataspaces
+    are neither loaded nor synced. If none runs (never started, or not yet
+    after a restart), the offers are withdrawn through a connector built from
+    the node's management settings and its owner's vault for this only
+    (the callback key is not needed): not started, not synced, not
+    registered. Only this dataspace node's offers in this workspace are
+    withdrawn, and contract agreements are kept
+    (:meth:`DataspaceConnector.withdraw_offers`). Returns the listed URIs
+    whose offers may still be in the EDC; the delete goes on regardless.
+    """
+    require_vault_owner(username)
+    workspace_uri = kg_connector.get_graph_uri()
+    node_uri = str(node.uri)
+    with _lock:
+        connector = dataspace_connectors.get(_connector_key(workspace_uri, node_uri))
+    if connector is not None:
+        remove_dataspace_node(node_uri, workspace_uri=workspace_uri)
+    listed = _extract_node_uris(getattr(node, "dataspaceAssets", None))
+    if not listed:
+        return []
+    if connector is None:
+        try:
+            connector = _build_connector_from_node(
+                node, username, kg_connector, withdraw_only=True
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                "Dataspace %s: no connector to withdraw offers: %s", node_uri, e
+            )
+    if connector is None:
+        logger.warning(
+            "Dataspace %s deleted without withdrawing its EDC offers of %s",
+            node_uri,
+            ", ".join(listed),
+        )
+        return listed
+    return connector.withdraw_offers(listed)
+
+
 # --------------------------------------------------------------------- init
 
 
@@ -385,7 +476,8 @@ def load_dataspaces_for_current_graph(
             _initialized_workspaces.discard(current_graph)
         else:
             _lazy_retry_at.pop(current_graph, None)
-            _initialized_workspaces.add(current_graph)
+            if _settled(current_graph):
+                _initialized_workspaces.add(current_graph)
 
 
 def start_missing_dataspaces(
@@ -409,7 +501,8 @@ def start_missing_dataspaces(
     if not not_running:
         with _lock:
             _lazy_retry_at.pop(current_graph, None)
-            _initialized_workspaces.add(current_graph)
+            if _settled(current_graph):
+                _initialized_workspaces.add(current_graph)
     return not not_running
 
 
@@ -529,6 +622,13 @@ def _start_dataspaces(
                 if _connector_key(current_graph, node_uri) not in dataspace_connectors:
                     pending.add(node_uri)
             _unlisted_workspaces.discard(current_graph)
+            # Waiting ones that are not listed (a delete whose outcome was not
+            # known): checked too, so one found gone stops waiting.
+            prefix = f"{current_graph}::"
+            waiting = set(pending) | {
+                key[len(prefix) :] for key in _incomplete if key.startswith(prefix)
+            }
+            uris = uris + sorted(waiting - set(uris))
     if uris is None:
         return None
     not_running = []
@@ -572,8 +672,10 @@ def _start_dataspace_locked(
     try:
         node = kg_connector.get_dataspace_node_by_uri(node_uri)
     except NodeNotFound:
-        return True
+        node = None
     if not isinstance(node, DataspaceManagement):
+        with _lock:
+            _incomplete.discard(key)
         return True
     # The workspace is the graph the node is stored in, whatever the node
     # says: nodes saved before BE-04 may name another user's workspace.
