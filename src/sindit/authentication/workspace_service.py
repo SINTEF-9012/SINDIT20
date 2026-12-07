@@ -72,7 +72,7 @@ def account_ref(username: str) -> str:
 def effective_graph_uri(uri: str) -> str:
     """The graph a stored workspace URI selects, read as the API reads it:
     stripped, and relative to ``KG_NS`` unless it starts with ``http``
-    (``SINDITKGConnector.set_graph_uri``)."""
+    (``SINDITKGConnector.for_graph``)."""
     uri = uri.strip()
     return uri if uri.startswith("http") else str(KG_NS) + uri
 

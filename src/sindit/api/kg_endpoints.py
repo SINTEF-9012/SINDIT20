@@ -87,8 +87,7 @@ async def get_node_by_uri(
     Get a node from the knowledge graph by its URI.
     """
     try:
-        # The caller's workspace, whatever graph the shared connector is set
-        # to by other requests (BE-01).
+        # The caller's workspace, whatever other requests do (BE-01).
         return workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
         logger.error(f"Error getting node by URI {node_uri}: {e}")

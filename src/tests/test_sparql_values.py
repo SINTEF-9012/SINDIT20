@@ -72,8 +72,7 @@ def kg(monkeypatch):
     # query templates are opened relative to the package directory
     monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
     service = InMemoryKG()
-    connector = SINDITKGConnector(service)
-    connector.set_graph_uri(NS + "workspace-a")
+    connector = SINDITKGConnector(service).for_graph(NS + "workspace-a")
     return SimpleNamespace(service=service, connector=connector)
 
 
@@ -296,7 +295,7 @@ def test_unsafe_iris_never_reach_the_store(kg, call, bad):
 def test_unsafe_graph_uri_is_rejected(kg):
     for bad in ["http://x/g> { ?s ?p ?o", "ws a", "ws\nb"]:
         with pytest.raises(Exception):
-            kg.connector.set_graph_uri(bad)
+            kg.connector.for_graph(bad)
     assert kg.connector.get_graph_uri() == NS + "workspace-a"
 
 
@@ -319,7 +318,7 @@ def test_rejected_iri_is_not_repeated_in_errors_or_logs(kg, caplog, iri):
         lambda: sparql_iri(iri),
         lambda: kg.connector.get_unit_by_uri(iri),
         lambda: kg.connector.load_node_by_uri(iri),
-        lambda: kg.connector.set_graph_uri(iri),
+        lambda: kg.connector.for_graph(iri),
     ]
     for call in calls:
         with pytest.raises(Exception) as error:

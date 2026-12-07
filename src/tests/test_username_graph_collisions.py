@@ -186,7 +186,7 @@ def test_later_account_with_a_stored_uri_of_the_owner_is_refused(registry_path):
 )
 def test_stored_uri_claims_the_graph_the_api_selects(registry_path, stored):
     """A relative URI is read relative to KG_NS and an absolute one is
-    stripped (SINDITKGConnector.set_graph_uri, the API's .strip()), so both
+    stripped (SINDITKGConnector.for_graph, the API's .strip()), so both
     select <KG_NS>plant/...: an account named "plant" is refused."""
     registry_path.write_text(
         json.dumps({"x": {"W": {"name": "W", "uri": stored, "is_default": True}}})

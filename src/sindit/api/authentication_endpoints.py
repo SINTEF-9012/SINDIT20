@@ -30,9 +30,8 @@ class RequestWorkspace:
     """The caller of a request and their current workspace.
 
     ``kg`` reads and writes that workspace's graph only, for the whole request
-    and for any worker it is handed to, whatever graph other requests select
-    on the shared KG connector (BE-01, decision 1; "B2 design" in
-    docs/review-2026-12-fix-plan.md)."""
+    and for any worker it is handed to, whatever other requests do (BE-01,
+    decision 1; "B2 design" in docs/review-2026-12-fix-plan.md)."""
 
     user: User
     uri: str
@@ -54,12 +53,9 @@ async def get_request_workspace(
         # (BE-13): the account is refused on every route, before any graph is
         # selected.
         raise HTTPException(status_code=403, detail=str(e))
+    # Bound to the caller's workspace; the shared root connector has no
+    # workspace graph and is never changed by a login (BE-01, decision 26).
     kg = sindit_kg_connector.for_graph(current_workspace.uri.strip())
-    # Legacy (BE-01): background workers that are not given ``kg`` yet read
-    # the shared connector's graph, so every login still selects it, as
-    # before. The routes no longer use it. Removed at the end of B2.1b, once
-    # every worker carries its workspace (decision 26).
-    sindit_kg_connector.set_graph_uri(kg.get_graph_uri())
     return RequestWorkspace(user=current_user, uri=kg.get_graph_uri(), kg=kg)
 
 

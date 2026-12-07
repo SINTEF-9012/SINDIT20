@@ -72,62 +72,84 @@ def _read_query(query_file: str) -> str:
         return f.read()
 
 
+class NoWorkspaceGraph(RuntimeError):
+    """A workspace query was sent through the root KG connector, which has no
+    workspace graph (BE-01, decision 26). The caller must use the connector
+    bound to its workspace (``SINDITKGConnector.for_graph``)."""
+
+
 class SINDITKGConnector:
     """Reads and writes one workspace graph of the knowledge graph.
 
-    The shared instance (``initialize_kg_connectors.sindit_kg_connector``)
-    still has a graph that every login selects (``set_graph_uri``) for
-    background code that has not been given a workspace yet (BE-01, until
-    B2.1b, decision 26); the routes use bound instances. An instance
-    from :meth:`for_graph` is bound to one graph for its whole life: pass it
-    to the code that works on that workspace ("B2 design" in
+    The shared instance (``initialize_kg_connectors.sindit_kg_connector``) is
+    the root: it has no workspace graph. It makes bound connectors
+    (:meth:`for_graph`) and runs the queries that do not depend on a
+    workspace (units, node and relationship types, the named-graph list); a
+    workspace query on it raises :class:`NoWorkspaceGraph`. An instance from
+    :meth:`for_graph` is bound to one graph for its whole life: pass it to
+    the code that works on that workspace ("B2 design" in
     docs/review-2026-12-fix-plan.md)."""
 
     def __init__(self, kg_service: SemanticKGPersistenceService):
         self.__kg_service = kg_service
-        self.__graph_uri = KG_NS.DefaultGraph
-        self.__bound = False
+        # None for the root; set once by ``for_graph``.
+        self.__graph_uri = None
+
+    def _graph(self) -> URIRef:
+        if self.__graph_uri is None:
+            raise NoWorkspaceGraph(
+                "The root KG connector has no workspace graph; use the "
+                "connector bound to the workspace (for_graph())."
+            )
+        return self.__graph_uri
 
     def get_graph_uri(self):
-        return str(self.__graph_uri)
+        return str(self._graph())
 
     def _graph_iri(self) -> str:
-        return sparql_iri(str(self.__graph_uri))
+        return sparql_iri(str(self._graph()))
 
     def _query(self, query_file: str, **terms) -> str:
-        """Read a query template and fill in the current graph and ``terms``
-        (already-safe SPARQL terms) in one pass."""
-        return fill_template(
-            _read_query(query_file), graph_uri=self._graph_iri(), **terms
-        )
+        """Read a query template and fill in ``terms`` (already-safe SPARQL
+        terms) and, if the template has one, the workspace graph, in one
+        pass."""
+        template = _read_query(query_file)
+        if "[graph_uri]" in template:
+            terms["graph_uri"] = self._graph_iri()
+        return fill_template(template, **terms)
 
     def set_graph_uri(self, uri: str):
-        if self.__bound:
-            # A worker holding this connector must keep writing to the
-            # workspace it was created for (BE-01).
+        """Refused: no connector changes its graph (BE-01). The root has
+        none, and a worker holding a bound connector must keep writing to the
+        workspace it was created for."""
+        if self.__graph_uri is not None:
             raise RuntimeError(
                 "This KG connector is bound to one workspace graph; use "
                 "for_graph() for another graph."
             )
+        raise RuntimeError(
+            "The root KG connector has no workspace graph; use for_graph() "
+            "for a workspace."
+        )
+
+    @staticmethod
+    def _workspace_graph(uri: str) -> URIRef:
         try:
             # check if uri is valid, otherwise concat it with the default graph uri
             if not uri.startswith("http"):
                 uri = str(KG_NS) + uri
             sparql_iri(uri)
-            self.__graph_uri = URIRef(uri)
-            return str(self.__graph_uri)
+            return URIRef(uri)
         except Exception as e:
             raise Exception(f"Failed to set the graph uri. Reason: {e}")
 
     def for_graph(self, graph_uri: str) -> "SINDITKGConnector":
         """Return a connector on the same KG service that reads and writes
         ``graph_uri`` only, for its whole life (``set_graph_uri`` refuses to
-        change it). Neither connector's graph changes the other's, so a
-        request or a background worker can use its own workspace whatever
-        graph the shared connector is set to."""
+        change it), so a request or a background worker uses its own
+        workspace whatever other connectors do."""
         scoped = SINDITKGConnector(self.__kg_service)
-        scoped.set_graph_uri(graph_uri)
-        scoped.__bound = True
+        scoped.__graph_uri = self._workspace_graph(graph_uri)
         return scoped
 
     def get_graph_uris(self):
@@ -916,7 +938,7 @@ class SINDITKGConnector:
             query_template = f.read()
             if "[graph_uri]" in query_template:
                 query_template = query_template.replace(
-                    "[graph_uri]", str(self.__graph_uri)
+                    "[graph_uri]", str(self._graph())
                 )
 
         graph_data = str(graph.serialize(format="longturtle"))

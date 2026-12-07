@@ -221,15 +221,13 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
 def load_dataspaces_for_current_graph(
     force: bool = False,
     username: str | None = None,
-    workspace_uri: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> None:
     """Load and (re)start all ``DataspaceManagement`` nodes of a workspace.
 
-    ``kg_connector`` is bound to that workspace's graph (requests pass theirs,
-    BE-01); otherwise ``workspace_uri`` names the graph. Either way the nodes
-    are read from it whatever graph the shared KG connector is set to.
-    Without both, the shared connector's current graph is used.
+    ``kg_connector`` is bound to that workspace's graph, required (requests
+    pass theirs, BE-01); the nodes are read from it.
 
     Skips the KG round-trip if this workspace has already been loaded, unless
     ``force=True`` (used after ``POST /dataspace/management`` to pick up a
@@ -242,9 +240,7 @@ def load_dataspaces_for_current_graph(
     paths; it is required (``VaultOwnerRequired`` otherwise).
     """
     require_vault_owner(username)
-    workspace_kg = kg_connector or sindit_kg_connector.for_graph(
-        workspace_uri or sindit_kg_connector.get_graph_uri()
-    )
+    workspace_kg = kg_connector
     current_graph = workspace_kg.get_graph_uri()
     with _lock:
         if not force and current_graph in _initialized_workspaces:
