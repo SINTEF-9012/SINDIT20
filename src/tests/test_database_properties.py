@@ -316,7 +316,6 @@ def _identifiers(**identifiers):
         {"conditions": {"k /*": "x"}},
         {"conditions": {"k = 'x' AND k ='": "x"}},
         {"conditions": {'k = "': "x"}},
-        {"conditions": {'"k%s"': "x"}},
         {"conditions": "k = 1; DELETE FROM t"},
         {"table": "t; DELETE FROM t"},
         {"table": 't" ; DELETE FROM "t'},
@@ -325,7 +324,7 @@ def _identifiers(**identifiers):
         {"field": ["f", "pg_sleep(10)"]},
         {"field": "*"},
         {"field": []},
-        {"field": '"f\n"'},
+        {"field": '"f\x00"'},
         {"table": ""},
     ],
 )
@@ -340,30 +339,70 @@ def test_names_that_are_not_names_are_not_built(identifiers, caplog):
     assert PROPERTY in caplog.text and "unusable identifiers" in caplog.text
 
 
+def test_a_refused_name_is_not_logged(caplog):
+    """A refused name is the node's data and may hold anything: the log says
+    which selector was refused, not what it holds (round 1, finding 1)."""
+    marker = "personal-4711"
+    for identifiers in (
+        {"table": f"{marker}; x"},
+        {"field": f"{marker} x"},
+        {"conditions": {f"{marker} = 1 OR k": "x"}},
+    ):
+        with caplog.at_level(logging.ERROR, logger="sindit"):
+            assert _build("postgresql", _identifiers(**identifiers)) is None
+
+    assert marker not in caplog.text
+    for what in ("table", "field", "condition name"):
+        assert f"the {what} is not a table or column name" in caplog.text
+
+
 @pytest.mark.parametrize(
-    "identifiers, select",
+    "identifiers, columns, executed, value",
     [
-        # Unquoted names fold to lower case, as PostgreSQL reads them.
-        ({"table": "Readings", "field": "Temp"}, 'SELECT "temp" FROM "readings"'),
+        # Unquoted names fold ASCII letters to lower case, as PostgreSQL
+        # reads them in a UTF-8 database; other letters are kept.
         (
-            {"table": "plant.readings", "field": ["r.ts", "r.v"]},
-            'SELECT "r"."ts", "r"."v" FROM "plant"."readings"',
+            {"table": "Readings", "field": "TempÉrature"},
+            ("tempÉrature",),
+            'SELECT "tempÉrature" FROM "readings"',
+            21.5,
+        ),
+        (
+            {"table": "plant.readings", "field": ["readings.ts", "readings.v"]},
+            ("ts", "v"),
+            'SELECT "readings"."ts", "readings"."v" FROM "plant"."readings"',
+            {"readings.ts": 21.5, "readings.v": 22.5},
         ),
         # A quoted name is kept as written, a doubled quote stands for one.
         (
             {"table": '"My ""Table"""', "field": '"Temp °C"'},
+            ("Temp °C",),
             'SELECT "Temp °C" FROM "My ""Table"""',
+            21.5,
         ),
-        ({"table": " s . t ", "field": "f"}, 'SELECT "f" FROM "s"."t"'),
+        ({"table": " s . t ", "field": "f"}, ("f",), 'SELECT "f" FROM "s"."t"', 21.5),
+        # A % in a name: sent as is without parameters, doubled for
+        # psycopg2 with them (round 1, finding 2).
+        (
+            {"table": "t", "field": '"load (%)"'},
+            ("load (%)",),
+            'SELECT "load (%)" FROM "t"',
+            21.5,
+        ),
+        (
+            {"table": "t", "field": '"load (%)"', "conditions": {'"k%s"': "x"}},
+            ("load (%)",),
+            ('SELECT "load (%%)" FROM "t" WHERE "k%%s"=%s', ["x"]),
+            21.5,
+        ),
     ],
 )
-def test_names_are_quoted(identifiers, select):
-    db = FakeDatabase()
+def test_names_are_quoted(identifiers, columns, executed, value):
+    db = FakeDatabase(columns=columns, rows=((21.5, 22.5)[: len(columns)],))
     prop = _build("postgresql", _database_property(propertyIdentifiers=identifiers))
 
-    _polled(prop, _postgresql(db))
-
-    assert db.executed == [*BEFORE, select, *AFTER]
+    assert _polled(prop, _postgresql(db)) == value
+    assert db.executed == [*BEFORE, executed, *AFTER]
 
 
 def test_condition_values_are_bound_as_data():
@@ -429,8 +468,9 @@ class FakeQueryAPI:
     """Answers a Flux query as InfluxDB does after the connector's pivot: a
     column per field, named after it."""
 
-    def __init__(self):
+    def __init__(self, field="temperature"):
         self.calls = []
+        self.field = field
 
     def query_data_frame(self, query, org=None):
         self.calls.append((query, org))
@@ -438,12 +478,12 @@ class FakeQueryAPI:
             {
                 "_time": [pd.Timestamp.now(tz="UTC")],
                 "_measurement": ["climate"],
-                "temperature": [7.0],
+                self.field: [7.0],
             }
         )
 
 
-def _influxdb(org=None):
+def _influxdb(org=None, field="temperature"):
     connector = connector_factory.create(
         key="influxdb",
         host="influx.invalid",
@@ -453,7 +493,7 @@ def _influxdb(org=None):
         kg_connector=None,
         configuration={} if org is None else {"org": org},
     )
-    query_api = FakeQueryAPI()
+    query_api = FakeQueryAPI(field)
     connector.client = types.SimpleNamespace(query_api=lambda: query_api)
     return connector, query_api
 
@@ -558,8 +598,8 @@ def test_influxdb_selectors_with_quotes_stay_in_their_strings():
     """Bucket, measurement, field, tag keys and tag values are Flux string
     literals: a quote, a backslash or ``${`` in them cannot end the literal
     or run as Flux (BE-37)."""
-    connector, query_api = _influxdb()
     hostile = 'a" or true) |> drop() //${x}\\'
+    connector, query_api = _influxdb(field=hostile)
     prop = _build(
         "influxdb",
         TimeseriesProperty(
@@ -575,8 +615,7 @@ def test_influxdb_selectors_with_quotes_stay_in_their_strings():
         ),
     )
 
-    _polled(prop, connector)
-
+    assert _polled(prop, connector) == 7.0
     ((query, _),) = query_api.calls
     escaped = '"a\\" or true) |> drop() //\\${x}\\\\"'
     assert f"from(bucket: {escaped})" in query
