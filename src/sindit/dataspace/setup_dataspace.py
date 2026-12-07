@@ -40,6 +40,12 @@ _initialized_workspaces: set[str] = set()
 # failed, when they were started: loading tries them again (BE-21).
 _incomplete: set[str] = set()
 
+# Workspaces whose dataspace list could not be read the last time, and per
+# workspace the dataspaces that were listed or saved but do not run: for
+# these, which workspace runs a dataspace URI is not known (BE-21).
+_unlisted_workspaces: set[str] = set()
+_not_started: dict[str, set[str]] = {}
+
 # Workspaces with dataspaces left not running by a request's load, and when a
 # request may try them again (``time.monotonic``).
 _lazy_retry_at: dict[str, float] = {}
@@ -65,6 +71,28 @@ _lock = threading.Lock()
 # deleting one dataspace happen one at a time, so a late start never brings
 # back a deleted dataspace.
 _dataspace_locks: dict[str, threading.RLock] = {}
+
+
+def dataspace_ownership_unknown(dataspace_uri: str) -> bool:
+    """Whether a workspace may have a dataspace ``dataspace_uri`` that does
+    not run: one whose dataspaces could not be listed, or one where that
+    dataspace did not start. A callback that names no workspace must not be
+    resolved then (BE-21)."""
+    with _lock:
+        return bool(_unlisted_workspaces) or any(
+            str(dataspace_uri) in uris for uris in _not_started.values()
+        )
+
+
+def _record_started(workspace_uri: str, node_uri: str, gone: bool = False) -> None:
+    """Record whether the dataspace runs (or is ``gone``) after a start."""
+    key = _connector_key(workspace_uri, node_uri)
+    with _lock:
+        uris = _not_started.setdefault(workspace_uri, set())
+        if gone or key in dataspace_connectors:
+            uris.discard(node_uri)
+        else:
+            uris.add(node_uri)
 
 
 def dataspace_lock(workspace_uri: str, node_uri: str) -> threading.RLock:
@@ -179,40 +207,55 @@ def update_dataspace_node(
     key = _connector_key(workspace_uri, node_uri)
 
     with dataspace_lock(workspace_uri, node_uri):
-        with _lock:
-            existing = dataspace_connectors.get(key)
-        if existing is not None and not replace:
-            return existing
-
-        if existing is not None:
-            try:
-                existing.stop(no_update_connection_status=True)
-            except Exception:  # noqa: BLE001
-                pass
-            with _lock:
-                dataspace_connectors.pop(key, None)
-                _incomplete.discard(key)
-
-        # ``isActive`` is system-maintained (set by ``start``/``stop`` and
-        # health-check), so we always build & start the connector here. The
-        # actual reachability of the EDC determines the persisted status.
-        connector = _build_connector_from_node(node, username, kg_connector)
-        if connector is None:
-            # Nothing runs for this dataspace now (the one it replaced was
-            # stopped above without a status update): record it as inactive.
-            _mark_inactive(node_uri, kg_connector)
-            return None
-
         try:
-            connector.start()
-        except Exception as e:  # noqa: BLE001
-            logger.error("Failed to start dataspace connector %s: %s", key, e)
-            return None
+            return _update_dataspace_locked(node, replace, username, kg_connector, key)
+        finally:
+            _record_started(workspace_uri, node_uri)
 
+
+def _update_dataspace_locked(
+    node: DataspaceManagement,
+    replace: bool,
+    username: str,
+    kg_connector: SINDITKGConnector,
+    key: str,
+) -> DataspaceConnector | None:
+    """:func:`update_dataspace_node`, with the dataspace's lock held."""
+    node_uri = str(node.uri)
+    with _lock:
+        existing = dataspace_connectors.get(key)
+    if existing is not None and not replace:
+        return existing
+
+    if existing is not None:
+        try:
+            existing.stop(no_update_connection_status=True)
+        except Exception:  # noqa: BLE001
+            pass
         with _lock:
-            dataspace_connectors[key] = connector
-        _initial_sync(connector, node, key)
-        return connector
+            dataspace_connectors.pop(key, None)
+            _incomplete.discard(key)
+
+    # ``isActive`` is system-maintained (set by ``start``/``stop`` and
+    # health-check), so we always build & start the connector here. The
+    # actual reachability of the EDC determines the persisted status.
+    connector = _build_connector_from_node(node, username, kg_connector)
+    if connector is None:
+        # Nothing runs for this dataspace now (the one it replaced was
+        # stopped above without a status update): record it as inactive.
+        _mark_inactive(node_uri, kg_connector)
+        return None
+
+    try:
+        connector.start()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Failed to start dataspace connector %s: %s", key, e)
+        return None
+
+    with _lock:
+        dataspace_connectors[key] = connector
+    _initial_sync(connector, node, key)
+    return connector
 
 
 def _initial_sync(connector: DataspaceConnector, node, key: str) -> bool:
@@ -256,6 +299,7 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
         return False
     with _lock:
         _incomplete.discard(key)
+        _not_started.get(key.split("::", 1)[0], set()).discard(str(node_uri))
     try:
         connector.stop()
     except Exception as e:  # noqa: BLE001
@@ -300,6 +344,11 @@ def load_dataspaces_for_current_graph(
             return
     not_running = _start_dataspaces(kg_connector, username, replace=force)
     if not_running is None:
+        # Not read: whatever was loaded before may be out of date; the next
+        # request tries again (BE-21).
+        with _lock:
+            _initialized_workspaces.discard(current_graph)
+            _lazy_retry_at.pop(current_graph, None)
         return
     with _lock:
         if not_running:
@@ -409,15 +458,16 @@ def _list_dataspace_uris(
     kg_connector: SINDITKGConnector, stop: threading.Event | None = None
 ) -> list[str] | None:
     """URIs of all dataspace nodes of the workspace, read page by page (the
-    URIs only, ordered; each node is read when it is started); ``None`` if
-    the knowledge graph could not be read or ``stop`` was set."""
+    URIs only, each page after the last URI read, so a node deleted meanwhile
+    does not hide a later one; each node is read when it is started); ``None``
+    if the knowledge graph could not be read or ``stop`` was set."""
     uris: list[str] = []
     try:
         while True:
             if stop is not None and stop.is_set():
                 return None
             page = kg_connector.get_dataspace_node_uris(
-                skip=len(uris), limit=DATASPACE_PAGE_SIZE
+                after=uris[-1] if uris else "", limit=DATASPACE_PAGE_SIZE
             )
             uris.extend(str(uri) for uri in page)
             if len(page) < DATASPACE_PAGE_SIZE:
@@ -437,7 +487,13 @@ def _start_dataspaces(
     """Start the dataspaces stored in ``kg_connector``'s workspace (all of
     them with ``replace``, else those not running). Returns the URIs of those
     that do not run, or ``None`` if the nodes could not be read."""
+    current_graph = kg_connector.get_graph_uri()
     uris = _list_dataspace_uris(kg_connector, stop)
+    with _lock:
+        if uris is None:
+            _unlisted_workspaces.add(current_graph)
+        else:
+            _unlisted_workspaces.discard(current_graph)
     if uris is None:
         return None
     not_running = []
@@ -449,6 +505,8 @@ def _start_dataspaces(
         except Exception as e:  # noqa: BLE001
             logger.error("Failed to (re)start dataspace %s: %s", node_uri, e)
             started = False
+        # Started, or found gone (``started`` without a running connector).
+        _record_started(current_graph, node_uri, gone=started)
         if not started:
             not_running.append(node_uri)
     return not_running

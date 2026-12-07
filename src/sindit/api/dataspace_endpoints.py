@@ -18,6 +18,7 @@ from sindit.dataspace.setup_dataspace import (
     _connector_key,
     dataspace_connectors,
     dataspace_lock,
+    dataspace_ownership_unknown,
     load_dataspaces_for_current_graph,
     remove_dataspace_node,
     start_all_dataspaces,
@@ -294,24 +295,28 @@ def test_dataspace_connection(
     ws: RequestWorkspace = Depends(_load_dataspaces),
 ) -> dict:
     """Health-check the EDC Management API and persist the result onto isActive."""
-    node = _get_dataspace_node_or_404(uri, ws)
-    try:
-        connector = dataspace_connectors.get(_connector_key(ws.uri, str(node.uri)))
-        if connector is None:
-            connector = update_dataspace_node(
-                node,
-                replace=False,
-                username=ws.user.username,
-                kg_connector=ws.kg,
-            )
-        if connector is None:
-            return {"healthy": False, "reason": "connector not started"}
-        healthy = connector.client.health_check()
-        connector.update_connection_status(healthy)
-        return {"healthy": healthy}
-    except Exception as e:
-        logger.error(f"Error testing dataspace {uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
+    # The status write saves the whole node: not while another change of
+    # this dataspace (an unpublish, say) is under way (BE-21).
+    with dataspace_lock(ws.uri, uri):
+        node = _get_dataspace_node_or_404(uri, ws)
+        try:
+            connector = dataspace_connectors.get(_connector_key(ws.uri, str(node.uri)))
+            if connector is None:
+                connector = update_dataspace_node(
+                    node,
+                    replace=False,
+                    username=ws.user.username,
+                    kg_connector=ws.kg,
+                )
+            if connector is None:
+                return {"healthy": False, "reason": "connector not started"}
+            healthy = connector.client.health_check()
+            connector.update_connection_status(healthy)
+            return {"healthy": healthy}
+        except Exception as e:
+            logger.error(f"Error testing dataspace {uri}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/dataspace/publish", tags=["Dataspace"])
@@ -330,6 +335,7 @@ def publish_nodes_to_dataspace(
     re-publishing in that case to keep the response time predictable.
     """
     # One change of this dataspace at a time (startup retries too, BE-21).
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     with dataspace_lock(ws.uri, uri):
         ds_node = _get_dataspace_node_or_404(uri, ws)
         try:
@@ -386,6 +392,7 @@ def unpublish_nodes_from_dataspace(
 ) -> dict:
     """Remove nodes from ``dataspaceAssets`` and unpublish from EDC."""
     # One change of this dataspace at a time (startup retries too, BE-21).
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     with dataspace_lock(ws.uri, uri):
         ds_node = _get_dataspace_node_or_404(uri, ws)
         try:
@@ -417,6 +424,7 @@ def sync_dataspace(
 ) -> dict:
     """Reconcile the EDC catalog with this dataspace's ``dataspaceAssets``."""
     # One change of this dataspace at a time (startup retries too, BE-21).
+    _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     with dataspace_lock(ws.uri, uri):
         ds_node = _get_dataspace_node_or_404(uri, ws)
         try:
@@ -526,6 +534,14 @@ def dataspace_node_callback(
             )
     if look_again:
         connector = _callback_connector(dataspace_uri, workspace_uri, x_api_key)
+    if workspace_uri is None and dataspace_ownership_unknown(dataspace_uri):
+        # A workspace whose dataspaces could not be listed, or where one with
+        # this URI did not start, may own it: do not choose (BE-21).
+        raise HTTPException(
+            status_code=503,
+            detail="Dataspaces are still starting; try again",
+            headers={"Retry-After": "30"},
+        )
     if connector is None:
         raise HTTPException(
             status_code=404,

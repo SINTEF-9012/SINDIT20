@@ -252,6 +252,8 @@ def fresh(api):
         api.loaded.clear()
         api.setup_dataspace._incomplete.clear()
         api.setup_dataspace._lazy_retry_at.clear()
+        api.setup_dataspace._unlisted_workspaces.clear()
+        api.setup_dataspace._not_started.clear()
         FakeEDC.assets.clear()
         FakeEDC.contracts.clear()
         FakeEDC.deleted.clear()
@@ -1569,3 +1571,97 @@ def test_graphdb_http_errors_are_not_empty_answers(monkeypatch):
         kg.get_dataspace_node_uris(limit=10)
     with pytest.raises(GraphDBQueryError):
         kg.get_dataspace_node_by_uri(EX + "dataspace")
+
+
+def test_callback_without_workspace_is_refused_while_a_workspace_is_unlisted(
+    fresh, monkeypatch
+):
+    """Bob's dataspaces could not be listed: he may run the same dataspace URI
+    with the same key, so an older offer's callback is not resolved."""
+    api = fresh
+    dataspace_uri = EX + "bob-unlisted"
+    _store_published_dataspace(api, dataspace_uri)
+    monkeypatch.setattr(api.setup_dataspace, "STARTUP_RETRY_DELAYS", ())
+    real = api.kg_service.graph_query
+
+    def graph_query(query, accept):
+        if "SELECT DISTINCT ?node" in query and api.workspaces["bob"] in query:
+            return "Service Unavailable\n"
+        return real(query, accept)
+
+    monkeypatch.setattr(api.kg_service, "graph_query", graph_query)
+
+    with TestClient(api.app):
+        _join_startup(api)
+        legacy = _callback_as(api, "alice", dataspace_uri, workspace=False)
+        named = _callback_as(api, "alice", dataspace_uri)
+
+    assert legacy.status_code == 503
+    assert named.status_code == 200, named.text
+
+
+def test_a_failed_forced_read_is_tried_again_by_the_next_request(fresh):
+    api = fresh
+    dataspace_uri = EX + "forced-read"
+    _store_published_dataspace(api, dataspace_uri)
+    alice_kg = _in_graph(api, api.workspaces["alice"])
+    api.client.get("/dataspace", headers=_auth(api, "alice"))
+    assert api.workspaces["alice"] in api.loaded
+
+    api.kg_service.failure = ConnectionError("GraphDB is not up yet")
+    api.setup_dataspace.load_dataspaces_for_current_graph(
+        force=True, username="alice", kg_connector=alice_kg
+    )
+    api.kg_service.failure = None
+    assert api.workspaces["alice"] not in api.loaded
+
+
+def test_a_dataspace_deleted_between_pages_hides_no_later_one(fresh, monkeypatch):
+    api = fresh
+    for name in ("p1", "p2", "p3"):
+        _store_published_dataspace(api, EX + name)
+    alice_kg = _in_graph(api, api.workspaces["alice"])
+    monkeypatch.setattr(api.setup_dataspace, "DATASPACE_PAGE_SIZE", 1)
+    real = SINDITKGConnector.get_dataspace_node_uris
+    pages = []
+
+    def deleting_after_first_page(self, *args, **kwargs):
+        page = real(self, *args, **kwargs)
+        pages.append(page)
+        if len(pages) == 1:
+            alice_kg.delete_node(EX + "p1")
+        return page
+
+    monkeypatch.setattr(
+        SINDITKGConnector, "get_dataspace_node_uris", deleting_after_first_page
+    )
+
+    assert api.setup_dataspace.start_missing_dataspaces("alice", alice_kg)
+    assert {key.split("::")[1] for key in api.registry} == {EX + "p2", EX + "p3"}
+
+
+def test_test_connection_waits_for_another_change_of_the_dataspace(fresh):
+    api = fresh
+    dataspace_uri = EX + "tested"
+    _store_published_dataspace(api, dataspace_uri)
+    api.client.get("/dataspace", headers=_auth(api, "alice"))
+    responses = []
+
+    def test_connection():
+        responses.append(
+            api.client.post(
+                "/dataspace/test_connection",
+                params={"uri": dataspace_uri},
+                headers=_auth(api, "alice"),
+            )
+        )
+
+    lock = api.setup_dataspace.dataspace_lock(api.workspaces["alice"], dataspace_uri)
+    request = threading.Thread(target=test_connection)
+    with lock:
+        request.start()
+        request.join(timeout=0.3)
+        assert request.is_alive()
+    request.join(timeout=10)
+    assert responses[0].status_code == 200, responses[0].text
+    assert responses[0].json() == {"healthy": True}
