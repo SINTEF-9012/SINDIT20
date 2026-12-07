@@ -106,6 +106,58 @@ def check_read_query(query_str: str, placeholders: int | None = None) -> str:
     return query_str
 
 
+# A table or column name as PostgreSQL reads it unquoted, or double-quoted
+# (a doubled quote stands for one).
+_NAME_PART = re.compile(r'\s*(?:([A-Za-z_][A-Za-z0-9_]*)|"((?:[^"]|"")+)")\s*')
+
+
+def quote_name(name: str) -> str:
+    """``name``, a table or column name with optional qualifiers
+    (``schema.table``, ``t.id``), as quoted SQL identifiers (BE-37). Each
+    part is either a plain name, folded to lower case as PostgreSQL folds
+    unquoted names, or a double-quoted name, kept as written. Anything else
+    (an expression, ``*``, a second statement) raises ValueError, as does a
+    ``%`` or a control character, which psycopg2 or the server would read.
+    """
+    if not isinstance(name, str):
+        raise ValueError("A table or column name must be text")
+    parts, i = [], 0
+    while True:
+        match = _NAME_PART.match(name, i)
+        if match is None:
+            raise ValueError(f"{name!r} is not a table or column name")
+        plain, quoted = match.groups()
+        part = plain.lower() if plain is not None else quoted.replace('""', '"')
+        if "%" in part or any(ord(c) < 32 or ord(c) == 127 for c in part):
+            raise ValueError(f"{name!r} is not a table or column name")
+        parts.append('"' + part.replace('"', '""') + '"')
+        i = match.end()
+        if i == len(name):
+            return ".".join(parts)
+        if name[i] != ".":
+            raise ValueError(f"{name!r} is not a table or column name")
+        i += 1
+
+
+def select_query(table: str, field: str | list, conditions: dict | None) -> str:
+    """The SELECT a property with ``table``, ``field`` (one name or a list)
+    and ``conditions`` (column name to value) runs, with every name quoted
+    (``quote_name``) and a ``%s`` for each condition value, which is bound
+    as a parameter (as text). Raises ValueError for unusable names."""
+    fields = field if isinstance(field, list) else [field]
+    if not fields:
+        raise ValueError("No field to read")
+    query = (
+        f"SELECT {', '.join(quote_name(f) for f in fields)} "
+        f"FROM {quote_name(table)}"
+    )
+    if conditions is not None and not isinstance(conditions, dict):
+        raise ValueError("The conditions must map column names to values")
+    if conditions:
+        query += " WHERE " + " AND ".join(f"{quote_name(key)}=%s" for key in conditions)
+    return check_read_query(query, len(conditions or {}))
+
+
 class PostgreSQLConnector(Connector):
     """PostgreSQL connector class.
 
