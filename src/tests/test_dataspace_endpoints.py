@@ -29,7 +29,6 @@ import types
 from pathlib import Path
 
 import pytest
-from fastapi import Depends
 from fastapi.testclient import TestClient
 from passlib.context import CryptContext
 from rdflib import Dataset
@@ -358,22 +357,14 @@ def test_stored_foreign_workspace_uri_is_not_used(fresh):
     _assert_bound_to_alice(api, dataspace_uri)
 
 
-def _shared_graph_moves_to_bob_after_login(api):
-    """Simulate Bob's request switching the shared graph between Alice's
-    login dependency and her route handler."""
-    real = api.ds_endpoints._load_dataspaces
-
-    def switched(
-        request_workspace=Depends(api.auth_endpoints.get_request_workspace),
-    ):
-        workspace = real(request_workspace)
-        api.kg.set_graph_uri(api.workspaces["bob"])
-        return workspace
-
-    api.app.dependency_overrides[real] = switched
+def _assert_root_has_no_graph(api):
+    """The shared root connector has no workspace graph: no request selected
+    one on it (BE-01, decision 26)."""
+    with pytest.raises(kg_connector_module.NoWorkspaceGraph):
+        api.kg.get_graph_uri()
 
 
-def test_management_writes_the_callers_graph_whatever_the_shared_graph(fresh):
+def test_management_writes_only_the_callers_graph(fresh):
     api = fresh
     dataspace_uri = EX + "same-uri"
     bob_kg = _in_graph(api, api.workspaces["bob"])
@@ -382,8 +373,6 @@ def test_management_writes_the_callers_graph_whatever_the_shared_graph(fresh):
             **_dataspace_body(dataspace_uri, dataspaceDescription="bob's")
         )
     )
-    _shared_graph_moves_to_bob_after_login(api)
-
     _create_dataspace(api, "alice", dataspace_uri, dataspaceDescription="alice's")
 
     bob_node = bob_kg.get_dataspace_node_by_uri(dataspace_uri)
@@ -393,25 +382,26 @@ def test_management_writes_the_callers_graph_whatever_the_shared_graph(fresh):
     )
     assert str(alice_node.dataspaceDescription) == "alice's"
     _assert_bound_to_alice(api, dataspace_uri)
+    _assert_root_has_no_graph(api)
 
 
-def test_loading_reads_the_given_workspace_whatever_the_shared_graph(fresh):
+def test_loading_reads_only_the_given_workspace(fresh):
     api = fresh
     for user in USERS:
         _in_graph(api, api.workspaces[user]).save_node(
             DataspaceManagement(**_dataspace_body(EX + f"{user}-dataspace"))
         )
-    api.kg.set_graph_uri(api.workspaces["bob"])
 
     api.setup_dataspace.load_dataspaces_for_current_graph(
-        force=True, username="alice", workspace_uri=api.workspaces["alice"]
+        force=True,
+        username="alice",
+        kg_connector=_in_graph(api, api.workspaces["alice"]),
     )
 
     assert list(api.registry) == [f"{api.workspaces['alice']}::{EX}alice-dataspace"]
     connector = api.registry[f"{api.workspaces['alice']}::{EX}alice-dataspace"]
     # Its sync and status writes go to Alice's graph too.
     assert connector.kg_connector.get_graph_uri() == api.workspaces["alice"]
-    assert api.kg.get_graph_uri() == api.workspaces["bob"]
 
 
 def test_a_dataspace_route_reads_the_callers_workspace_once(fresh, monkeypatch):
@@ -434,7 +424,7 @@ def test_a_dataspace_route_reads_the_callers_workspace_once(fresh, monkeypatch):
     assert calls == ["alice"]
 
 
-def test_switch_loads_the_dataspaces_of_the_new_workspace(fresh, monkeypatch):
+def test_switch_loads_the_dataspaces_of_the_new_workspace(fresh):
     """``POST /ws/switch`` starts the dataspaces stored in the workspace it
     switches to, read from that workspace's graph, and selects no graph on
     the shared connector (BE-01, B2.1a): later requests read the new
@@ -445,11 +435,6 @@ def test_switch_loads_the_dataspaces_of_the_new_workspace(fresh, monkeypatch):
     dataspace_uri = EX + "second-dataspace"
     _in_graph(api, second).save_node(
         DataspaceManagement(**_dataspace_body(dataspace_uri))
-    )
-    selected = []
-    select = api.kg.set_graph_uri
-    monkeypatch.setattr(
-        api.kg, "set_graph_uri", lambda uri: selected.append(uri) or select(uri)
     )
     try:
         response = api.client.post(
@@ -462,7 +447,7 @@ def test_switch_loads_the_dataspaces_of_the_new_workspace(fresh, monkeypatch):
         assert response.json()["uri"] == second
         connector = api.registry[f"{second}::{dataspace_uri}"]
         assert connector.kg_connector.get_graph_uri() == second
-        assert second not in selected
+        _assert_root_has_no_graph(api)
     finally:
         response = api.client.post(
             "/ws/switch",
@@ -559,12 +544,49 @@ def test_callback_still_requires_the_key(published):
 
 def test_callback_neither_uses_nor_changes_the_shared_graph(published):
     """The callback has no user; it reads the dataspace's own workspace and
-    leaves the graph of the last user request alone."""
+    selects no graph on the shared root connector."""
     api = published
-    api.kg.set_graph_uri(api.workspaces["bob"])
     response = _callback(api, api.dataspace_uri, PUBLISHED, api.callback_keys["alice"])
     assert response.status_code == 200, response.text
-    assert api.kg.get_graph_uri() == api.workspaces["bob"]
+    _assert_root_has_no_graph(api)
+
+
+def test_a_dataspace_connector_writes_its_status_to_its_workspace_after_a_switch(
+    published,
+):
+    """Alice's running dataspace connector writes its status to her workspace
+    after Bob, who has a dataspace with the same URI, switched workspace
+    (BE-01, B2.1b)."""
+    api = published
+    bob_kg = _in_graph(api, api.workspaces["bob"])
+    bob_kg.save_node(
+        DataspaceManagement(
+            **_dataspace_body(
+                api.dataspace_uri, dataspaceDescription="bob's", isActive=True
+            )
+        )
+    )
+    connector = api.registry[f"{api.workspaces['alice']}::{api.dataspace_uri}"]
+    home = api.workspaces["bob"].rsplit("/", 1)[1]
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": "elsewhere"}, headers=_auth(api, "bob")
+    )
+    try:
+        assert response.status_code == 200, response.text
+        connector.update_connection_status(False)
+
+        # Checked before Bob switches back, which reloads his dataspaces.
+        alice_kg = _in_graph(api, api.workspaces["alice"])
+        alice_node = alice_kg.get_dataspace_node_by_uri(api.dataspace_uri)
+        assert alice_node.isActive is False
+        bob_node = bob_kg.get_dataspace_node_by_uri(api.dataspace_uri)
+        assert bob_node.isActive is True
+        assert str(bob_node.dataspaceDescription) == "bob's"
+    finally:
+        response = api.client.post(
+            "/ws/switch", params={"workspace_name": home}, headers=_auth(api, "bob")
+        )
+        assert response.status_code == 200, response.text
 
 
 # ------------------------------------------------------------------- BE-27
@@ -770,11 +792,16 @@ def test_rebuild_without_username_raises(fresh, server_secret, username):
 
     with pytest.raises(api.vault.VaultOwnerRequired):
         api.setup_dataspace.update_dataspace_node(
-            node, replace=False, username=username
+            node,
+            replace=False,
+            username=username,
+            kg_connector=_in_graph(api, api.workspaces["alice"]),
         )
     with pytest.raises(api.vault.VaultOwnerRequired):
         api.setup_dataspace.load_dataspaces_for_current_graph(
-            force=True, username=username, workspace_uri=api.workspaces["alice"]
+            force=True,
+            username=username,
+            kg_connector=_in_graph(api, api.workspaces["alice"]),
         )
     with pytest.raises(api.vault.VaultOwnerRequired):
         api.vault.get_vault_for_username(username)

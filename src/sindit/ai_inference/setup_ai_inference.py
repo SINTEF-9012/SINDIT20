@@ -31,7 +31,6 @@ from sindit.ai_inference.ai_inference_property_invoker import (
 )
 from sindit.ai_inference.ai_model_invoker import AIModelInvoker
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
-from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.initialize_vault import (
     UnresolvedSecret,
     require_vault_owner,
@@ -65,13 +64,6 @@ _registry_lock = threading.RLock()
 # ---------------------------------------------------------------------------
 
 
-def _kg(kg_connector: SINDITKGConnector | None) -> SINDITKGConnector:
-    """The KG connector bound to the node's workspace, given by the request
-    that called (BE-01); the shared one for callers that give none yet (until
-    B2.1b)."""
-    return kg_connector if kg_connector is not None else sindit_kg_connector
-
-
 def _foreign(runtime, kg: SINDITKGConnector) -> bool:
     """``runtime`` (an invoker found by URI) belongs to another workspace
     than ``kg``. The registries are keyed by URI only until B2.2 (BE-12), so
@@ -83,13 +75,9 @@ def _foreign(runtime, kg: SINDITKGConnector) -> bool:
     return own is None or own.get_graph_uri() != kg.get_graph_uri()
 
 
-def _iter_nodes_by_class(
-    class_uri: str,
-    batch_size: int = 50,
-    kg_connector: SINDITKGConnector | None = None,
-):
-    """Yield all KG nodes of a given class, handling pagination."""
-    kg = _kg(kg_connector)
+def _iter_nodes_by_class(class_uri: str, batch_size: int, kg: SINDITKGConnector):
+    """Yield all KG nodes of a given class from ``kg`` (the caller's
+    workspace), handling pagination."""
     skip = 0
     seen: set[str] = set()
     while True:
@@ -129,7 +117,8 @@ def update_deployment_invoker(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> AIModelInvoker | None:
     """Create or refresh an ``AIModelInvoker`` for the given deployment node.
 
@@ -152,9 +141,9 @@ def update_deployment_invoker(
 
 def _update_deployment_invoker_sync(
     node: AIModelDeployment,
-    replace: bool = True,
-    username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    replace: bool,
+    username: str | None,
+    kg_connector: SINDITKGConnector,
 ) -> AIModelInvoker | None:
     with _registry_lock:
         return _update_deployment_invoker_locked(node, replace, username, kg_connector)
@@ -164,9 +153,9 @@ def _update_deployment_invoker_locked(
     node: AIModelDeployment,
     replace: bool,
     username: str | None,
-    kg_connector: SINDITKGConnector | None,
+    kg_connector: SINDITKGConnector,
 ) -> AIModelInvoker | None:
-    kg = _kg(kg_connector)
+    kg = kg_connector
     node_uri = str(node.uri)
 
     existing = ai_model_invokers.get(node_uri)
@@ -246,9 +235,9 @@ def _update_deployment_invoker_locked(
 
 def _update_deployment_invoker_async(
     node: AIModelDeployment,
-    replace: bool = True,
-    username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    replace: bool,
+    username: str | None,
+    kg_connector: SINDITKGConnector,
 ) -> None:
     node_uri = str(node.uri)
 
@@ -299,7 +288,8 @@ def update_inference_property_node(
     node: AIInferenceProperty,
     replace: bool = True,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> AIInferencePropertyInvoker | None:
     """Create or refresh an ``AIInferencePropertyInvoker`` for the given node.
 
@@ -317,9 +307,9 @@ def _update_inference_property_locked(
     node: AIInferenceProperty,
     replace: bool,
     username: str | None,
-    kg_connector: SINDITKGConnector | None,
+    kg_connector: SINDITKGConnector,
 ) -> AIInferencePropertyInvoker | None:
-    kg = _kg(kg_connector)
+    kg = kg_connector
     node_uri = str(node.uri)
 
     existing = ai_inference_properties.get(node_uri)
@@ -401,7 +391,8 @@ def initialize_ai_inference(
     batch_size: int = 50,
     async_start: bool = False,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> None:
     """Initialise all AI inference deployments and properties from the KG.
 
@@ -438,7 +429,8 @@ def initialize_ai_inference(
 def invoke_and_update(
     property_uri: str,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> dict:
     """Run one inference step immediately for the given ``AIInferenceProperty``.
 
@@ -451,7 +443,7 @@ def invoke_and_update(
     dict
         ``{ "property_uri": ..., "value": ..., "timestamp": ... }``
     """
-    kg = _kg(kg_connector)
+    kg = kg_connector
     node = kg.load_node_by_uri(property_uri, depth=2)
     if not isinstance(node, AIInferenceProperty):
         raise ValueError(f"No AIInferenceProperty found at URI: {property_uri}")

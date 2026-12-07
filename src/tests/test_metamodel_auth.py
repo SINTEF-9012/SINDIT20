@@ -161,15 +161,16 @@ def test_every_metamodel_route_depends_on_the_active_user(api):
         assert api.auth_endpoints.get_current_active_user in calls, route.path
 
 
-def test_login_does_not_change_the_graph_metamodel_queries_read(api, token):
-    """The login dependency points the shared connector at the user's
-    workspace graph (BE-01); the unit queries must still read the same data
-    as before, so the query text must not depend on that graph."""
+def test_metamodel_queries_need_no_workspace_graph(api, token):
+    """The unit queries are global: they run on the shared root connector,
+    which has no workspace graph and is not pointed at one by the login
+    (BE-01, decision 26), and read the same data as the same queries on a
+    workspace-bound connector."""
     connector, sent = api.connector, api.kg_service.queries
-    connector.set_graph_uri(str(KG_NS.DefaultGraph))
-    connector.search_unit("metre")
-    connector.get_unit_by_uri(UNIT_URI)
-    connector.get_all_units()
+    bound = connector.for_graph(str(KG_NS) + "some-workspace")
+    bound.search_unit("metre")
+    bound.get_unit_by_uri(UNIT_URI)
+    bound.get_all_units()
     before = sent[-3:]
 
     count = len(sent)
@@ -178,7 +179,6 @@ def test_login_does_not_change_the_graph_metamodel_queries_read(api, token):
         assert response.status_code == 200, path
     after = sent[count:]
 
-    workspace = connector.get_graph_uri()
-    assert workspace != str(KG_NS.DefaultGraph)  # the dependency did run
     assert after == before
-    assert not any(workspace in query for query in after)
+    with pytest.raises(kg_connector_module.NoWorkspaceGraph):
+        connector.get_graph_uri()

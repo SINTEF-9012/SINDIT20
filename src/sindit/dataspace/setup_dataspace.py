@@ -13,7 +13,6 @@ from __future__ import annotations
 import threading
 
 from sindit.dataspace.connector_dataspace import DataspaceConnector
-from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.initialize_vault import (
     UnresolvedSecret,
     require_vault_owner,
@@ -47,7 +46,9 @@ _lock = threading.Lock()
 
 
 def _build_connector_from_node(
-    node: DataspaceManagement, username: str | None = None
+    node: DataspaceManagement,
+    username: str | None,
+    kg_connector: SINDITKGConnector,
 ) -> DataspaceConnector | None:
     """Instantiate a :class:`DataspaceConnector` from the KG node alone.
 
@@ -59,6 +60,8 @@ def _build_connector_from_node(
     only, never in the global vault (BE-06). A key path that is set but not
     in that vault builds nothing (``None``), so the EDC is not contacted
     without its key; a missing ``username`` raises ``VaultOwnerRequired``.
+    The connector reads and writes through ``kg_connector``, bound to the
+    node's workspace.
     """
     require_vault_owner(username)
     if node is None or not getattr(node, "endpoint", None):
@@ -84,18 +87,7 @@ def _build_connector_from_node(
     except UnresolvedSecret as e:
         logger.error("Dataspace %s not started: %s", node.uri, e)
         return None
-    workspace_uri = (
-        str(node.sinditWorkspaceUri)
-        if getattr(node, "sinditWorkspaceUri", None)
-        else None
-    )
-
-    if not workspace_uri:
-        logger.error(
-            "Dataspace %s is missing sinditWorkspaceUri; cannot build connector",
-            node.uri,
-        )
-        return None
+    workspace_uri = kg_connector.get_graph_uri()
 
     return DataspaceConnector(
         endpoint=str(node.endpoint),
@@ -107,16 +99,13 @@ def _build_connector_from_node(
         uri=str(node.uri),
         # Bound to its own workspace: its sync and status writes must not
         # follow the graph of whatever request ran last (BE-01).
-        kg_connector=sindit_kg_connector.for_graph(workspace_uri),
+        kg_connector=kg_connector,
     )
 
 
-def _mark_inactive(node_uri: str, workspace_uri: str | None) -> None:
+def _mark_inactive(node_uri: str, workspace_kg: SINDITKGConnector) -> None:
     """Persist ``isActive = False`` on the dataspace node in its workspace."""
-    if not workspace_uri:
-        return
     try:
-        workspace_kg = sindit_kg_connector.for_graph(workspace_uri)
         stored = workspace_kg.get_dataspace_node_by_uri(node_uri)
         if isinstance(stored, DataspaceManagement):
             stored.isActive = False
@@ -129,24 +118,27 @@ def _mark_inactive(node_uri: str, workspace_uri: str | None) -> None:
 
 
 def update_dataspace_node(
-    node: DataspaceManagement, replace: bool = True, username: str | None = None
+    node: DataspaceManagement,
+    replace: bool = True,
+    username: str | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> DataspaceConnector | None:
     """Create / refresh the connector for ``node`` and run an initial sync.
 
     ``username`` is the node's owner, whose vault holds its key paths; it is
     required (``VaultOwnerRequired`` otherwise), even when an existing
-    connector would be returned.
+    connector would be returned. ``kg_connector`` is bound to the node's
+    workspace, required: the node's workspace is that graph, whatever the
+    node says, and the connector reads and writes through it (BE-01).
     """
     require_vault_owner(username)
     if node is None:
         return None
     node_uri = str(node.uri)
-    workspace_uri = (
-        str(node.sinditWorkspaceUri)
-        if getattr(node, "sinditWorkspaceUri", None)
-        else None
-    )
-    key = _connector_key(workspace_uri or "", node_uri)
+    workspace_uri = kg_connector.get_graph_uri()
+    node.sinditWorkspaceUri = workspace_uri
+    key = _connector_key(workspace_uri, node_uri)
 
     with _lock:
         existing = dataspace_connectors.get(key)
@@ -163,11 +155,11 @@ def update_dataspace_node(
         # ``isActive`` is system-maintained (set by ``start``/``stop`` and
         # health-check), so we always build & start the connector here. The
         # actual reachability of the EDC determines the persisted status.
-        connector = _build_connector_from_node(node, username=username)
+        connector = _build_connector_from_node(node, username, kg_connector)
         if connector is None:
             # Nothing runs for this dataspace now (the one it replaced was
             # stopped above without a status update): record it as inactive.
-            _mark_inactive(node_uri, workspace_uri)
+            _mark_inactive(node_uri, kg_connector)
             return None
 
         try:
@@ -221,15 +213,13 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
 def load_dataspaces_for_current_graph(
     force: bool = False,
     username: str | None = None,
-    workspace_uri: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> None:
     """Load and (re)start all ``DataspaceManagement`` nodes of a workspace.
 
-    ``kg_connector`` is bound to that workspace's graph (requests pass theirs,
-    BE-01); otherwise ``workspace_uri`` names the graph. Either way the nodes
-    are read from it whatever graph the shared KG connector is set to.
-    Without both, the shared connector's current graph is used.
+    ``kg_connector`` is bound to that workspace's graph, required (requests
+    pass theirs, BE-01); the nodes are read from it.
 
     Skips the KG round-trip if this workspace has already been loaded, unless
     ``force=True`` (used after ``POST /dataspace/management`` to pick up a
@@ -242,9 +232,7 @@ def load_dataspaces_for_current_graph(
     paths; it is required (``VaultOwnerRequired`` otherwise).
     """
     require_vault_owner(username)
-    workspace_kg = kg_connector or sindit_kg_connector.for_graph(
-        workspace_uri or sindit_kg_connector.get_graph_uri()
-    )
+    workspace_kg = kg_connector
     current_graph = workspace_kg.get_graph_uri()
     with _lock:
         if not force and current_graph in _initialized_workspaces:
@@ -261,7 +249,9 @@ def load_dataspaces_for_current_graph(
         # says: nodes saved before BE-04 may name another user's workspace.
         node.sinditWorkspaceUri = current_graph
         try:
-            update_dataspace_node(node, replace=True, username=username)
+            update_dataspace_node(
+                node, replace=True, username=username, kg_connector=workspace_kg
+            )
         except Exception as e:  # noqa: BLE001
             logger.error(
                 "Failed to (re)start dataspace %s: %s", getattr(node, "uri", "?"), e

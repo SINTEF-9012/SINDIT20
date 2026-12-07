@@ -20,8 +20,12 @@ created it, as does a connection it starts (status writes, failed start).
 Since B2.1a every route that reads or writes a workspace does so through
 ``workspace.kg`` and passes it to what it calls or queues (the ``/kg/stream``
 generator, AI invokers); before, they used the shared connector, whose graph
-another user's request could have selected in the meantime. Workers not
-created by a request still use the shared connector until B2.1b.
+another user's request could have selected in the meantime. Since B2.1b the
+shared connector is a root without a workspace graph: no login selects one,
+a workspace query on it raises, the setup functions require the workspace's
+connector, and every background writer (connector status, property values,
+AI invokers) keeps writing to its own workspace while another user switches
+workspace.
 
 The routes are tested over HTTP without GraphDB or an MQTT broker, as in
 test_dataspace_endpoints.py: the API modules are imported against a stand-in
@@ -33,6 +37,7 @@ connector's ``on_message`` callback, as paho's network thread does.
 
 import asyncio
 import importlib
+import inspect
 import json
 import secrets
 import sys
@@ -52,13 +57,17 @@ from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.graph_model import (
     AbstractAsset,
     Connection,
+    DatabaseProperty,
+    S3ObjectProperty,
     StreamingProperty,
+    TimeseriesProperty,
 )
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NoWorkspaceGraph, SINDITKGConnector
 from sindit.knowledge_graph.relationship_model import (
     AbstractRelationship,
     ConnectedToRelationship,
 )
+from sindit.util.datetime_util import get_current_local_time
 
 PASSWORD = "only-for-this-test"
 USERS = ("alice", "bob")
@@ -85,6 +94,7 @@ _FRESH = (
     "sindit.api.connection_endpoints",
     "sindit.api.kg_endpoints",
     "sindit.api.kg_relationship_endpoints",
+    "sindit.api.workspace_endpoints",
     "sindit.connectors.setup_connectors",
     "sindit.dataspace.setup_dataspace",
     "sindit.initialize_authentication",
@@ -214,6 +224,7 @@ def api(tmp_path_factory):
             import sindit.api.ai_inference_endpoints as ai_inference_endpoints
             import sindit.api.kg_endpoints as kg_endpoints
             import sindit.api.kg_relationship_endpoints  # noqa: F401
+            import sindit.api.workspace_endpoints  # noqa: F401 - POST /ws/switch
             import sindit.connectors.setup_connectors as setup_connectors
             from sindit.authentication.models import User
             from sindit.initialize_authentication import workspaceService
@@ -356,25 +367,12 @@ def _read_params(path, user):
 
 
 @pytest.mark.parametrize("path", READS)
-def test_concurrent_reads_of_the_same_uri_each_get_their_own_workspace(
-    fresh, monkeypatch, path
-):
-    """Alice and Bob read the same URIs at the same time. Bob's request
-    selects his graph after Alice's request selected hers and before her
-    query is sent (the shared connector's ``set_graph_uri`` waits for the
-    other request's), and both requests' queries are in flight together."""
+def test_concurrent_reads_of_the_same_uri_each_get_their_own_workspace(fresh, path):
+    """Alice and Bob read the same URIs at the same time: both requests'
+    queries are in flight together."""
     api = fresh
     _seed(api)
 
-    both_selected = threading.Barrier(len(USERS), timeout=MEET_TIMEOUT)
-    select_shared_graph = api.kg.set_graph_uri
-
-    def selects_then_waits(uri):
-        result = select_shared_graph(uri)
-        both_selected.wait()
-        return result
-
-    monkeypatch.setattr(api.kg, "set_graph_uri", selects_then_waits)
     api.kg_service.meet = threading.Barrier(len(USERS), timeout=MEET_TIMEOUT)
 
     results, errors = {}, []
@@ -400,15 +398,12 @@ def test_concurrent_reads_of_the_same_uri_each_get_their_own_workspace(
         assert _only_users(body, user), (user, body)
 
 
-def test_get_node_reads_the_callers_graph_whatever_the_shared_graph(fresh, monkeypatch):
-    """Alice's read does not depend on the shared connector's graph: here it
-    stays on Bob's (as if her login no longer selected it, which is what
-    B2.1 ends with)."""
+def test_a_login_selects_no_graph_on_the_shared_connector(fresh):
+    """Alice's request reads her graph through its own connector; the shared
+    root connector is left without a workspace graph (BE-01, decision 26)."""
     api = fresh
     for user in USERS:
         _in_graph(api, user).save_node(AbstractAsset(uri=NODE, label=f"{user}'s node"))
-    api.kg.set_graph_uri(api.workspaces["bob"])
-    monkeypatch.setattr(api.kg, "set_graph_uri", lambda uri: uri)
 
     response = api.client.get(
         "/kg/node", params={"node_uri": NODE}, headers=_auth(api, "alice")
@@ -416,6 +411,86 @@ def test_get_node_reads_the_callers_graph_whatever_the_shared_graph(fresh, monke
 
     assert response.status_code == 200, response.text
     assert response.json()["label"] == "alice's node"
+    with pytest.raises(NoWorkspaceGraph):
+        api.kg.get_graph_uri()
+
+
+def test_the_shared_connector_has_no_workspace_graph(fresh, monkeypatch):
+    """A workspace query on the shared root connector raises before anything
+    is sent, so a call site that misses its workspace fails loudly instead of
+    reading or writing a shared graph; the global queries still run there,
+    and no one can give it a graph."""
+    api = fresh
+    sent = []
+    monkeypatch.setattr(
+        api.kg_service, "graph_query", lambda q, accept: sent.append(q) or ""
+    )
+    monkeypatch.setattr(api.kg_service, "graph_update", lambda u: sent.append(u))
+    workspace_queries = (
+        lambda: api.kg.get_graph_uri(),
+        lambda: api.kg.load_node_by_uri(NODE),
+        lambda: api.kg.load_nodes_by_class(str(AbstractAsset.CLASS_URI)),
+        lambda: api.kg.save_node(AbstractAsset(uri=NODE, label="x")),
+        lambda: api.kg.save_node(AbstractAsset(label="no uri")),
+        lambda: api.kg.delete_node(NODE),
+        lambda: api.kg.set_connection_status(CONNECTION, False),
+        lambda: api.kg.get_relationships_by_node(NODE),
+    )
+    for query in workspace_queries:
+        with pytest.raises(NoWorkspaceGraph):
+            query()
+    assert sent == []
+    with pytest.raises(RuntimeError, match="no workspace graph"):
+        api.kg.set_graph_uri(api.workspaces["alice"])
+
+    monkeypatch.undo()
+    assert isinstance(api.kg.get_node_types(), list)
+    assert isinstance(api.kg.get_all_relationship_types(), list)
+    assert api.kg.for_graph(api.workspaces["alice"]).get_graph_uri() == (
+        api.workspaces["alice"]
+    )
+
+
+# Every function that builds or refreshes a runtime gets the workspace's
+# connector: (module, function).
+SETUP_FUNCTIONS = (
+    [
+        ("sindit.connectors.setup_connectors", name)
+        for name in (
+            "update_property_node",
+            "create_property",
+            "create_connector",
+            "update_connection_node",
+            "initialize_connections_and_properties",
+            "refresh_connection",
+            "refresh_property",
+        )
+    ]
+    + [
+        ("sindit.ai_inference.setup_ai_inference", name)
+        for name in (
+            "update_deployment_invoker",
+            "update_inference_property_node",
+            "initialize_ai_inference",
+            "invoke_and_update",
+        )
+    ]
+    + [
+        ("sindit.dataspace.setup_dataspace", name)
+        for name in ("update_dataspace_node", "load_dataspaces_for_current_graph")
+    ]
+)
+
+
+@pytest.mark.parametrize("module, name", SETUP_FUNCTIONS)
+def test_every_setup_function_requires_the_workspace_connector(api, module, name):
+    """No default: a caller that gives no workspace fails at the call, not
+    later in a background thread (decision 26)."""
+    parameter = inspect.signature(getattr(sys.modules[module], name)).parameters[
+        "kg_connector"
+    ]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
 
 
 def test_a_bound_connector_cannot_be_moved_to_another_graph(api):
@@ -444,12 +519,37 @@ def _streaming_property(description):
 
 
 @pytest.fixture
+def bob_switches(api):
+    """Switches Bob to another workspace over HTTP (``POST /ws/switch``), as
+    he may do between Alice's requests or while her workers run; switches
+    him back afterwards."""
+    home = api.workspaces["bob"].rsplit("/", 1)[1]
+    switched = []
+
+    def switch():
+        # Its own client: it may run inside another request's work.
+        response = TestClient(api.app).post(
+            "/ws/switch",
+            params={"workspace_name": "elsewhere"},
+            headers=_auth(api, "bob"),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["uri"].strip() != api.workspaces["bob"]
+        switched.append(True)
+
+    yield switch
+    if switched:
+        response = api.client.post(
+            "/ws/switch", params={"workspace_name": home}, headers=_auth(api, "bob")
+        )
+        assert response.status_code == 200, response.text
+
+
+@pytest.fixture
 def elsewhere(fresh, monkeypatch):
     """Alice's MQTT connection is stored in her workspace but not running,
-    Bob has a property with the same URI as hers in his workspace, and the
-    shared connector stays on Bob's graph throughout, logins included (as
-    when Bob's requests keep coming in). The connector pool keeps its work
-    until the test drains it."""
+    and Bob has a property with the same URI as hers in his workspace. The
+    connector pool keeps its work until the test drains it."""
     api = fresh
     _in_graph(api, "alice").save_node(
         Connection(uri=CONNECTION, type="mqtt", host="broker.invalid", port=1883)
@@ -457,8 +557,6 @@ def elsewhere(fresh, monkeypatch):
     _in_graph(api, "bob").save_node(
         StreamingProperty(**_streaming_property("bob's"), propertyValue="untouched")
     )
-    api.kg.set_graph_uri(api.workspaces["bob"])
-    monkeypatch.setattr(api.kg, "set_graph_uri", lambda uri: uri)
     api.pool = QueuedPool()
     monkeypatch.setattr(api.connectors, "_connection_pool", api.pool)
     return api
@@ -491,13 +589,16 @@ def _in_workspace(api, user, uri):
     return (URIRef(uri), None, None) in graph
 
 
-def test_an_mqtt_write_lands_in_the_workspace_the_property_belongs_to(elsewhere):
+def test_an_mqtt_write_lands_in_the_workspace_the_property_belongs_to(
+    elsewhere, bob_switches
+):
     """Alice's property is saved, finds its connection and writes its values
-    in Alice's workspace while the shared connector is on Bob's; Bob's node
-    with the same URI is left alone."""
+    in Alice's workspace after Bob switched workspace; Bob's node with the
+    same URI is left alone."""
     api = elsewhere
 
     _post_alices_property(api)
+    bob_switches()
 
     assert str(_node(api, "alice", PROPERTY).propertyDescription) == "alice's"
     connector = api.connectors.connections[CONNECTION]
@@ -517,7 +618,7 @@ def test_an_mqtt_write_lands_in_the_workspace_the_property_belongs_to(elsewhere)
 def test_a_failed_cold_start_marks_the_connection_in_its_own_workspace(elsewhere):
     """The property starts its connection; the broker cannot be reached, and
     the connection is marked as not connected where it is stored, not copied
-    into the workspace the shared connector is on."""
+    into Bob's workspace."""
     api = elsewhere
     FakeMQTTClient.unreachable = True
 
@@ -569,26 +670,23 @@ def test_a_failed_retry_keeps_both_workspaces_connections(elsewhere):
     assert bob_connection.isConnected is None
 
 
-def test_a_queued_retry_failing_after_a_graph_change_keeps_both_connections(
-    elsewhere,
+def test_a_queued_retry_failing_after_a_switch_keeps_both_connections(
+    elsewhere, bob_switches
 ):
     """Alice refreshes her own disconnected connection. Before the queued
-    restart fails, another request moves the shared connector to Bob's
-    graph, where a connection with the same URI and other settings is
-    stored. Only Alice's connection is marked as not connected; Bob's is
-    unchanged."""
+    restart fails, Bob, who has a connection with the same URI and other
+    settings, switches workspace. Only Alice's connection is marked as not
+    connected; Bob's is unchanged."""
     api = elsewhere
     _post_alices_property(api)
     _in_graph(api, "bob").save_node(
         Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
     )
-    select = SINDITKGConnector.set_graph_uri  # the fixture holds the shared one
-    select(api.kg, api.workspaces["alice"])
 
     response = api.client.post("/connections/refresh", headers=_auth(api, "alice"))
     assert response.status_code == 200, response.text
     assert api.pool.queued  # the restart waits in the pool
-    select(api.kg, api.workspaces["bob"])
+    bob_switches()
     FakeMQTTClient.unreachable = True
     api.pool.drain()
 
@@ -601,18 +699,15 @@ def test_a_queued_retry_failing_after_a_graph_change_keeps_both_connections(
     assert alice_connection.isConnected is False
 
 
-def test_a_legacy_connection_start_failing_after_a_graph_change(elsewhere):
-    """A connection saved through ``POST /kg/connection`` (a route not
-    migrated yet, which uses the shared connector) keeps the graph it was
-    saved in. Its queued start fails after another request moved the shared
-    connector to Bob's graph, where a connection with the same URI and other
-    settings is stored: only Alice's status changes."""
+def test_a_saved_connection_start_failing_after_a_switch(elsewhere, bob_switches):
+    """A connection saved through ``POST /kg/connection`` keeps the graph it
+    was saved in. Its queued start fails after Bob, who has a connection
+    with the same URI and other settings, switched workspace: only Alice's
+    status changes."""
     api = elsewhere
     _in_graph(api, "bob").save_node(
         Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
     )
-    select = SINDITKGConnector.set_graph_uri  # the fixture holds the shared one
-    select(api.kg, api.workspaces["alice"])
     response = api.client.post(
         "/kg/connection",
         json={
@@ -625,7 +720,7 @@ def test_a_legacy_connection_start_failing_after_a_graph_change(elsewhere):
     )
     assert response.status_code == 200, response.text
     assert api.pool.queued  # the start waits in the pool
-    select(api.kg, api.workspaces["bob"])
+    bob_switches()
     FakeMQTTClient.unreachable = True
     api.pool.drain()
 
@@ -638,29 +733,29 @@ def test_a_legacy_connection_start_failing_after_a_graph_change(elsewhere):
     assert alice_connection.isConnected is False
 
 
-def test_a_refresh_keeps_the_callers_workspace_when_the_graph_moves(
-    elsewhere, monkeypatch
+def test_a_refresh_keeps_the_callers_workspace_while_another_user_switches(
+    elsewhere, bob_switches, monkeypatch
 ):
     """Alice's refresh reads her connection and builds its runtime through
-    her request's workspace. Another request moving the shared connector to
-    Bob's graph while the secrets are resolved (between reading the node and
-    building the runtime) changes nothing: the runtime and its failed start
-    stay in Alice's workspace, and Bob's connection with the same URI is
-    untouched."""
+    her request's workspace. Bob switching workspace while the secrets are
+    resolved (between reading the node and building the runtime) changes
+    nothing: the runtime and its failed start stay in Alice's workspace, and
+    Bob's connection with the same URI is untouched."""
     api = elsewhere
     _in_graph(api, "bob").save_node(
         Connection(uri=CONNECTION, type="mqtt", host="bob.invalid", port=1884)
     )
-    select = SINDITKGConnector.set_graph_uri  # the fixture holds the shared one
-    select(api.kg, api.workspaces["alice"])
     resolve = api.connectors.resolve_user_secret
+    switched = []
 
-    def resolve_while_bob_selects(username, path):
-        select(api.kg, api.workspaces["bob"])
+    def resolve_while_bob_switches(username, path):
+        if not switched:
+            switched.append(True)
+            bob_switches()
         return resolve(username, path)
 
     monkeypatch.setattr(
-        api.connectors, "resolve_user_secret", resolve_while_bob_selects
+        api.connectors, "resolve_user_secret", resolve_while_bob_switches
     )
     FakeMQTTClient.unreachable = True
 
@@ -723,18 +818,210 @@ def test_a_failed_start_sets_the_status_in_one_update(fresh, monkeypatch):
     assert str(_node(api, "alice", CONNECTION).host) == "broker.invalid"
 
 
-# Every route (B2.1a): the shared connector stays on Bob's graph while Alice
-# calls, as when Bob's requests keep coming in.
+def test_a_connection_that_cannot_be_built_is_marked_in_its_own_workspace(
+    fresh, monkeypatch
+):
+    """Building Alice's connector fails (not for a missing secret). Only the
+    stored status of her connection changes, in one update through the
+    connector she gave, that reads nothing first: the copy of the node the
+    call was given is not written back, and Bob's connection with the same
+    URI is untouched."""
+    api = fresh
+    for user in USERS:
+        _in_graph(api, user).save_node(
+            Connection(
+                uri=CONNECTION,
+                type="mqtt",
+                host=f"{user}.invalid",
+                port=1883,
+                isConnected=True,
+            )
+        )
+    stale = _node(api, "alice", CONNECTION)
+    stale.host = "stale.invalid"
+
+    def cannot_build(*args, **kwargs):
+        raise RuntimeError("cannot build")
+
+    monkeypatch.setattr(api.connectors, "create_connector", cannot_build)
+    reads, writes = [], []
+    query, update = api.kg_service.graph_query, api.kg_service.graph_update
+    monkeypatch.setattr(
+        api.kg_service,
+        "graph_query",
+        lambda q, accept: reads.append(q) or query(q, accept),
+    )
+    monkeypatch.setattr(
+        api.kg_service, "graph_update", lambda u: writes.append(u) or update(u)
+    )
+
+    result = api.connectors.update_connection_node(
+        stale, username="alice", kg_connector=_in_graph(api, "alice")
+    )
+
+    assert result is None
+    assert reads == []
+    assert len(writes) == 1
+    monkeypatch.undo()
+    assert _statuses(api, "alice") == [False]
+    assert str(_node(api, "alice", CONNECTION).host) == "alice.invalid"
+    assert _statuses(api, "bob") == [True]
+    assert CONNECTION not in api.connectors.connections
+
+
+def test_a_connection_whose_status_cannot_be_stored_either_is_an_error(
+    fresh, monkeypatch
+):
+    """Building Alice's connector fails and so does storing its status: the
+    request reports the error instead of a saved connection, as before."""
+    api = fresh
+
+    def fails(*args, **kwargs):
+        raise RuntimeError("fails")
+
+    monkeypatch.setattr(api.connectors, "create_connector", fails)
+    monkeypatch.setattr(SINDITKGConnector, "set_connection_status", fails)
+
+    response = api.client.post(
+        "/kg/connection",
+        json={"uri": CONNECTION, "type": "mqtt", "host": "x.invalid", "port": 1},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 500, response.text
+    assert CONNECTION not in api.connectors.connections
+
+
+CONNECTION_TYPES = ("mqtt", "influxdb", "postgresql", "s3")
+
+
+@pytest.mark.parametrize("kind", CONNECTION_TYPES)
+def test_a_connection_writes_its_status_to_its_workspace_after_a_switch(
+    elsewhere, bob_switches, kind
+):
+    """Alice saves a connection of each type; its runtime's status writes
+    (made by its own thread when it connects or disconnects) land in her
+    workspace after Bob, who has a connection with the same URI, switched
+    workspace."""
+    api = elsewhere
+    _in_graph(api, "bob").save_node(
+        Connection(uri=CONNECTION, type=kind, host="bob.invalid", port=1884)
+    )
+    response = api.client.post(
+        "/kg/connection",
+        json={
+            "uri": CONNECTION,
+            "type": kind,
+            "host": "alice.invalid",
+            "port": 1,
+            "configuration": {"dbname": "d"},  # needed by PostgreSQL
+        },
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+    runtime = api.connectors.connections[CONNECTION]
+    # Connects to nothing in this test.
+    runtime.start = runtime.stop = lambda **kwargs: None
+    api.pool.drain()
+
+    bob_switches()
+    runtime.update_connection_status(True)
+
+    alice_connection = _node(api, "alice", CONNECTION)
+    assert alice_connection.isConnected is True
+    assert str(alice_connection.host) == "alice.invalid"
+    bob_connection = _node(api, "bob", CONNECTION)
+    assert bob_connection.isConnected is None
+    assert str(bob_connection.host) == "bob.invalid"
+
+
+# Property nodes of each connection type: (class, fields).
+PROPERTY_TYPES = {
+    "mqtt": (StreamingProperty, {"streamingTopic": TOPIC}),
+    "influxdb": (
+        TimeseriesProperty,
+        {
+            "timeseriesIdentifiers": {
+                "measurement": "m",
+                "field": "f",
+                "org": "o",
+                "bucket": "b",
+            }
+        },
+    ),
+    "postgresql": (
+        DatabaseProperty,
+        {"propertyIdentifiers": {"table": "t", "field": "f"}},
+    ),
+    "s3": (S3ObjectProperty, {"bucket": "b", "key": "k"}),
+}
+
+
+class RunningConnection:
+    """Stands in for a running connector of the property's connection: it
+    takes the property as an observer and does nothing else."""
+
+    uri = CONNECTION
+
+    def attach(self, prop):
+        prop.connector = self
+
+    def detach(self, prop):
+        pass
+
+    def stop(self, **kwargs):
+        pass
+
+
+@pytest.mark.parametrize("kind", PROPERTY_TYPES)
+def test_a_property_writes_its_value_to_its_workspace_after_a_switch(
+    fresh, bob_switches, kind
+):
+    """A property of each type, built for Alice's workspace, writes its value
+    (an S3 property, its URL) there after Bob, who has a property with the
+    same URI, switched workspace."""
+    api = fresh
+    cls, fields = PROPERTY_TYPES[kind]
+    for user in USERS:
+        kg = _in_graph(api, user)
+        kg.save_node(Connection(uri=CONNECTION, type=kind, host="x.invalid", port=1))
+        kg.save_node(
+            cls(
+                uri=PROPERTY,
+                label=f"{user}'s",
+                propertyConnection={"uri": CONNECTION},
+                **fields,
+            )
+        )
+    api.connectors.connections[CONNECTION] = RunningConnection()
+    alice = _in_graph(api, "alice")
+    prop = api.connectors.update_property_node(
+        alice.load_node_by_uri(PROPERTY), username="alice", kg_connector=alice
+    )
+    assert prop is not None and prop.connector is not None
+    bob_before = _triples(api, "bob", PROPERTY)
+
+    bob_switches()
+    if kind == "s3":
+        prop._publish("alice's value", "download")
+    else:
+        prop.update_property_value_to_kg(
+            PROPERTY, "alice's value", get_current_local_time()
+        )
+
+    assert str(_node(api, "alice", PROPERTY).propertyValue) == "alice's value"
+    assert _triples(api, "bob", PROPERTY) == bob_before
+
+
+# Every route (B2.1a): Alice's calls change only her workspace, where Bob has
+# nodes with the same URIs.
 
 
 @pytest.fixture
-def pinned(fresh, monkeypatch):
-    """Both workspaces seeded (``_seed``); the shared connector is on Bob's
-    graph and no login moves it."""
+def seeded(fresh):
+    """Both workspaces seeded (``_seed``)."""
     api = fresh
     _seed(api)
-    api.kg.set_graph_uri(api.workspaces["bob"])
-    monkeypatch.setattr(api.kg, "set_graph_uri", lambda uri: uri)
     return api
 
 
@@ -797,8 +1084,8 @@ def _triples(api, user, uri):
 
 
 @pytest.mark.parametrize("name", WRITES)
-def test_a_write_changes_only_the_callers_workspace(pinned, name):
-    api = pinned
+def test_a_write_changes_only_the_callers_workspace(seeded, name):
+    api = seeded
     method, path, params, body, uri = WRITES[name]
     alice_before = _triples(api, "alice", uri)
     bob_before = _triples(api, "bob", uri)
@@ -813,11 +1100,11 @@ def test_a_write_changes_only_the_callers_workspace(pinned, name):
     assert _triples(api, "bob", uri) == bob_before
 
 
-def test_a_stream_reads_the_callers_workspace(pinned, monkeypatch):
+def test_a_stream_reads_the_callers_workspace(seeded, monkeypatch):
     """``/kg/stream`` checks the node and hands its generator the caller's
-    workspace, which it keeps reading whatever graph later requests select.
-    Bob has no property at that URI, so a check in his graph fails."""
-    api = pinned
+    workspace, which it keeps reading whatever later requests do. Bob has no
+    property at that URI, so a check in his graph fails."""
+    api = seeded
     _in_graph(api, "alice").save_node(
         StreamingProperty(
             **_streaming_property("alice's"),
@@ -844,8 +1131,8 @@ def test_a_stream_reads_the_callers_workspace(pinned, monkeypatch):
     assert json.loads(response.text)["propertyDescription"] == "alice's"
 
 
-def test_the_stream_generator_keeps_its_workspace(pinned):
-    api = pinned
+def test_the_stream_generator_keeps_its_workspace(seeded):
+    api = seeded
     alice = _in_graph(api, "alice")
     alice.save_node(
         StreamingProperty(
@@ -867,10 +1154,10 @@ def test_the_stream_generator_keeps_its_workspace(pinned):
     assert json.loads(asyncio.run(first()))["propertyDescription"] == "alice's"
 
 
-def test_invoke_passes_the_callers_workspace(pinned, monkeypatch):
+def test_invoke_passes_the_callers_workspace(seeded, monkeypatch):
     """``POST /ai_inference/invoke`` hands what it calls the caller's
-    workspace, not the shared connector."""
-    api = pinned
+    workspace."""
+    api = seeded
     given = []
 
     def record(*args, kg_connector=None, **kwargs):
@@ -900,11 +1187,11 @@ def _deployment(user, endpoint):
 
 
 @pytest.fixture
-def ai(pinned, monkeypatch):
+def ai(seeded, monkeypatch):
     """Both workspaces have a deployment with an endpoint at the same URI;
     invokers do not poll, and every model call is recorded (none is
     answered)."""
-    api = pinned
+    api = seeded
     api.setup_ai = sys.modules["sindit.ai_inference.setup_ai_inference"]
     monkeypatch.setattr(api.setup_ai.AIModelInvoker, "_poll_loop", lambda self: None)
     api.model_calls = []
@@ -937,22 +1224,32 @@ def _post_prediction(api, user):
     )
 
 
-def test_an_ai_invoker_reads_and_writes_the_callers_workspace(ai):
+def test_an_ai_invoker_reads_and_writes_the_callers_workspace(ai, bob_switches):
     """Alice's inference property uses her deployment; the invokers built for
-    it are bound to her workspace, and the deployment's status lands there."""
+    it are bound to her workspace, and the deployment's status lands there.
+    After Bob switches workspace, a prediction and a status change still
+    land in Alice's workspace."""
     api = ai
-    bob_before = _triples(api, "bob", DEPLOYMENT)
+    bob_before = {uri: _triples(api, "bob", uri) for uri in (DEPLOYMENT, PREDICTION)}
 
     response = _post_prediction(api, "alice")
 
     assert response.status_code == 200, response.text
-    for runtime in (
-        api.setup_ai.ai_model_invokers[DEPLOYMENT],
-        api.setup_ai.ai_inference_properties[PREDICTION],
-    ):
+    deployment_invoker = api.setup_ai.ai_model_invokers[DEPLOYMENT]
+    property_invoker = api.setup_ai.ai_inference_properties[PREDICTION]
+    for runtime in (deployment_invoker, property_invoker):
         assert runtime.kg_connector.get_graph_uri() == api.workspaces["alice"]
     assert _node(api, "alice", DEPLOYMENT).isActive is True
-    assert _triples(api, "bob", DEPLOYMENT) == bob_before
+
+    bob_switches()
+    property_invoker.update_property_value_to_kg(
+        PREDICTION, "alice's result", get_current_local_time()
+    )
+    deployment_invoker.update_connection_status(False)
+
+    assert str(_node(api, "alice", PREDICTION).propertyValue) == "alice's result"
+    assert _node(api, "alice", DEPLOYMENT).isActive is False
+    assert {uri: _triples(api, "bob", uri) for uri in bob_before} == bob_before
 
 
 def test_another_workspaces_running_ai_invokers_are_left_alone(ai):
@@ -992,7 +1289,7 @@ def test_another_workspaces_running_ai_invokers_are_left_alone(ai):
 def test_a_queued_ai_refresh_starts_in_the_callers_workspace(ai, monkeypatch):
     """``POST /ai_inference/refresh`` queues the deployment's start; when the
     pool runs it later, the invoker is built from and writes its status to
-    the caller's workspace, whatever graph the shared connector is on."""
+    the caller's workspace."""
     api = ai
     pool = QueuedPool()
     monkeypatch.setattr(api.setup_ai, "_pool", pool)

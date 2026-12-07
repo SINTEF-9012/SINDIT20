@@ -121,7 +121,7 @@ async def switch_workspace(
     try:
         new_workspace = workspaceService.create_workspace(current_user, workspace_name)
         # The dataspaces of the workspace switched to, read through a
-        # connector bound to it; no shared graph is selected (BE-01). Later
+        # connector bound to it (BE-01). Later
         # requests read the new workspace from the registry.
         load_dataspaces_for_current_graph(
             force=True,

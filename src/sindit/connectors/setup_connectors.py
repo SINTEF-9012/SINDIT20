@@ -6,7 +6,6 @@ from sindit.knowledge_graph.graph_model import (
     Connection,
 )
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
-from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.initialize_vault import (
     UnresolvedSecret,
     require_vault_owner,
@@ -47,7 +46,8 @@ def update_property_node(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> Property:
     """
     Update or create a property node.
@@ -58,11 +58,9 @@ def update_property_node(
         async_start: If True, start property operations asynchronously
         username: The username to scope vault lookups
         kg_connector: The KG connector bound to the node's workspace
-            (``SINDITKGConnector.for_graph``). A new property reads its
-            connection from it and writes its values through it, so they land
-            in that workspace whatever graph later requests select (BE-01).
-            Without it, the shared connector is used, whose graph is the last
-            one a request selected (callers not migrated yet, B2.1).
+            (``SINDITKGConnector.for_graph``), required. A new property reads
+            its connection from it and writes its values through it, so they
+            land in that workspace whatever other requests do (BE-01).
 
     Returns:
         The property instance
@@ -80,9 +78,9 @@ def update_property_node(
 
 def _update_property_sync(
     node: AbstractAssetProperty,
-    replace: bool = True,
-    username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    replace: bool,
+    username: str | None,
+    kg_connector: SINDITKGConnector,
 ) -> Property:
     """
     Update property synchronously.
@@ -127,9 +125,9 @@ def _update_property_sync(
 
 def _update_property_async(
     node: AbstractAssetProperty,
-    replace: bool = True,
-    username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    replace: bool,
+    username: str | None,
+    kg_connector: SINDITKGConnector,
 ) -> Property:
     """
     Update property asynchronously in a background thread.
@@ -227,13 +225,13 @@ def replace_connector(new_connector: Connector, old_connector: Connector):
 def create_property(
     node: AbstractAssetProperty,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> Property:
     """Build the runtime property for ``node`` and attach it to its connection
     (started first if it is not running). ``kg_connector`` is the connector
-    bound to the node's workspace (see ``update_property_node``); without it
-    the shared connector is used."""
-    kg = kg_connector if kg_connector is not None else sindit_kg_connector
+    bound to the node's workspace (see ``update_property_node``)."""
+    kg = kg_connector
     new_property = None
     if node is not None:
         node_uri = str(node.uri)
@@ -270,15 +268,14 @@ def create_property(
 def create_connector(
     node: Connection,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> Connector:
     """Build the runtime connector for ``node``. ``kg_connector`` is the
     connector of the node's workspace (see ``update_property_node``); the
     runtime gets a connector bound to its graph for its status writes and
-    failed starts, for its whole life. Every request path passes it; a direct
-    call without it binds the runtime to the shared connector's current
-    graph (until B2.1b makes the parameter required)."""
-    kg = kg_connector if kg_connector is not None else sindit_kg_connector
+    failed starts, for its whole life."""
+    kg = kg_connector
     password = None
     token = None
     connector: Connector = None
@@ -332,7 +329,8 @@ def update_connection_node(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ) -> Connector:
     """
     Update or create a connection node.
@@ -341,11 +339,10 @@ def update_connection_node(
         node: The connection node to update
         replace: If True, stop and replace existing connection
         async_start: If True, start the connector in a background thread
-        kg_connector: The KG connector bound to the node's workspace. A new
-            connector writes its status through it, also when its start
-            fails. Without it (direct calls only; every request path passes
-            it), the new connector is bound to the shared connector's current
-            graph, until B2.1b makes the parameter required.
+        kg_connector: The KG connector bound to the node's workspace,
+            required. A new connector writes its status through it (a
+            connector bound to the same graph), also when its start fails or
+            it cannot be created.
 
     Returns:
         The connector instance (may not be started yet if async_start=True),
@@ -357,7 +354,7 @@ def update_connection_node(
             holds its secrets) is missing.
     """
     require_vault_owner(username)
-    kg = kg_connector if kg_connector is not None else sindit_kg_connector
+    kg = kg_connector
     try:
         node_uri = str(node.uri)
 
@@ -395,18 +392,17 @@ def update_connection_node(
             return connector
     except UnresolvedSecret as e:
         # Nothing was built and nothing written: a connector this would
-        # replace keeps running (decision 21), and the node is not saved
-        # through the shared KG connector, whose graph may have changed
-        # since the node was loaded.
+        # replace keeps running (decision 21).
         logger.error(f"Connection {node.uri} not created: {e}")
         return None
     except Exception as e:
         logger.error(f"Error updating connection node {node.uri}: {e}")
 
-        # Change the isConnected property to False
+        # Only the stored status, in the node's own workspace (``kg``), in one
+        # update; nothing is written for a node not stored there (BE-01). If
+        # that fails too, the error reaches the caller, as before.
         if node is not None:
-            node.isConnected = False
-            kg.save_node(node)
+            kg.set_connection_status(str(node.uri), False)
 
     return None
 
@@ -416,9 +412,7 @@ def _mark_start_failed(connector: Connector) -> None:
     status, through the connector's own KG connector, which is bound to the
     workspace the runtime was created for (``update_connection_node``). The
     node of the request that asked for the start is not written: the runtime
-    reused for its URI may belong to another workspace until B2.2 (BE-12),
-    and the shared KG connector may point at another workspace by the time a
-    queued start fails (BE-01)."""
+    reused for its URI may belong to another workspace until B2.2 (BE-12)."""
     connector.is_connected = False
     try:
         # Only the isConnected predicate, in one update: no other value of
@@ -485,12 +479,9 @@ def _start_connector_async(connector: Connector):
     _connection_pool.submit(_start)
 
 
-def _iter_nodes_by_class(
-    class_uri: str, batch_size: int = 50, kg: SINDITKGConnector | None = None
-):
+def _iter_nodes_by_class(class_uri: str, batch_size: int, kg: SINDITKGConnector):
     """Yield all nodes of a class by paging with skip/limit, read through
-    ``kg`` (default: the shared connector)."""
-    kg = kg if kg is not None else sindit_kg_connector
+    ``kg`` (the caller's workspace)."""
     skip = 0
     seen = set()
     while True:
@@ -515,7 +506,8 @@ def initialize_connections_and_properties(
     batch_size: int = 50,
     async_start: bool = False,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ):
     """
     Initialize all connections and properties.
@@ -525,15 +517,14 @@ def initialize_connections_and_properties(
         batch_size: Number of nodes to fetch per batch
         async_start: If True, start connections and properties asynchronously
         username: The username to scope vault lookups
-        kg_connector: The KG connector bound to the caller's workspace: the
-            nodes are read through it, and the connectors and properties
-            built keep it (see ``update_property_node``). Without it, the
-            shared connector is used (callers not migrated yet, B2.1).
+        kg_connector: The KG connector bound to the caller's workspace,
+            required: the nodes are read through it, and the connectors and
+            properties built keep it (see ``update_property_node``).
     """
     require_vault_owner(username)
     # First initialize all connections
     not_built = set()
-    for node in _iter_nodes_by_class(Connection.CLASS_URI, batch_size, kg=kg_connector):
+    for node in _iter_nodes_by_class(Connection.CLASS_URI, batch_size, kg_connector):
         connector = update_connection_node(
             node,
             replace=replace,
@@ -549,7 +540,7 @@ def initialize_connections_and_properties(
     # (decision 21). Replacing or detaching a property never deletes stored
     # data such as an S3 object (BE-17).
     for node in _iter_nodes_by_class(
-        AbstractAssetProperty.CLASS_URI, batch_size, kg=kg_connector
+        AbstractAssetProperty.CLASS_URI, batch_size, kg_connector
     ):
         connection = getattr(node, "propertyConnection", None)
         if connection is not None and str(connection.uri) in not_built:
@@ -571,7 +562,8 @@ def refresh_connection(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ):
     """
     Refresh a specific connection by its URI.
@@ -584,9 +576,7 @@ def refresh_connection(
         kg_connector: The KG connector bound to the caller's workspace (see
             ``initialize_connections_and_properties``)
     """
-    node: Connection = (
-        kg_connector if kg_connector is not None else sindit_kg_connector
-    ).load_node_by_uri(connection_uri)
+    node: Connection = kg_connector.load_node_by_uri(connection_uri)
     if node is not None:
         update_connection_node(
             node,
@@ -602,7 +592,8 @@ def refresh_property(
     replace: bool = True,
     async_start: bool = False,
     username: str | None = None,
-    kg_connector: SINDITKGConnector | None = None,
+    *,
+    kg_connector: SINDITKGConnector,
 ):
     """
     Refresh a specific property by its URI.
@@ -615,9 +606,7 @@ def refresh_property(
         kg_connector: The KG connector bound to the caller's workspace (see
             ``initialize_connections_and_properties``)
     """
-    node: AbstractAssetProperty = (
-        kg_connector if kg_connector is not None else sindit_kg_connector
-    ).load_node_by_uri(property_uri)
+    node: AbstractAssetProperty = kg_connector.load_node_by_uri(property_uri)
     if node is not None:
         update_property_node(
             node,

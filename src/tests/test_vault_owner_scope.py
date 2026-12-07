@@ -168,7 +168,9 @@ def _deployment(api_key_path):
 def test_connection_with_a_global_vault_path_is_not_started(env, field):
     node = _connection(**{field: GLOBAL_ONLY_PATH})
 
-    result = env.connectors.update_connection_node(node, username="alice")
+    result = env.connectors.update_connection_node(
+        node, username="alice", kg_connector=env.kg
+    )
 
     assert result is None
     assert Recorder.built == [] and Recorder.started == []
@@ -180,14 +182,16 @@ def test_connection_rebuild_without_username_raises(env, username):
     node = _connection(passwordPath=GLOBAL_ONLY_PATH)
 
     with pytest.raises(env.vault.VaultOwnerRequired):
-        env.connectors.update_connection_node(node, username=username)
+        env.connectors.update_connection_node(
+            node, username=username, kg_connector=env.kg
+        )
     with pytest.raises(env.vault.VaultOwnerRequired):
-        env.connectors.create_connector(node, username=username)
+        env.connectors.create_connector(node, username=username, kg_connector=env.kg)
     prop = AbstractAssetProperty(uri=EX + "property", propertyConnection=node)
     for async_start in (False, True):
         with pytest.raises(env.vault.VaultOwnerRequired):
             env.connectors.update_property_node(
-                prop, async_start=async_start, username=username
+                prop, async_start=async_start, username=username, kg_connector=env.kg
             )
 
     assert Recorder.built == [] and Recorder.started == []
@@ -199,7 +203,7 @@ def test_connection_uses_the_owners_secret(env):
     alice.storeSecret(OWN_PATH, own)
     try:
         env.connectors.update_connection_node(
-            _connection(passwordPath=OWN_PATH), username="alice"
+            _connection(passwordPath=OWN_PATH), username="alice", kg_connector=env.kg
         )
     finally:
         alice.deleteSecret(OWN_PATH)
@@ -210,7 +214,9 @@ def test_connection_uses_the_owners_secret(env):
 
 
 def test_connection_without_secret_paths_still_starts(env):
-    env.connectors.update_connection_node(_connection(), username="alice")
+    env.connectors.update_connection_node(
+        _connection(), username="alice", kg_connector=env.kg
+    )
 
     (built,) = Recorder.built
     assert built["password"] is None and built["token"] is None
@@ -239,14 +245,18 @@ def test_failed_connection_replacement_leaves_the_old_one_running(env):
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _connection(passwordPath=OWN_PATH)
-    old = env.connectors.update_connection_node(node, username="alice")
+    old = env.connectors.update_connection_node(
+        node, username="alice", kg_connector=env.kg
+    )
     prop = PropertyDouble(EX + "property")
     old.attach(prop)
     env.connectors.properties[prop.uri] = prop
     alice.deleteSecret(OWN_PATH)
     stops_so_far = list(Recorder.stopped)
 
-    result = env.connectors.update_connection_node(node, username="alice")
+    result = env.connectors.update_connection_node(
+        node, username="alice", kg_connector=env.kg
+    )
 
     assert result is None
     assert env.connectors.connections[str(node.uri)] is old
@@ -259,7 +269,7 @@ def test_failed_connection_replacement_leaves_the_old_one_running(env):
 def _refresh_nodes(env, monkeypatch, connection, prop_node):
     """Make the bulk refresh see ``connection`` and ``prop_node``."""
 
-    def nodes(class_uri, batch_size=50, kg=None):
+    def nodes(class_uri, batch_size, kg):
         if class_uri == Connection.CLASS_URI:
             return iter([connection])
         return iter([prop_node])
@@ -274,7 +284,9 @@ def test_bulk_refresh_keeps_properties_of_a_connection_not_rebuilt(env, monkeypa
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _connection(passwordPath=OWN_PATH)
-    old = env.connectors.update_connection_node(node, username="alice")
+    old = env.connectors.update_connection_node(
+        node, username="alice", kg_connector=env.kg
+    )
     prop = PropertyDouble(EX + "property")
     old.attach(prop)
     env.connectors.properties[prop.uri] = prop
@@ -284,7 +296,9 @@ def test_bulk_refresh_keeps_properties_of_a_connection_not_rebuilt(env, monkeypa
     )
     _refresh_nodes(env, monkeypatch, node, prop_node)
 
-    env.connectors.initialize_connections_and_properties(replace=True, username="alice")
+    env.connectors.initialize_connections_and_properties(
+        replace=True, username="alice", kg_connector=env.kg
+    )
 
     assert env.connectors.connections[str(node.uri)] is old
     assert env.connectors.properties[prop.uri] is prop
@@ -306,16 +320,20 @@ def test_bulk_refresh_still_refreshes_properties_of_rebuilt_connections(
     )
     _refresh_nodes(env, monkeypatch, node, prop_node)
 
-    env.connectors.initialize_connections_and_properties(replace=True, username="alice")
+    env.connectors.initialize_connections_and_properties(
+        replace=True, username="alice", kg_connector=env.kg
+    )
 
     assert refreshed == [EX + "property"]
 
 
 def test_missing_secret_writes_nothing_to_the_knowledge_graph(env):
-    """No save through the shared KG connector, whose graph another request
-    may have switched since the node was loaded."""
+    """A connection not built for a missing secret writes nothing, not even
+    its status (decision 21)."""
     env.connectors.update_connection_node(
-        _connection(passwordPath=GLOBAL_ONLY_PATH), username="alice"
+        _connection(passwordPath=GLOBAL_ONLY_PATH),
+        username="alice",
+        kg_connector=env.kg,
     )
     assert env.kg.method_calls == []
 
@@ -325,7 +343,7 @@ def test_missing_secret_writes_nothing_to_the_knowledge_graph(env):
 
 def test_deployment_with_a_global_vault_path_is_not_started(env):
     result = env.ai.update_deployment_invoker(
-        _deployment(GLOBAL_ONLY_PATH), username="alice"
+        _deployment(GLOBAL_ONLY_PATH), username="alice", kg_connector=env.kg
     )
 
     assert result is None
@@ -337,11 +355,14 @@ def test_deployment_with_a_global_vault_path_is_not_started(env):
 def test_deployment_rebuild_without_username_raises(env, username):
     with pytest.raises(env.vault.VaultOwnerRequired):
         env.ai.update_deployment_invoker(
-            _deployment(GLOBAL_ONLY_PATH), username=username
+            _deployment(GLOBAL_ONLY_PATH), username=username, kg_connector=env.kg
         )
     with pytest.raises(env.vault.VaultOwnerRequired):
         env.ai.update_deployment_invoker(
-            _deployment(GLOBAL_ONLY_PATH), async_start=True, username=username
+            _deployment(GLOBAL_ONLY_PATH),
+            async_start=True,
+            username=username,
+            kg_connector=env.kg,
         )
 
     assert Recorder.built == [] and Recorder.started == []
@@ -352,7 +373,9 @@ def test_deployment_uses_the_owners_key(env):
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, own)
     try:
-        env.ai.update_deployment_invoker(_deployment(OWN_PATH), username="alice")
+        env.ai.update_deployment_invoker(
+            _deployment(OWN_PATH), username="alice", kg_connector=env.kg
+        )
     finally:
         alice.deleteSecret(OWN_PATH)
 
@@ -367,13 +390,15 @@ def test_failed_deployment_replacement_leaves_the_old_one_running(env):
     alice = env.vault.vault_service.get_vault("alice")
     alice.storeSecret(OWN_PATH, secrets.token_hex(16))
     node = _deployment(OWN_PATH)
-    old = env.ai.update_deployment_invoker(node, username="alice")
+    old = env.ai.update_deployment_invoker(node, username="alice", kg_connector=env.kg)
     prop = PropertyDouble(EX + "inference")
     old.attach(prop)
     env.ai.ai_inference_properties[prop.uri] = prop
     alice.deleteSecret(OWN_PATH)
 
-    result = env.ai.update_deployment_invoker(node, username="alice")
+    result = env.ai.update_deployment_invoker(
+        node, username="alice", kg_connector=env.kg
+    )
 
     assert result is None
     assert env.ai.ai_model_invokers[str(node.uri)] is old
