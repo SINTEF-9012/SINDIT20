@@ -47,27 +47,39 @@ _registry_lock = threading.RLock()
 
 # Thread pool for async connection starts
 _connection_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="conn_init")
-# The futures of the work a caller queues in the pool while it collects them
-# (``collect_queued_work``), so it can wait until that work has finished.
+# The futures a refresh waits for, collected while it runs
+# (``collect_queued_work``): the work it queues in the pool, the starts it
+# makes or finds under way (with their handshakes) and the property updates
+# under way it relies on (B2.5, X-05).
 _queued_work: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "queued_work", default=None
 )
+# The pending update of each property, (workspace, property URI) -> a future
+# resolved when it has ended, for a refresh that finds it under way.
+_property_updates: dict[tuple[str, str], Future] = {}
 
 
-def _submit(fn) -> None:
-    """Queue ``fn`` in the connection pool, and collect its future for a
-    caller that collects queued work."""
-    future = _connection_pool.submit(fn)
+def _collect(future) -> None:
+    """Add ``future`` to the work collected in this context, if any."""
     collected = _queued_work.get()
     if collected is not None and isinstance(future, Future):
         collected.append(future)
 
 
+def _submit(fn) -> None:
+    """Queue ``fn`` in the connection pool and collect its future. It runs in
+    a copy of this context, so what it starts is collected too."""
+    _collect(_connection_pool.submit(contextvars.copy_context().run, fn))
+
+
 @contextlib.contextmanager
 def collect_queued_work(collected: list[Future]):
-    """Add to ``collected`` the futures of the pool work (connection starts,
-    property updates) queued in this context, also by an ``async_start``
-    refresh, which returns before that work has run (BE-57, X-05)."""
+    """Add to ``collected`` the futures of the work done in this context
+    that may end after it returns, as with ``async_start``: queued
+    connection starts and property updates, connection starts with their
+    handshake (``Connector.handshake``), also those under way that this
+    context's requests rely on instead of starting their own. Futures may be
+    added until all collected ones have ended."""
     token = _queued_work.set(collected)
     try:
         yield collected
@@ -148,7 +160,14 @@ def update_property_node(
     """
     require_vault_owner(username)
     key = registry_key(kg_connector, node.uri)
-    ticket = _property_tickets.take(key, supersede=replace)
+    ended = Future()
+    with _registry_lock:
+        ticket = _property_tickets.take(key, supersede=replace)
+        if ticket is None:
+            # A refresh waits for the update under way instead.
+            _collect(_property_updates.get(key))
+        else:
+            _property_updates[key] = ended
     if ticket is None:
         logger.debug(f"Property {node.uri} is being updated already")
         return None
@@ -163,6 +182,10 @@ def update_property_node(
                 )
         finally:
             _property_tickets.release(key, ticket)
+            with _registry_lock:
+                if _property_updates.get(key) is ended:
+                    del _property_updates[key]
+            ended.set_result(None)
 
     if not async_start:
         return _update()
@@ -632,10 +655,24 @@ def _start_connector(key, connector: Connector, async_start: bool) -> None:
     running does nothing, so a queued duplicate cannot stop a connection the
     first start just made."""
     start_lock = getattr(connector, "start_lock", None)
-    if start_lock is not None and not start_lock.acquire(blocking=False):
+    ended = Future()
+    with _registry_lock:
+        if start_lock is not None and not start_lock.acquire(blocking=False):
+            # A refresh waits for the start under way instead (X-05).
+            _collect(getattr(connector, "start_ended", None))
+            ended = None
+        else:
+            connector.start_ended = ended
+    if ended is None:
         logger.debug(f"Connector {connector.uri} is starting already")
         return
-    release = start_lock.release if start_lock is not None else (lambda: None)
+    _collect(ended)
+
+    def release():
+        if start_lock is not None:
+            start_lock.release()
+        _end_after_handshake(connector, ended)
+
     if async_start:
         _start_connector_async(key, connector, release)
         return
@@ -643,6 +680,16 @@ def _start_connector(key, connector: Connector, async_start: bool) -> None:
         _start_and_check(key, connector)
     finally:
         release()
+
+
+def _end_after_handshake(connector: Connector, ended: Future) -> None:
+    """Resolve ``ended`` once the connector's handshake has ended (at once
+    for a connector without one, or whose start failed)."""
+    handshake = getattr(connector, "handshake", None)
+    if isinstance(handshake, Future):
+        handshake.add_done_callback(lambda _: ended.set_result(None))
+    else:
+        ended.set_result(None)
 
 
 def _write_status(connector, is_connected: bool) -> None:

@@ -1,5 +1,3 @@
-from concurrent.futures import wait
-
 from sindit.connectors.setup_connectors import (
     collect_queued_work,
     initialize_connections_and_properties,
@@ -15,6 +13,7 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from fastapi import Depends, BackgroundTasks, HTTPException
+from fastapi.concurrency import run_in_threadpool
 import threading
 
 # The refreshes running, one per caller and workspace: (username, workspace
@@ -23,9 +22,6 @@ import threading
 # (BE-57).
 _refreshes_running: set[tuple[str, str]] = set()
 _refresh_lock = threading.Lock()
-# How long a refresh counts as running while the connection starts and
-# property updates it queued have not finished; then it is idle again.
-REFRESH_WAIT_SECONDS = 300
 
 
 def _refresh_key(workspace: RequestWorkspace) -> tuple[str, str]:
@@ -43,33 +39,55 @@ def _begin_refresh(workspace: RequestWorkspace, detail: str) -> tuple[str, str]:
     return key
 
 
+def _collecting(collected: list, refresh) -> None:
+    with collect_queued_work(collected):
+        refresh()
+
+
+def _when_ended(collected: list, done) -> None:
+    """Call ``done`` once every future in ``collected`` has ended, also those
+    added meanwhile (by the work of a future, before it ends). Waits through
+    the futures' callbacks: no thread is held while the work runs."""
+    lock = threading.Lock()
+    state = {"seen": 0, "pending": 0, "called": False}
+
+    def check(future=None):
+        with lock:
+            if future is not None:
+                state["pending"] -= 1
+            new = collected[state["seen"] :]
+            state["seen"] += len(new)
+            state["pending"] += len(new)
+            call = state["pending"] == 0 and not state["called"]
+            state["called"] = state["called"] or call
+        for item in new:
+            item.add_done_callback(check)
+        if call:
+            done()
+
+    check()
+
+
 def _refresh_task(key: tuple[str, str], name: str, refresh):
     """The background task running ``refresh``: the refresh counts as
-    running until the work it queued in the connection pool has finished
-    (or ``REFRESH_WAIT_SECONDS`` have passed), so a client polling the status
-    sees the outcome of the connection starts (X-05)."""
+    running until the work it queued or relies on has ended (connection
+    starts with their handshake, property updates), so a client polling the
+    status then reads their outcome (X-05)."""
 
-    def run():
+    def ended():
+        logger.info(f"{name} completed")
+        with _refresh_lock:
+            _refreshes_running.discard(key)
+
+    async def run():
         queued = []
         try:
             logger.info(f"Starting {name}")
-            with collect_queued_work(queued):
-                refresh()
+            await run_in_threadpool(_collecting, queued, refresh)
         except Exception as e:
             logger.error(f"Error in {name}: {e}")
         finally:
-            try:
-                _, pending = wait(queued, timeout=REFRESH_WAIT_SECONDS)
-                if pending:
-                    logger.warning(
-                        f"{name}: {len(pending)} queued starts or updates not "
-                        f"finished after {REFRESH_WAIT_SECONDS} s"
-                    )
-                else:
-                    logger.info(f"{name} completed")
-            finally:
-                with _refresh_lock:
-                    _refreshes_running.discard(key)
+            _when_ended(queued, ended)
 
     return run
 
@@ -180,8 +198,9 @@ async def get_refresh_status(
     `POST /connections/refresh`, `/connection/refresh` or `/property/refresh`.
 
     It is `running` from the refresh's response until the refresh and the
-    connection starts and property updates it queued have finished (at most
-    5 minutes), then `idle`. Poll it after a refresh until it is idle, then
+    connection starts and property updates it queued or relies on have
+    ended (an MQTT connection: until the broker answered or the attempt
+    failed), then `idle`. Poll it after a refresh until it is idle, then
     read the nodes again: whether a connection started is its `isConnected`.
     Refreshes of other users or in other workspaces are not reported.
     """

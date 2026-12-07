@@ -1,5 +1,5 @@
 import threading
-
+from concurrent.futures import Future, InvalidStateError
 
 import paho.mqtt.client as mqtt
 from sindit.connectors.connector import Connector
@@ -77,19 +77,37 @@ class MQTTConnector(Connector):
     def start(self, **kwargs):
         """Start the MQTT client and connect to the broker
         in a separate thread."""
-        if self.__username and self.__password:
-            # set user and pwd if provided
-            self.client.username_pw_set(self.__username, self.__password)
-        self.client.connect(self.host, self.port, self.timeout)
-        self.thread = threading.Thread(target=self.client.loop_forever)
-        self.thread.start()
+        # Resolved when the broker's answer (or the disconnection) has been
+        # written as the status, or when this start fails or is stopped.
+        self.handshake = Future()
+        try:
+            if self.__username and self.__password:
+                # set user and pwd if provided
+                self.client.username_pw_set(self.__username, self.__password)
+            self.client.connect(self.host, self.port, self.timeout)
+            self.thread = threading.Thread(target=self.client.loop_forever)
+            self.thread.start()
+        except BaseException:
+            self._end_handshake()
+            raise
+
+    def _end_handshake(self):
+        handshake = self.handshake
+        if handshake is not None:
+            try:
+                handshake.set_result(None)
+            except InvalidStateError:
+                pass  # ended already
 
     def stop(self, **kwargs):
         """Stop the MQTT client gracefully."""
-        self.client.loop_stop()
-        self.client.disconnect()
-        if self.thread is not None:
-            self.thread.join()
+        try:
+            self.client.loop_stop()
+            self.client.disconnect()
+            if self.thread is not None:
+                self.thread.join()
+        finally:
+            self._end_handshake()
         logger.info("Connector " + self.uri + " stopped")
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
@@ -104,17 +122,20 @@ class MQTTConnector(Connector):
             + str(rc)
         )
 
-        # Update the knowledge graph with the new value
-        self.update_connection_status(True)
-
-        # Subscribe to the topic again after reconnection
-        self.observers_lock.acquire()
         try:
-            if self._observers is not None:
-                for property in self._observers.values():
-                    self.subscribe(property.topic)
+            # Update the knowledge graph with the new value
+            self.update_connection_status(True)
+
+            # Subscribe to the topic again after reconnection
+            self.observers_lock.acquire()
+            try:
+                if self._observers is not None:
+                    for property in self._observers.values():
+                        self.subscribe(property.topic)
+            finally:
+                self.observers_lock.release()
         finally:
-            self.observers_lock.release()
+            self._end_handshake()
 
     def _on_disconnect(self, client, userdata, disconnect_flags, rc, properties):
         logger.info(
@@ -128,8 +149,11 @@ class MQTTConnector(Connector):
             + str(rc)
         )
 
-        # Update the knowledge graph with the new value
-        self.update_connection_status(False)
+        try:
+            # Update the knowledge graph with the new value
+            self.update_connection_status(False)
+        finally:
+            self._end_handshake()
 
     def _on_message(self, client, userdata, msg):
         topic = msg.topic
