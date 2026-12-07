@@ -172,29 +172,36 @@ def test_unchanged_example_account_cannot_log_in(
 
 
 _MISSING = object()
+# bcrypt's modular crypt format: "$2b$", two cost digits, "$", then 22
+# characters of salt (29 in all) and 31 of checksum.
+_SETTING_LENGTH = 29
 
 
-def _damaged_hashes():
-    made = CryptContext(schemes=["bcrypt"]).hash("pw-made-by-the-test")
+def _damaged_hash(case, made):
+    """A damaged value for hashed_password, from a hash *made* by the test."""
     return {
         "truncated": made[:-5],
+        "no checksum": made[:_SETTING_LENGTH],
         "missing": _MISSING,
         "null": None,
         "not a string": 12345,
-    }
+    }[case]
 
 
-@pytest.mark.parametrize("case", list(_damaged_hashes()))
+@pytest.mark.parametrize(
+    "case", ["truncated", "no checksum", "missing", "null", "not a string"]
+)
 def test_damaged_hash_is_reported_and_login_gives_401(
     case, monkeypatch, tmp_path, signing_key, caplog
 ):
-    """A truncated hash passes passlib's prefix check but cannot be parsed; a
-    missing hash cannot build the account model. Both used to answer 500. The
+    """A truncated hash passes passlib's prefix check but cannot be parsed; one
+    without its checksum parses but holds no hash; a missing hash cannot build
+    the account model. Both used to answer 500. The
     other account, with a valid hash, still logs in."""
     password = "pw-" + tmp_path.name
     good = CryptContext(schemes=["bcrypt"]).hash(password)
     damaged = {"username": "damaged", "disabled": False}
-    value = _damaged_hashes()[case]
+    value = _damaged_hash(case, good)
     if value is not _MISSING:
         damaged["hashed_password"] = value
     accounts = {

@@ -166,10 +166,11 @@ class InMemoryAuthService(AuthService):
         if not isinstance(hashed, str) or self.pwd_context.identify(hashed) is None:
             return False
         try:
-            self.pwd_context.handler("bcrypt").from_string(hashed)
+            parsed = self.pwd_context.handler("bcrypt").from_string(hashed)
         except (ValueError, TypeError):
             return False
-        return True
+        # Cost and salt alone (no checksum) also parse.
+        return parsed.checksum is not None
 
     def _warn_about_unusable_hashes(self):
         """Report the accounts that cannot log in because their password hash
