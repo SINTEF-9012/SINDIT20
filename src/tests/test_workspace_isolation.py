@@ -43,6 +43,7 @@ import secrets
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -2084,3 +2085,145 @@ def test_a_connector_is_started_once_at_a_time(fresh, monkeypatch):
     api.connectors._start_connector(key, connector, async_start=True)
     assert len(pool.queued) == 1  # free again once the start finished
     pool.drain()
+
+
+# Refresh state per user and workspace (B2.5: BE-57, X-05).
+
+
+def _refresh_running(api, user):
+    response = api.client.get("/connections/refresh/status", headers=_auth(api, user))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("running" if body["running"] else "idle")
+    return body["running"]
+
+
+def _post_in_thread(api, user, path, params, responses):
+    """Posts in its own thread (with its own client): the route's response
+    arrives once its background task has finished."""
+
+    def post():
+        responses[user] = TestClient(api.app).post(
+            path, params=params, headers=_auth(api, user)
+        )
+
+    thread = threading.Thread(target=post)
+    thread.start()
+    return thread
+
+
+def test_one_users_refresh_does_not_make_another_wait(fresh, monkeypatch):
+    """BE-57: while Alice's refresh runs, Bob's refresh starts (200, not 409)
+    and his status is idle; only another refresh of Alice in her workspace
+    answers 409, and her status is running until her refresh has ended."""
+    api = fresh
+    endpoints = sys.modules["sindit.api.connection_endpoints"]
+    _in_graph(api, "alice").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="alice.invalid", port=1883)
+    )
+    started, release = threading.Event(), threading.Event()
+    refresh = endpoints.initialize_connections_and_properties
+
+    def held(**kwargs):
+        if kwargs["kg_connector"].get_graph_uri() == api.workspaces["alice"]:
+            started.set()
+            release.wait(timeout=MEET_TIMEOUT)
+        return refresh(**kwargs)
+
+    monkeypatch.setattr(endpoints, "initialize_connections_and_properties", held)
+    responses = {}
+    alice = _post_in_thread(api, "alice", "/connections/refresh", {}, responses)
+    try:
+        assert started.wait(timeout=MEET_TIMEOUT)
+        assert _refresh_running(api, "alice") is True
+        assert _refresh_running(api, "bob") is False
+
+        response = api.client.post("/connections/refresh", headers=_auth(api, "bob"))
+        assert response.status_code == 200, response.text
+        again = api.client.post(
+            "/connection/refresh",
+            params={"connection_uri": CONNECTION},
+            headers=_auth(api, "alice"),
+        )
+        assert again.status_code == 409, again.text
+    finally:
+        release.set()
+        alice.join(timeout=MEET_TIMEOUT)
+
+    assert responses["alice"].status_code == 200, responses["alice"].text
+    assert _refresh_running(api, "alice") is False
+
+
+@pytest.mark.parametrize(
+    "path, parameter, uri",
+    [
+        ("/connection/refresh", "connection_uri", EX + "unknown"),
+        ("/connection/refresh", "connection_uri", NEW),  # only in Bob's workspace
+        ("/connection/refresh", "connection_uri", PROPERTY),  # not a connection
+        ("/connection/refresh", "connection_uri", "not an IRI"),
+        ("/property/refresh", "property_uri", EX + "unknown"),
+        ("/property/refresh", "property_uri", NEW),
+        ("/property/refresh", "property_uri", CONNECTION),  # not a property
+    ],
+)
+def test_refreshing_an_unknown_uri_answers_404(
+    fresh, monkeypatch, path, parameter, uri
+):
+    """X-05: a URI that is not a connection (or property) of the caller's
+    workspace answers 404 before anything is queued, and leaves no refresh
+    running."""
+    api = fresh
+    endpoints = sys.modules["sindit.api.connection_endpoints"]
+    alice_kg = _in_graph(api, "alice")
+    alice_kg.save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="alice.invalid", port=1883)
+    )
+    alice_kg.save_node(StreamingProperty(**_streaming_property("alice's")))
+    _in_graph(api, "bob").save_node(
+        Connection(uri=NEW, type="mqtt", host="bob.invalid", port=1883)
+    )
+    queued = []
+    for name in ("refresh_connection", "refresh_property"):
+        monkeypatch.setattr(endpoints, name, lambda *a, **k: queued.append(a))
+
+    response = api.client.post(
+        path, params={parameter: uri}, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 404, response.text
+    assert queued == []
+    assert _refresh_running(api, "alice") is False
+
+
+def test_the_status_stays_running_until_the_queued_start_has_ended(fresh, monkeypatch):
+    """X-05: a refresh queues its connection's start in the pool and its task
+    returns at once; the status stays running until that start has ended,
+    so a client polling it then reads the start's outcome."""
+    api = fresh
+    _in_graph(api, "alice").save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="alice.invalid", port=1883)
+    )
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    connecting, refuse = threading.Event(), threading.Event()
+
+    def slow_refusal(self, host, port, keepalive):
+        connecting.set()
+        refuse.wait(timeout=MEET_TIMEOUT)
+        raise ConnectionRefusedError("broker unreachable")
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", slow_refusal)
+    responses = {}
+    params = {"connection_uri": CONNECTION, "replace": "true"}
+    alice = _post_in_thread(api, "alice", "/connection/refresh", params, responses)
+    try:
+        assert connecting.wait(timeout=MEET_TIMEOUT)
+        assert _refresh_running(api, "alice") is True
+    finally:
+        refuse.set()
+        alice.join(timeout=MEET_TIMEOUT)
+        pool.shutdown(wait=True)
+
+    assert responses["alice"].status_code == 200, responses["alice"].text
+    assert _refresh_running(api, "alice") is False
+    assert _node(api, "alice", CONNECTION).isConnected is False

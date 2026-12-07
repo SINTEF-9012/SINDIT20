@@ -1,6 +1,7 @@
 import contextlib
+import contextvars
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from sindit.knowledge_graph.graph_model import (
     AbstractAssetProperty,
@@ -46,6 +47,33 @@ _registry_lock = threading.RLock()
 
 # Thread pool for async connection starts
 _connection_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="conn_init")
+# The futures of the work a caller queues in the pool while it collects them
+# (``collect_queued_work``), so it can wait until that work has finished.
+_queued_work: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "queued_work", default=None
+)
+
+
+def _submit(fn) -> None:
+    """Queue ``fn`` in the connection pool, and collect its future for a
+    caller that collects queued work."""
+    future = _connection_pool.submit(fn)
+    collected = _queued_work.get()
+    if collected is not None and isinstance(future, Future):
+        collected.append(future)
+
+
+@contextlib.contextmanager
+def collect_queued_work(collected: list[Future]):
+    """Add to ``collected`` the futures of the pool work (connection starts,
+    property updates) queued in this context, also by an ``async_start``
+    refresh, which returns before that work has run (BE-57, X-05)."""
+    token = _queued_work.set(collected)
+    try:
+        yield collected
+    finally:
+        _queued_work.reset(token)
+
 
 # The requests that change a connection's or a property's runtime, in the
 # order they were made: only the newest may change it (BE-42).
@@ -145,7 +173,7 @@ def update_property_node(
         except Exception as e:
             logger.debug(f"Error updating property {key[1]}: {e}", exc_info=True)
 
-    _connection_pool.submit(_update_logged)
+    _submit(_update_logged)
     return None  # Async operations don't return the property immediately
 
 
@@ -693,7 +721,7 @@ def _start_connector_async(key, connector: Connector, release) -> None:
             release()
 
     try:
-        _connection_pool.submit(_start)
+        _submit(_start)
     except BaseException:
         release()
         raise
