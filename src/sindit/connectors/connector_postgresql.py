@@ -11,9 +11,25 @@ from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
 _READ_KEYWORDS = ("SELECT", "WITH", "VALUES", "TABLE")
 
 
-def check_read_query(query_str: str) -> str:
+def _placeholders(text: str) -> int:
+    """The number of psycopg2 ``%s`` placeholders in ``text`` (``%%`` is a
+    literal ``%``)."""
+    count, i = 0, 0
+    while i < len(text):
+        if text[i] == "%":
+            count += text[i + 1 : i + 2] == "s"
+            i += 2
+        else:
+            i += 1
+    return count
+
+
+def check_read_query(query_str: str, placeholders: int | None = None) -> str:
     """Return ``query_str`` if it is one statement that starts as a read
-    query, else raise ValueError.
+    query, else raise ValueError. With ``placeholders``, the query is a
+    template for psycopg2 that must have exactly that many ``%s``, each
+    outside literals, quoted identifiers and comments: psycopg2 fills them
+    in everywhere, and a value put into a comment could end it.
 
     PostgreSQL runs every statement of a query string sent by psycopg2, so a
     second statement could end the read-only transaction the query runs in.
@@ -74,7 +90,12 @@ def check_read_query(query_str: str) -> str:
         else:
             code.append(c)
             i += 1
-    statements = "".join(code).strip().rstrip(";").strip()
+    code_text = "".join(code)
+    if placeholders is not None and not (
+        _placeholders(code_text) == _placeholders(text) == placeholders
+    ):
+        raise ValueError("The query has a parameter inside a literal or comment")
+    statements = code_text.strip().rstrip(";").strip()
     if ";" in statements:
         raise ValueError("The query may hold one statement only")
     first = re.match(r"[\s(]*([A-Za-z]+)", statements)
@@ -219,7 +240,7 @@ class PostgreSQLConnector(Connector):
         """
         if not self.connection:
             raise ConnectionError("PostgreSQL connection is not active.")
-        check_read_query(query_str)
+        check_read_query(query_str, None if params is None else len(params))
         if self.connection.get_parameter_status("standard_conforming_strings") != "on":
             raise ValueError("standard_conforming_strings is off on the server")
 

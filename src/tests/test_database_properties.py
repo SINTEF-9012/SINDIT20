@@ -306,7 +306,7 @@ def test_identifier_conditions_cannot_add_a_statement(caplog):
             propertyIdentifiers={
                 "table": "t",
                 "field": "f",
-                "conditions": {"k=k; COMMIT; DELETE FROM t; --": "x"},
+                "conditions": {"k=k; COMMIT; DELETE FROM t WHERE k": "x"},
             }
         ),
     )
@@ -316,6 +316,33 @@ def test_identifier_conditions_cannot_add_a_statement(caplog):
 
     assert db.executed == []
     assert "one statement" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["k --", "k /*", "k = 'x' AND k ='", 'k = "'],
+)
+def test_a_condition_name_cannot_hide_a_parameter(key, caplog):
+    """A name that puts the value's placeholder into a comment, a literal or
+    a quoted identifier is refused before anything runs: psycopg2 would
+    fill it in there, and a value with a line break could end the comment
+    (round 4, finding 11)."""
+    db = FakeDatabase()
+    prop = _build(
+        "postgresql",
+        _database_property(
+            propertyIdentifiers={
+                "table": "t",
+                "field": "f",
+                "conditions": {key: "\n; DELETE FROM t; --"},
+            }
+        ),
+    )
+
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        assert _polled(prop, _postgresql(db)) is None
+
+    assert db.executed == []
 
 
 def test_condition_values_are_bound_as_data():
