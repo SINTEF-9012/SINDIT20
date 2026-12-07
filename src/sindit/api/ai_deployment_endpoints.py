@@ -21,6 +21,7 @@ from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
+from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.util.log import logger
 
@@ -30,6 +31,7 @@ DEFAULT_AI_DEPLOYMENT_DEPTH = 2
 
 
 @app.post("/ai_deployment/deployment", tags=["AI"])
+@one_write_per_workspace
 def create_ai_deployment(
     node: AIModelDeployment,
     workspace: RequestWorkspace = Depends(get_request_workspace),

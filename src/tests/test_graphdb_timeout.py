@@ -1,9 +1,11 @@
 """GraphDB queries and updates wait at most the configured timeout (BE-25).
 
-GraphDB is a local socket that accepts connections and never answers."""
+GraphDB is a local socket that stops answering: before the response, or
+after its headers."""
 
 import runpy
 import socket
+import threading
 
 import pytest
 import requests
@@ -18,18 +20,39 @@ from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
 
 QUERY = "SELECT * WHERE { ?s ?p ?o } LIMIT 1"
 UPDATE = "INSERT DATA { <http://example.org/s> <http://example.org/p> 'o' }"
+# Sent before the server stalls: headers announcing a body it never sends.
+HEADERS_ONLY = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 100\r\n\r\ns\n"
+)
 
 
-@pytest.fixture
-def silent_graphdb():
-    """host, port of a server that accepts connections and never answers."""
+@pytest.fixture(params=[b"", HEADERS_ONLY], ids=["no-answer", "headers-only"])
+def stalling_graphdb(request):
+    """(host, port, requests received) of a server that reads each request,
+    sends ``request.param`` and then nothing more."""
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(8)
+    received, open_connections = [], []
+
+    def serve():
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return  # closed
+            open_connections.append(connection)
+            received.append(connection.recv(65536))
+            connection.sendall(request.param)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
     try:
-        yield server.getsockname()
+        yield (*server.getsockname(), received)
     finally:
         server.close()
+        for connection in open_connections:
+            connection.close()
 
 
 def _service(monkeypatch, host, port, **kwargs):
@@ -41,24 +64,18 @@ def _service(monkeypatch, host, port, **kwargs):
     "call",
     [lambda s: s.graph_query(QUERY, "text/csv"), lambda s: s.graph_update(UPDATE)],
 )
-def test_a_call_past_the_timeout_raises_once(monkeypatch, silent_graphdb, call):
+def test_a_call_past_the_timeout_raises_once(monkeypatch, stalling_graphdb, call):
     """A GraphDB that stops answering raises a timeout error after the
-    configured time; the call is not retried (an update may have landed)."""
-    sent = []
-    post = requests.post
-
-    def counting_post(*args, **kwargs):
-        sent.append(kwargs["timeout"])
-        return post(*args, **kwargs)
-
-    monkeypatch.setattr(client_api.requests, "post", counting_post)
-    service = _service(monkeypatch, *silent_graphdb, timeout=0.2)
+    configured time; the call is not sent again (an update may have
+    landed)."""
+    host, port, received = stalling_graphdb
+    service = _service(monkeypatch, host, port, timeout=0.2)
 
     with pytest.raises(GraphDBTimeoutError, match="0.2 s") as raised:
         call(service)
 
     assert isinstance(raised.value, GraphDBQueryError)
-    assert sent == [0.2]
+    assert len(received) == 1
 
 
 def test_the_timeout_defaults_and_must_be_positive(monkeypatch):

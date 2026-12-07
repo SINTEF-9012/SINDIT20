@@ -31,6 +31,7 @@ from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
+from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
 from sindit.util.log import logger
 
@@ -38,6 +39,7 @@ _DEFAULT_DEPTH = 2
 
 
 @app.post("/ai_inference/property", tags=["AI"])
+@one_write_per_workspace
 def create_ai_inference_property(
     node: AIInferenceProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -117,6 +119,7 @@ def list_ai_inference_properties(
 
 
 @app.post("/ai_inference/invoke", tags=["AI"])
+@one_write_per_workspace
 def invoke_inference(
     property_uri: str,
     workspace: RequestWorkspace = Depends(get_request_workspace),

@@ -9,6 +9,7 @@ from sindit.api.authentication_endpoints import (
     get_current_active_user,
     get_request_workspace,
 )
+from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
     remove_deployment_invoker,
@@ -180,6 +181,7 @@ def get_all_nodes(
 
 
 @app.delete("/kg/node", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def delete_node(
     node_uri: str, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
@@ -224,6 +226,7 @@ def delete_node(
 
 # SINDITKG
 @app.post("/kg/sindit_kg", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_sindit_kg(
     node: SINDITKG, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
@@ -247,6 +250,7 @@ def create_sindit_kg(
 
 
 @app.post("/kg/asset", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_asset(
     node: AbstractAsset, workspace: RequestWorkspace = Depends(get_request_workspace)
 ) -> dict:
@@ -269,6 +273,7 @@ def create_asset(
 
 
 @app.post("/kg/connection", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_connection(
     node: Connection,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -312,6 +317,7 @@ def create_connection(
 
 # AbstractAssetProperty
 @app.post("/kg/asset_property", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_asset_property(
     node: AbstractAssetProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -345,6 +351,7 @@ def create_asset_property(
 
 # DatabaseProperty
 @app.post("/kg/database_property", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_database_property(
     node: DatabaseProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -389,6 +396,7 @@ def _check_streaming_paths(node) -> None:
 
 # StreamingProperty
 @app.post("/kg/streaming_property", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_streaming_property(
     node: StreamingProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -424,6 +432,7 @@ def create_streaming_property(
 
 # TimeseriesProperty
 @app.post("/kg/timeseries_property", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_timeseries_property(
     node: TimeseriesProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -457,6 +466,7 @@ def create_timeseries_property(
 
 # File
 @app.post("/kg/file", tags=["Knowledge Graph"], deprecated=True)
+@one_write_per_workspace
 def create_file(
     node: File,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -493,6 +503,7 @@ def create_file(
 
 # S3 File object
 @app.post("/kg/s3_object", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_s3_object(
     node: S3ObjectProperty,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -526,6 +537,7 @@ def create_s3_object(
 
 
 @app.post("/kg/property_collection", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_property_collection(
     node: PropertyCollection,
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -561,6 +573,7 @@ def create_property_collection(
 
 
 @app.post("/kg/node", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def update_node(
     node: dict,
     overwrite: bool = True,

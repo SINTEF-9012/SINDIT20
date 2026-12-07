@@ -8,6 +8,7 @@ from sindit.api.authentication_endpoints import (
     get_current_active_user,
     get_request_workspace,
 )
+from sindit.api.workspace_writes import one_write_per_workspace
 
 from sindit.knowledge_graph.relationship_model import (
     RelationshipUnion,
@@ -35,6 +36,7 @@ def get_all_relationship_types(
 
 
 @app.post("/kg/relationship", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def create_relationship(
     data: dict = Body(...),
     workspace: RequestWorkspace = Depends(get_request_workspace),
@@ -93,6 +95,7 @@ def get_all_relationships(
 
 
 @app.delete("/kg/relationship", tags=["Knowledge Graph"])
+@one_write_per_workspace
 def delete_relationship(
     relationship_uri: str,
     workspace: RequestWorkspace = Depends(get_request_workspace),

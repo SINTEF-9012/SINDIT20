@@ -113,20 +113,6 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
                 f"GraphDB {what} got no answer within {self.__timeout:g} s"
             ) from None
 
-    def graph_query_old(self, query: str, accept_content: str) -> any:
-        params = {
-            "query": query,
-        }
-        headers = {"Accept": accept_content}
-        response = self.__client_api.get_str(
-            "",
-            params=params,
-            headers=headers,
-            retries=5,
-            auth=(self.__username, self.__password),
-        )
-        return response
-
     def graph_query(self, query: str, accept_content: str) -> any:
         data = {
             "query": query,
@@ -148,19 +134,6 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
             return response.text  # type: ignore[attr-defined]
         except AttributeError:
             return response  # already a str
-
-    def graph_update_old(self, update: str) -> bool:
-        params = {
-            "update": update,
-        }
-        response = self.__client_api.post(
-            "/statements",
-            params=params,
-            retries=5,
-            auth=(self.__username, self.__password),
-        )
-
-        return response
 
     def graph_update(self, update: str) -> bool:
         data = {

@@ -4,6 +4,7 @@ from typing import Dict
 
 import requests
 from requests.exceptions import RequestException as ReqExc
+from urllib3.exceptions import ReadTimeoutError
 from sindit.util.log import logger
 
 # FAST_API_HOST = get_environment_variable("FAST_API_HOST")
@@ -14,6 +15,16 @@ from sindit.util.log import logger
 # Seconds to wait for a connection and for each answer when a caller passes
 # no ``timeout`` (requests waits forever without one, BE-25).
 DEFAULT_TIMEOUT = 300
+
+
+def _timed_out(error: ReqExc) -> bool:
+    """Whether ``error`` is a timeout. requests raises a timeout while
+    reading the body (after the headers arrived) as a ``ConnectionError``
+    wrapping urllib3's ``ReadTimeoutError``."""
+    return isinstance(error, requests.Timeout) or (
+        isinstance(error, requests.ConnectionError)
+        and any(isinstance(arg, ReadTimeoutError) for arg in error.args)
+    )
 
 
 class ClientAPI:
@@ -234,11 +245,11 @@ class ClientAPI:
                 # if text[0] == '"' and text[-1] == '"':
                 #    text = text[1:-1]S
                 return response
-            except requests.Timeout:
-                if not retry_timeouts:
-                    raise
-                self._handle_request_exception(i)
-            except ReqExc:
+            except ReqExc as e:
+                if not retry_timeouts and _timed_out(e):
+                    if isinstance(e, requests.Timeout):
+                        raise
+                    raise requests.ReadTimeout(*e.args, request=e.request) from e
                 self._handle_request_exception(i)
 
     def delete(self, relative_path: str, retries: int = -1, **kwargs):
