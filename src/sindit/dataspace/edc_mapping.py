@@ -114,8 +114,9 @@ def asset_belongs_to(
 
     Assets without a ``dataspace_uri`` (unknown owner) never match, so sync and
     cleanup leave them alone rather than deleting another node's offers.
-    With ``strict``, an asset without a ``workspace_uri`` does not match a
-    given ``workspace_uri`` either: used before overwriting an asset.
+    With ``strict``, the asset's ``workspace_uri`` must equal the given one,
+    which is required (nothing matches without it): used before overwriting
+    or deleting an asset.
     """
     params = _sindit_query_params(asset)
     if params is None:
@@ -124,7 +125,7 @@ def asset_belongs_to(
     if owner_dataspace != str(dataspace_uri):
         return False
     owner_workspace = (params.get("workspace_uri") or [None])[0]
-    if strict and workspace_uri and owner_workspace != str(workspace_uri):
+    if strict and (not workspace_uri or owner_workspace != str(workspace_uri)):
         return False
     if owner_workspace and workspace_uri and owner_workspace != str(workspace_uri):
         return False

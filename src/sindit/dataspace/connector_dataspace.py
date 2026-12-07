@@ -289,8 +289,13 @@ class DataspaceConnector(Connector):
           and this workspace are touched; others (also those without a
           workspace) are left. Nothing is done twice, so every sync can run
           it (see README, "Dataspace offers").
+        A connector without a workspace changes nothing (``ValueError``).
         Returns a small summary dict for logging / API responses.
         """
+        if not self.sindit_workspace_uri:
+            raise ValueError(
+                f"Dataspace {self.uri} has no workspace; not syncing its EDC"
+            )
         self._ensure_public_policy()
 
         local_uris = _extract_node_uris(

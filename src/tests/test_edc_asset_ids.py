@@ -105,14 +105,26 @@ def test_the_factory_builds_a_connector_bound_to_its_workspace():
     assert built[WS_A]._asset_id(NODE) != built[WS_B]._asset_id(NODE)
 
 
-def test_a_connector_without_a_workspace_publishes_nothing():
-    edc = InMemoryEDC()
+def test_a_connector_without_a_workspace_changes_nothing():
+    """It can verify no owner: publish, sync (also with an empty listing,
+    which would retire old offers) and unpublish leave another workspace's
+    offers of that dataspace URI as they are."""
+    foreign = [
+        _legacy(NODE, DS_A, WS_B),
+        _asset(OTHER_NODE, DS_A, WS_B, asset_id=edc_asset_id(OTHER_NODE, DS_A)),
+    ]
+    edc = InMemoryEDC(*foreign)
+    before = edc.snapshot()
     connector = _connector(workspace_uri=None, client=edc)
 
     with pytest.raises(ValueError):
         connector.publish_node(SimpleNamespace(uri=NODE))
+    for listing in (_listing(), _listing(NODE)):
+        with pytest.raises(ValueError):
+            connector.sync(listing)
+    assert connector.unpublish_node(OTHER_NODE) is False
 
-    assert edc.assets == {}
+    assert edc.snapshot() == before
 
 
 # --------------------------------------------- refusal in the real client
