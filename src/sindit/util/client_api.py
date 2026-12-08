@@ -77,13 +77,28 @@ class ClientAPI:
         :return: the response json as dict, or the response if it is not ok
         :raises requests.RequestException: the last attempt's error
         """
-        try:
-            response = self._with_retries(
-                lambda: requests.get(
-                    self.api_uri + relative_path, timeout=timeout, **kwargs
-                ),
-                retries,
+
+        def get_once():
+            response = requests.get(
+                self.api_uri + relative_path, timeout=timeout, **kwargs
             )
+            if response.ok is False:
+                return response
+
+            # Inside the retries, as before: a body that is not JSON raises
+            # requests' JSONDecodeError (a RequestException) and is retried.
+            resp_dict = response.json()
+
+            if result_class is not None:
+                return result_class.from_json(str(resp_dict))
+            if isinstance(resp_dict, str):
+                # Sometimes, the json is still represented as string
+                # instead of dict
+                return json.loads(resp_dict)
+            return resp_dict
+
+        try:
+            return self._with_retries(get_once, retries)
         except ReqExc as e:
             # Not the arguments (headers can hold a key), nor the
             # URL's query or the error's text, which quotes it (BE-31).
@@ -93,21 +108,6 @@ class ClientAPI:
                 redact_url(self.api_uri + relative_path),
             )
             raise
-
-        if response.ok is False:
-            return response
-
-        resp_dict = response.json()
-
-        if result_class is not None:
-            resp_dict = result_class.from_json(str(resp_dict))
-
-        elif isinstance(resp_dict, str):
-            # Sometimes, the json is still represented as string
-            # instead of dict
-            resp_dict = json.loads(resp_dict)
-
-        return resp_dict
 
     def get_raw(self, relative_path: str, retries: int = -1, **kwargs):
         """

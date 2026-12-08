@@ -1,5 +1,8 @@
+import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 import requests
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
@@ -37,8 +40,10 @@ CONNECT_RETRY_DELAY = 10.0
 # Health check answers that no retry changes: credentials or repository.
 PERMANENT_STATUSES = (401, 403, 404)
 
-# Seconds the readiness check waits for GraphDB (BE-77).
+# Seconds the readiness check waits for GraphDB, and the most of its answer
+# it reads (an ``ASK`` result is a few dozen bytes) (BE-77).
 READY_TIMEOUT = 5.0
+READY_MAX_BODY = 4096
 
 
 class GraphDBPersistenceService(SemanticKGPersistenceService):
@@ -83,6 +88,10 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
         # (run_sindit.py), so importing the API needs no GraphDB (BE-76).
 
         self.__client_api = ClientAPI(self.__sparql_endpoint)
+        # The readiness probe's thread (started on first use).
+        self.__ready_probes = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="graphdb-ready"
+        )
 
     def connect(
         self,
@@ -134,23 +143,51 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
         )
 
     def is_ready(self, timeout: float = READY_TIMEOUT) -> bool:
-        """Whether GraphDB answers a trivial query (``ASK {}``) on the
-        repository within ``timeout`` seconds (at most the configured
-        timeout), in one attempt (BE-77)."""
+        """Whether GraphDB answers ``ASK {}`` on the repository with a SPARQL
+        JSON result ``true``, in one attempt, within ``timeout`` seconds (at
+        most the configured timeout) from the call (BE-77).
+
+        The probe runs in this service's probe thread, so the caller's wait
+        ends at the deadline also when GraphDB keeps sending without
+        finishing; the probe itself stops reading at the deadline (at most
+        one read timeout later). A probe still running makes the next one
+        wait, and it answers False if the wait reaches its deadline."""
+        timeout = min(timeout, self.__timeout)
+        deadline = time.monotonic() + timeout
+        probe = self.__ready_probes.submit(self._ask_true, deadline)
         try:
-            response = requests.post(
+            return probe.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeout:
+            probe.cancel()
+            return False
+
+    def _ask_true(self, deadline: float) -> bool:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            with requests.post(
                 self.__sparql_endpoint,
                 data={"query": "ASK {}"},
                 headers={
                     "Accept": "application/sparql-results+json",
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
-                timeout=min(timeout, self.__timeout),
+                timeout=remaining,
                 auth=(self.__username, self.__password),
-            )
-        except requests.RequestException:
+                stream=True,
+            ) as response:
+                if response.status_code != 200:
+                    return False
+                body = bytearray()
+                for chunk in response.iter_content(1024):
+                    body += chunk
+                    if time.monotonic() > deadline or len(body) > READY_MAX_BODY:
+                        return False
+            answer = json.loads(bytes(body))
+        except (requests.RequestException, ValueError):
             return False
-        return response.ok
+        return isinstance(answer, dict) and answer.get("boolean") is True
 
     def is_connected(self) -> bool:
         return self.__connected

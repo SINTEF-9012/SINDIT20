@@ -185,7 +185,7 @@ All endpoints require OAuth2 authentication token.
 - `GET /kg/advanced_search_node` - Search with filters
 - The node routes (`/kg/node`, `/kg/nodes`, `/kg/nodes_by_type`, advanced search) answer with one union of every node class, `AnyNode` in `kg_endpoints.py`; a class added to `NodeURIClassMapping` goes there too
 
-**Health:** `GET /health/live` is always 204; `GET /health/ready` (plain `def`) is 204 while GraphDB answers `ASK {}` in one attempt within `READY_TIMEOUT` (5 s), else 503 (`SINDITKGConnector.is_ready`, BE-77).
+**Health:** `GET /health/live` is always 204; `GET /health/ready` (plain `def`) is 204 while GraphDB answers `ASK {}` with a SPARQL JSON `true` in one attempt within `READY_TIMEOUT` (5 s) from the request, else 503 (`SINDITKGConnector.is_ready`; the probe runs in the service's probe thread and stops reading at the deadline, BE-77).
 
 **Workspace (`/workspace/*`):** Multi-tenant workspace management
 - A workspace graph URI is `<KG_NS><graph_name(username)>/<workspace>`; `graph_name` (`authentication/workspace_service.py`) replaces every character other than a letter, digit or `-` with `-`, so distinct usernames can share it. The account that first gets a workspace owns the name (`graph_name_owners`, derived from the registry, no stored field); `WorkspaceService` refuses any other account with `UsernameCollisionError`, checked under the registry lock, and `get_current_active_user` answers 403 on every route (BE-13, decision 5). Logs name refused accounts by `account_ref` (SHA-256 prefix), never by username.
@@ -254,7 +254,7 @@ poetry run coverage report
 - `GRAPHDB_USERNAME`, `GRAPHDB_PASSWORD` - GraphDB credentials
 - `GRAPHDB_TIMEOUT` - Seconds a GraphDB query or update waits to connect, and between parts of the answer (default: `60`; not a limit on the whole call); past it, `GraphDBTimeoutError` (a `GraphDBQueryError`), not retried
 - A GraphDB query or update without a connection is retried 5 times (1 to 16 s apart) and then raises `GraphDBQueryError`; `ClientAPI` sleeps only between attempts and raises the last request error, never returns `None` (BE-26)
-- Startup: importing the API connects to nothing; `run_sindit.py` calls `connect_at_startup()` (`initialize_kg_connectors.py`, `GraphDBPersistenceService.connect`) before it imports the API modules: HTTP 401/403/404 from the repository's health check stop at once, other failures after `CONNECT_ATTEMPTS` (30) attempts `CONNECT_RETRY_DELAY` (10 s) apart, with exit status 1 (BE-76)
+- Startup: importing the API does not contact GraphDB; `run_sindit.py` calls `connect_at_startup()` (`initialize_kg_connectors.py`, `GraphDBPersistenceService.connect`) before it imports the API modules: HTTP 401/403/404 from the repository's health check stop at once, other failures after `CONNECT_ATTEMPTS` (30) attempts `CONNECT_RETRY_DELAY` (10 s) apart, with exit status 1 (BE-76)
 - `LOG_LEVEL` - Logging level (default: `INFO`)
 
 ### Authentication

@@ -16,9 +16,12 @@ a stand-in ``curl``.
 
 import os
 import runpy
+import socket
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -46,6 +49,7 @@ def _answer(status: int, body: bytes = b"") -> requests.Response:
     response = requests.Response()
     response.status_code = status
     response._content = body
+    response._content_consumed = True  # iter_content reads ``_content``
     return response
 
 
@@ -115,6 +119,16 @@ def test_a_request_that_succeeds_on_a_retry_returns_its_answer(monkeypatch, slee
 
     monkeypatch.setattr(client_api.requests, "get", flaky)
     assert client_api.ClientAPI("http://service.invalid").get_int("/x", retries=5) == 7
+    assert sleeps == [1]
+
+
+def test_get_json_retries_a_body_that_is_not_json(monkeypatch, sleeps):
+    """As before: a malformed answer is retried like a failed request."""
+    answers = [_answer(200, b"<html>busy</html>"), _answer(200, b'{"a": 1}')]
+    monkeypatch.setattr(client_api.requests, "get", lambda *a, **k: answers.pop(0))
+
+    api_client = client_api.ClientAPI("http://service.invalid")
+    assert api_client.get_json("/x", retries=2) == {"a": 1}
     assert sleeps == [1]
 
 
@@ -351,9 +365,25 @@ def test_readiness_is_503_while_graphdb_does_not_answer(api, monkeypatch):
         (requests.ReadTimeout("slow"), False),
         (_answer(500), False),
         (_answer(401), False),
-        (_answer(200, b'{"boolean": true}'), True),
+        (_answer(200, b"<html><body>Log in</body></html>"), False),
+        (_answer(204), False),
+        (_answer(200, b'{"head": {}, "boolean": false}'), False),
+        (_answer(200, b"[true]"), False),
+        (_answer(200, b'{"boolean": true' + b" " * 5000 + b"}"), False),
+        (_answer(200, b'{"head": {}, "boolean": true}'), True),
     ],
-    ids=["refused", "timeout", "http-500", "http-401", "answered"],
+    ids=[
+        "refused",
+        "timeout",
+        "http-500",
+        "http-401",
+        "html-page",
+        "empty-204",
+        "false",
+        "not-an-object",
+        "too-long",
+        "answered",
+    ],
 )
 def test_graphdb_is_ready_when_it_answers_a_trivial_query(monkeypatch, answer, ready):
     sent = []
@@ -374,27 +404,79 @@ def test_graphdb_is_ready_when_it_answers_a_trivial_query(monkeypatch, answer, r
     assert url == "http://graphdb.invalid:7200/repositories/sindit"
     assert kwargs["data"] == {"query": "ASK {}"}
     assert kwargs["timeout"] <= READY_TIMEOUT
+    assert kwargs["stream"] is True
+
+
+def test_readiness_ends_at_its_deadline_while_graphdb_keeps_sending():
+    """A GraphDB (or proxy) that sends a byte now and then, never finishing,
+    does not hold the readiness check past its deadline; the probe stops
+    reading soon after."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    stop = threading.Event()
+
+    def dribble():
+        while not stop.is_set():
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return  # closed
+            with connection:
+                connection.recv(65536)
+                connection.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/sparql-results+json\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                )
+                try:
+                    while not stop.wait(0.05):
+                        connection.sendall(b"1\r\n \r\n")
+                except OSError:
+                    pass  # the probe closed the connection
+
+    thread = threading.Thread(target=dribble, daemon=True)
+    thread.start()
+    host, port = server.getsockname()
+    service = GraphDBPersistenceService(host, str(port), "sindit")
+    try:
+        started = time.monotonic()
+        assert service.is_ready(timeout=0.5) is False
+        assert time.monotonic() - started < 0.9
+        # The probe has stopped reading: the next check gets its turn.
+        started = time.monotonic()
+        assert service.is_ready(timeout=2) is False
+        assert time.monotonic() - started < 2.4
+    finally:
+        stop.set()
+        server.close()
 
 
 # ------------------------------------------------------------------ BE-78
 
-FAKE_CURL = """#!/bin/bash
-# Stands in for curl: records its call; an upload of a file named
-# rejected-*.ttl gets HTTP 400, which curl reports by its exit status only
-# with --fail (22).
+FAKE_CURL = r"""#!/bin/bash
+# Stands in for curl: records its call and answers by the uploaded file's
+# name: rejected-*.ttl HTTP 400, redirect-*.ttl HTTP 302 (curl does not
+# follow it; --fail would not fail on it), unreachable-*.ttl no answer
+# (exit 7, status 000), anything else HTTP 204. Without --write-out it
+# behaves like curl without --fail: exit 0 for any HTTP answer.
 echo "$*" >> "$CURL_CALLS"
-fail=0
-rejected=0
-for arg in "$@"; do
-  case "$arg" in
-    --fail) fail=1 ;;
-    @*rejected-*) rejected=1 ;;
+output=/dev/stdout
+format=""
+code=204
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output|-o) output=$2; shift ;;
+    --write-out|-w) format=$2; shift ;;
+    @*rejected-*) code=400 ;;
+    @*redirect-*) code=302 ;;
+    @*unreachable-*) code=000 ;;
   esac
+  shift
 done
-if [[ $rejected == 1 ]]; then
-  echo "MALFORMED QUERY: rejected"
-  [[ $fail == 1 ]] && exit 22
-fi
+[[ $code == 400 ]] && echo "MALFORMED QUERY: rejected" > "$output"
+[[ -n $format ]] && printf '%s' "${format//%\{http_code\}/$code}"
+[[ $code == 000 ]] && exit 7
 exit 0
 """
 
@@ -426,15 +508,18 @@ def _reload(tmp_path, *files):
     return result, calls.read_text().splitlines()
 
 
-def test_the_reload_script_fails_when_an_upload_is_rejected(tmp_path):
-    """Every file is still tried; a rejected one, also not the last, makes
-    the script exit non-zero."""
-    result, calls = _reload(tmp_path, "a.ttl", "rejected-b.ttl", "c.ttl")
+@pytest.mark.parametrize(
+    "refused", ["rejected-b.ttl", "redirect-b.ttl", "unreachable-b.ttl"]
+)
+def test_the_reload_script_fails_when_an_upload_is_not_accepted(tmp_path, refused):
+    """Every file is still tried; one not accepted (an error, a redirect or
+    no answer), also not the last, makes the script exit non-zero."""
+    result, calls = _reload(tmp_path, "a.ttl", refused, "c.ttl")
 
     assert result.returncode != 0
     assert len(calls) == 3
-    assert all("--fail" in call for call in calls)
-    assert "rejected-b.ttl" in result.stderr
+    assert refused in result.stderr
+    assert "a.ttl" not in result.stderr and "c.ttl" not in result.stderr
 
 
 def test_the_reload_script_succeeds_when_every_upload_is_accepted(tmp_path):
