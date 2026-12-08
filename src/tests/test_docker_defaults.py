@@ -300,6 +300,7 @@ def _excluded_from_context(path, dockerignore=DOCKERIGNORE):
         "dev_environment_backend.env",
         "docker_environment_backend.env",
         "workspace.json",
+        "refresh_tokens.json",
         "vault.properties",
         "vault_alice.properties",
         ".sindit-0123abcd.tmp",

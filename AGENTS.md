@@ -265,7 +265,7 @@ poetry run coverage report
 - `KEYCLOAK_SERVER_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET`
 - `SECRET_KEY` - Token signing key (in-memory auth); if unset, the key stored in the vault at `SECRET_KEY` is used, or generated and stored on first start (never logged)
 - `USER_PATH` - Path to user JSON (in-memory auth)
-- `WORKSPACE_PATH` - Path to workspace JSON
+- `WORKSPACE_PATH` - Path to workspace JSON; in-memory auth keeps refresh-token hashes in `refresh_tokens.json` in the same folder
 
 ### Secret Management
 - `USE_HASHICORP_VAULT` - Enable HashiCorp Vault
@@ -347,6 +347,7 @@ Stages:
 2. Receive JWT access token (in-memory auth: a disabled account gets 401, as for a wrong password; BE-74)
 3. Include `Authorization: Bearer <token>` in subsequent requests
 4. Token validated via `get_current_active_user` dependency
+5. Refresh (X-03, decisions 13, 32-35): `/token` also returns `refresh_token`, `expires_in`, `refresh_expires_in` (optional fields of `Token`). `POST /token/refresh` and `POST /token/logout` take `{"refresh_token"}` in the JSON body (`RefreshTokenRequest`); `AuthService.refresh_access_token` / `logout`. In-memory: `authentication/refresh_tokens.py` (`RefreshTokenStore`): random tokens, SHA-256 hashes only in `refresh_tokens.json` beside `WORKSPACE_PATH` (atomic owner-only writes), 8 h per token, 7 days per sign-in, rotated on each refresh; a spent token used again, or an account disabled or removed, ends the whole sign-in (401). Logout answers 204 for any token. Keycloak: its refresh token and lifetimes passed through (`refresh_token()`, `logout()`); refused 401, outage 503; the realm import has `revokeRefreshToken` on
 
 ## External Services
 - **GraphDB** - Port 7200 (RDF triple store)
