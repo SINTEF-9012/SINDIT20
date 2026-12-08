@@ -19,6 +19,7 @@ import jwt
 import os
 from passlib.context import CryptContext
 from jwt.exceptions import InvalidTokenError
+from pydantic import ValidationError
 from hvac.exceptions import InvalidPath
 from fastapi import HTTPException, status
 import json
@@ -33,6 +34,13 @@ SECRET_KEY_VAULT_PATH = "SECRET_KEY"
 DEFAULT_USER_PATH = "environment_and_configuration/user.json"
 PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEV_USER_PATH = os.path.join(PACKAGE_DIR, DEFAULT_USER_PATH)
+
+
+def _store_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="The sign-in could not be stored; try again",
+    )
 
 
 class UserFileMissingError(RuntimeError):
@@ -312,10 +320,17 @@ class InMemoryAuthService(AuthService):
         )
 
     def _may_sign_in(self, username: str) -> bool:
-        """Whether *username* may still get tokens: the account exists as
-        loaded and is not disabled (B4.5)."""
-        user = self.get_user(self.users_db, username)
-        return user is not None and not user.disabled
+        """Whether *username* may still get tokens: as for a password login,
+        but without the password, the account file (as loaded at startup)
+        has the account under its own name, with a usable password hash, and
+        not disabled (B4.5)."""
+        account = self.users_db.get(username) if isinstance(self.users_db, dict) else None
+        if not _names_its_key(username, account) or not self._has_usable_hash(account):
+            return False
+        try:
+            return not UserInDB(**account).disabled
+        except ValidationError:
+            return False
 
     def refresh_access_token(self, refresh_token: str) -> Token:
         """Spend *refresh_token* and return a new access and refresh token
@@ -330,14 +345,17 @@ class InMemoryAuthService(AuthService):
                 headers={"WWW-Authenticate": "Bearer"},
             )
         except RefreshStoreError:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="The token could not be refreshed; try again",
-            )
+            raise _store_unavailable()
         return self._token_pair(refresh.username, refresh)
 
     def logout(self, refresh_token: str) -> None:
-        self.refresh_tokens.revoke(refresh_token)
+        """End the sign-in of *refresh_token*; 503 if that, or an earlier
+        revocation, is not stored in the file yet (it holds in this process
+        already, and a retry stores it)."""
+        try:
+            self.refresh_tokens.revoke(refresh_token)
+        except RefreshStoreError:
+            raise _store_unavailable()
 
     def verify_token(self, token: str) -> User:
         credentials_exception = HTTPException(

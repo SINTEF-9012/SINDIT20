@@ -25,10 +25,15 @@ def _outbound_policy_off(monkeypatch):
     monkeypatch.setattr(outbound, "checked_addresses", _unchecked_addresses)
 
 
+# In-memory authentication stores refresh tokens beside the workspace registry
+# (X-03): a WORKSPACE_PATH of the shell running the tests (a deployment's)
+# is never used.
+os.environ.pop("WORKSPACE_PATH", None)
+
+
 @pytest.fixture(autouse=True)
 def _workspace_files_in_tmp(monkeypatch, tmp_path):
-    """In-memory authentication stores refresh tokens beside the workspace
-    registry (X-03): a test that sets no ``WORKSPACE_PATH`` (a module fixture
-    may have set one) gets a temporary folder, not the package's."""
+    """A test whose fixtures set no ``WORKSPACE_PATH`` (a module fixture may
+    have set its own) gets a temporary folder, not the package's."""
     if "WORKSPACE_PATH" not in os.environ:
         monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path / "workspace.json"))

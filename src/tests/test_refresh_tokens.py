@@ -205,19 +205,15 @@ def test_expired_tokens_are_removed_from_the_file(service):
     assert len(stored) == 1
 
 
-def test_an_unwritable_file_keeps_login_and_the_token(service, monkeypatch):
+def test_an_unwritable_file_keeps_login_and_the_token(service):
     token = _login(service)
+    with pytest.MonkeyPatch.context() as mp:
+        _unwritable(mp)
 
-    def fail(*args):
-        raise OSError("disk full")
+        login = _login(service)
+        assert login.access_token and login.refresh_token is None
+        assert _status(service.refresh_access_token, token.refresh_token) == 503
 
-    monkeypatch.setattr(store_module, "write_private_file", fail)
-
-    login = _login(service)
-    assert login.access_token and login.refresh_token is None
-    assert _status(service.refresh_access_token, token.refresh_token) == 503
-
-    monkeypatch.undo()
     assert service.refresh_access_token(token.refresh_token).access_token
 
 
@@ -227,6 +223,82 @@ def test_an_unreadable_file_starts_without_sign_ins(service, caplog):
     restarted = _restart(service)
 
     assert _status(restarted.refresh_access_token, "anything") == 401
+
+
+def _unwritable(monkeypatch):
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store_module, "write_private_file", fail)
+
+
+def test_a_logout_that_cannot_be_written_is_503_until_it_is(service):
+    token = _login(service)
+    with pytest.MonkeyPatch.context() as mp:
+        _unwritable(mp)
+
+        assert _status(service.logout, token.refresh_token) == 503
+        # It holds in this process at once, and a retry answers 503 while
+        # the file still has the token.
+        assert _status(service.refresh_access_token, token.refresh_token) == 401
+        assert _status(service.logout, token.refresh_token) == 503
+
+    service.logout(token.refresh_token)
+
+    assert _status(_restart(service).refresh_access_token, token.refresh_token) == 401
+
+
+def test_a_reuse_that_cannot_be_written_is_written_with_the_next_write(service):
+    first = _login(service)
+    second = service.refresh_access_token(first.refresh_token)
+    with pytest.MonkeyPatch.context() as mp:
+        _unwritable(mp)
+
+        assert _status(service.refresh_access_token, first.refresh_token) == 401
+        assert _status(service.refresh_access_token, second.refresh_token) == 401
+
+    _login(service)
+
+    assert _status(_restart(service).refresh_access_token, second.refresh_token) == 401
+
+
+def test_reuse_of_a_spent_token_past_its_own_expiry_ends_the_sign_in(service):
+    first = _login(service)
+    service.clock.now += REFRESH_TOKEN_IDLE - 60
+    second = service.refresh_access_token(first.refresh_token)
+    service.clock.now += 120
+    # Kept in the file too, while the sign-in has a valid token.
+    restarted = _restart(service)
+
+    for auth in (service, restarted):
+        assert _status(auth.refresh_access_token, first.refresh_token) == 401
+        assert _status(auth.refresh_access_token, second.refresh_token) == 401
+
+
+@pytest.mark.parametrize(
+    "account",
+    [
+        {"username": USERNAME},
+        {"username": USERNAME, "hashed_password": "not-a-bcrypt-hash"},
+        {"username": "another-name"},
+        "not an account",
+    ],
+)
+def test_an_account_that_could_not_log_in_gets_no_refresh(service, account):
+    token = _login(service)
+    service.users_db[USERNAME] = account
+
+    assert _status(service.refresh_access_token, token.refresh_token) == 401
+
+
+def test_malformed_stored_entries_are_left_out(service):
+    token = _login(service)
+    stored = json.loads(service.token_file.read_text())
+    for entry in stored.values():
+        del entry["spent"]
+    service.token_file.write_text(json.dumps(stored))
+
+    assert _status(_restart(service).refresh_access_token, token.refresh_token) == 401
 
 
 def test_logs_name_no_token_and_no_username(service, caplog):
@@ -297,6 +369,46 @@ def test_the_refresh_token_is_read_from_the_body_only(fresh):
 
     assert response.status_code == 422
     assert token not in response.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        lambda t: {"token": t},
+        lambda t: {"refresh_token": [t]},
+        lambda t: [t],
+        lambda t: t,
+    ],
+)
+@pytest.mark.parametrize("path", ["/token/refresh", "/token/logout"])
+def test_a_malformed_body_is_422_without_echoing_it(fresh, body, path):
+    token = _password_login(fresh.client).json()["refresh_token"]
+
+    response = fresh.client.post(path, json=body(token))
+
+    assert response.status_code == 422
+    assert token not in response.text
+
+
+def test_token_answers_are_not_cached(fresh):
+    login = _password_login(fresh.client)
+    refreshed = fresh.client.post(
+        "/token/refresh", json={"refresh_token": login.json()["refresh_token"]}
+    )
+
+    for response in (login, refreshed):
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["pragma"] == "no-cache"
+
+
+def test_the_openapi_schema_documents_the_body(fresh):
+    schema = fresh.client.get("/openapi.json").json()
+
+    for path in ("/token/refresh", "/token/logout"):
+        body = schema["paths"][path]["post"]["requestBody"]
+        properties = body["content"]["application/json"]["schema"]["properties"]
+        assert "refresh_token" in properties
 
 
 def test_the_password_flow_is_unchanged(fresh):
@@ -402,6 +514,21 @@ def test_keycloak_refresh_without_an_access_token_is_503():
     service = _keycloak(answer={"refresh_token": "x"})
 
     assert _status(service.refresh_access_token, "a-token") == 503
+
+
+@pytest.mark.parametrize("refresh", [None, "", "  "])
+def test_keycloak_refresh_without_a_new_refresh_token_is_503(refresh):
+    answer = {**KEYCLOAK_ANSWER, "refresh_token": refresh}
+
+    assert _status(_keycloak(answer=answer).refresh_access_token, "t") == 503
+
+
+def test_keycloak_login_without_a_refresh_token_still_works():
+    answer = {"access_token": "kc-access", "refresh_token": " "}
+
+    token = _keycloak(answer=answer).create_access_token("a", "b")
+
+    assert token.access_token == "kc-access" and token.refresh_token is None
 
 
 def test_keycloak_logout_ends_the_session():

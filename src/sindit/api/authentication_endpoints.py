@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 
 from sindit.api.api import app
@@ -6,7 +7,7 @@ from sindit.api.api import app
 from typing import Annotated
 
 
-from fastapi import Depends, Header, HTTPException, Response, status
+from fastapi import Depends, Header, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 
 
@@ -100,32 +101,78 @@ def get_current_active_user(
     return workspace.user
 
 
+# Token answers carry credentials: no cache may keep them (RFC 6749, 5.1).
+NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
 @app.post("/token", tags=["Vault"])
 def login_for_access_token(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    response: Response,
 ) -> Token:
     access_token = authService.create_access_token(
         username=form_data.username, password=form_data.password
     )
+    response.headers.update(NO_STORE)
     return access_token
 
 
-@app.post("/token/refresh", tags=["Vault"])
-def refresh_access_token(body: RefreshTokenRequest) -> Token:
+# The answer to a body that is not {"refresh_token": "<text>"}. Fixed, so a
+# refresh token sent under another key is not echoed back, as FastAPI's own
+# 422 answer would (it lists the input).
+INVALID_REFRESH_BODY = 'The body must be a JSON object {"refresh_token": "..."}'
+MAX_REFRESH_TOKEN_LENGTH = 16384
+
+
+async def refresh_token_of_body(request: Request) -> str:
+    """Dependency: the refresh token of the JSON body. 422 with a fixed
+    detail for any other body; the token is never in a URL (X-03)."""
+    try:
+        body = json.loads(await request.body())
+    except (ValueError, RecursionError):
+        body = None
+    token = body.get("refresh_token") if isinstance(body, dict) else None
+    if not isinstance(token, str) or len(token) > MAX_REFRESH_TOKEN_LENGTH:
+        raise HTTPException(status_code=422, detail=INVALID_REFRESH_BODY)
+    return token
+
+
+_REFRESH_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "application/json": {"schema": RefreshTokenRequest.model_json_schema()}
+        },
+    }
+}
+
+
+@app.post("/token/refresh", tags=["Vault"], openapi_extra=_REFRESH_BODY)
+def refresh_access_token(
+    refresh_token: Annotated[str, Depends(refresh_token_of_body)],
+    response: Response,
+) -> Token:
     """A new access token and refresh token for a refresh token from
     ``/token`` or an earlier refresh, which is then spent (X-03). 401 if the
     refresh token is unknown, expired, spent or revoked, or the account may
     no longer sign in; 503 if the authentication service is not available."""
-    return authService.refresh_access_token(body.refresh_token)
+    token = authService.refresh_access_token(refresh_token)
+    response.headers.update(NO_STORE)
+    return token
 
 
-@app.post("/token/logout", status_code=status.HTTP_204_NO_CONTENT, tags=["Vault"])
-def logout(body: RefreshTokenRequest) -> Response:
+@app.post(
+    "/token/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Vault"],
+    openapi_extra=_REFRESH_BODY,
+)
+def logout(refresh_token: Annotated[str, Depends(refresh_token_of_body)]) -> Response:
     """End the sign-in of a refresh token: its tokens no longer refresh.
     Answers 204 for any refresh token, also one that is no longer valid, and
     needs no access token; 503 if the authentication service is not
-    available."""
-    authService.logout(body.refresh_token)
+    available or the end of the sign-in could not be stored yet."""
+    authService.logout(refresh_token)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

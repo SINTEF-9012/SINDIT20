@@ -57,14 +57,32 @@ def _hash(token: str) -> str:
 
 
 def _valid_entry(entry) -> bool:
+    def number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
     return (
         isinstance(entry, dict)
         and isinstance(entry.get("account"), str)
         and isinstance(entry.get("sign_in"), str)
-        and isinstance(entry.get("expires"), (int, float))
-        and isinstance(entry.get("sign_in_ends", 0), (int, float))
-        and isinstance(entry.get("spent", False), bool)
+        and number(entry.get("expires"))
+        and number(entry.get("sign_in_ends"))
+        and isinstance(entry.get("spent"), bool)
     )
+
+
+def _kept(entries: dict[str, dict], now: float) -> dict[str, dict]:
+    """*entries* without what no longer matters: unspent tokens that expired,
+    and spent tokens of sign-ins that have no valid token any more. A spent
+    token is kept while its sign-in has one, however old it is, so that its
+    reuse still ends the sign-in (decision 34)."""
+    live = {
+        e["sign_in"] for e in entries.values() if not e["spent"] and e["expires"] > now
+    }
+    return {
+        k: e
+        for k, e in entries.items()
+        if (e["expires"] > now if not e["spent"] else e["sign_in"] in live)
+    }
 
 
 class RefreshTokenStore:
@@ -76,6 +94,9 @@ class RefreshTokenStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: dict[str, dict] = self._load()
+        # A revocation that holds in memory but is not in the file yet: the
+        # next write stores it, and a logout answers 503 until one has.
+        self._unsaved_revocation = False
 
     def _load(self) -> dict[str, dict]:
         try:
@@ -97,19 +118,17 @@ class RefreshTokenStore:
         return {key: entry for key, entry in stored.items() if _valid_entry(entry)}
 
     def _save(self, entries: dict[str, dict], revoking: bool = False) -> None:
-        """Write *entries* without expired ones, then make them the store.
-        If the write fails, neither changes, unless *revoking*: a revocation
-        holds in this process even if the file keeps the old tokens (logged).
-        Call with the lock held."""
-        now = self._clock()
-        entries = {k: e for k, e in entries.items() if e["expires"] > now}
+        """Write *entries* (:func:`_kept`), then make them the store. If the
+        write fails, :class:`RefreshStoreError` is raised and neither
+        changes, unless *revoking*: a revocation holds in this process at
+        once, and is written with the next write that succeeds. Call with the
+        lock held."""
+        entries = _kept(entries, self._clock())
         try:
             write_private_file(self.path, json.dumps(entries).encode("utf-8"))
         except NotDurableError:
             # The file has the new content, maybe not yet flushed to disk.
-            self._entries = entries
             logger.warning("The refresh-token file may not be flushed to disk")
-            return
         except OSError as exc:
             logger.error(
                 "Could not write the refresh-token file %s (%s)",
@@ -118,9 +137,11 @@ class RefreshTokenStore:
             )
             if revoking:
                 self._entries = entries
-                return
+                self._unsaved_revocation = True
             raise RefreshStoreError() from None
+        # The file now holds every revocation made in memory before.
         self._entries = entries
+        self._unsaved_revocation = False
 
     def _new_entry(self, username: str, sign_in: str, ends: float):
         token = secrets.token_urlsafe(32)
@@ -156,23 +177,24 @@ class RefreshTokenStore:
         """Spend *token* and return the next token of its sign-in.
 
         Raises :class:`RefreshRefused` if the token is unknown or expired, or
-        its account may no longer sign in (``may_sign_in`` false: that ends
-        the sign-in), or it was spent already (that ends the sign-in too).
-        Raises :class:`RefreshStoreError` if the new token cannot be stored;
-        *token* is then not spent."""
+        it was spent already, or its account may no longer sign in
+        (``may_sign_in`` false); the last two end the sign-in. Raises
+        :class:`RefreshStoreError` if the new token cannot be stored; *token*
+        is then not spent."""
         key = _hash(token)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None or entry["expires"] <= self._clock():
-                logger.info("Token refresh refused: unknown or expired token")
-                raise RefreshRefused()
-            if entry["spent"]:
+            if entry is not None and entry["spent"]:
+                # Checked before the expiry: a spent token is kept as long as
+                # its sign-in has a valid token.
                 logger.warning(
                     "A spent refresh token was used again; its sign-in is "
                     "ended (account ref %s)",
                     account_ref(entry["account"]),
                 )
-                self._end_sign_in(entry["sign_in"])
+                self._refuse_and_end(entry["sign_in"])
+            if entry is None or entry["expires"] <= self._clock():
+                logger.info("Token refresh refused: unknown or expired token")
                 raise RefreshRefused()
             if not may_sign_in(entry["account"]):
                 logger.info(
@@ -180,14 +202,10 @@ class RefreshTokenStore:
                     "(account ref %s)",
                     account_ref(entry["account"]),
                 )
-                self._end_sign_in(entry["sign_in"])
-                raise RefreshRefused()
+                self._refuse_and_end(entry["sign_in"])
             new_key, new_entry, issued = self._new_entry(
-                entry["account"],
-                entry["sign_in"],
-                entry.get("sign_in_ends", entry["expires"]),
+                entry["account"], entry["sign_in"], entry["sign_in_ends"]
             )
-            # The spent token stays until it expires, so a reuse is noticed.
             entries = {**self._entries, key: {**entry, "spent": True}}
             entries[new_key] = new_entry
             self._save(entries)
@@ -195,11 +213,25 @@ class RefreshTokenStore:
 
     def revoke(self, token: str) -> None:
         """End the sign-in *token* belongs to (logout). An unknown token does
-        nothing."""
+        nothing. Raises :class:`RefreshStoreError` if the file does not hold
+        every revocation yet (this one or an earlier one): the revocation
+        holds in this process, and the next write stores it."""
         with self._lock:
             entry = self._entries.get(_hash(token))
             if entry is not None:
                 self._end_sign_in(entry["sign_in"])
+            elif self._unsaved_revocation:
+                self._save(dict(self._entries), revoking=True)
+
+    def _refuse_and_end(self, sign_in: str) -> None:
+        """End *sign_in* and raise :class:`RefreshRefused`, also if the file
+        cannot be written (the revocation holds in this process and is
+        written with the next write). Call with the lock held."""
+        try:
+            self._end_sign_in(sign_in)
+        except RefreshStoreError:
+            pass
+        raise RefreshRefused()
 
     def _end_sign_in(self, sign_in: str) -> None:
         """Remove every token of *sign_in*. Call with the lock held."""

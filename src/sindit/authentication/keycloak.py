@@ -50,7 +50,9 @@ class KeycloakAuthService(AuthService):
             answer = self._client().refresh_token(refresh_token)
         except Exception as e:
             raise _keycloak_error(e, "Token refresh", REFRESH_REFUSED)
-        return _token(answer, "Token refresh")
+        # The client replaces the spent token with this answer's: without
+        # one it could not refresh again.
+        return _token(answer, "Token refresh", refresh_required=True)
 
     def logout(self, refresh_token: str) -> None:
         """End the Keycloak session of *refresh_token*. A token Keycloak
@@ -95,23 +97,32 @@ def _seconds(value) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _token(answer, what: str) -> Token:
+def _token(answer, what: str, refresh_required: bool = False) -> Token:
     """The ``Token`` of Keycloak's token answer, with its refresh token and
-    lifetimes passed through (X-03); 503 if the answer has no access token."""
+    lifetimes passed through (X-03); 503 if the answer has no access token,
+    or no refresh token when *refresh_required*."""
     try:
         access_token = answer["access_token"]
         if not isinstance(access_token, str) or not access_token:
             raise ValueError("no access token")
         refresh_token = answer.get("refresh_token")
+        if refresh_required and not (
+            isinstance(refresh_token, str) and refresh_token.strip()
+        ):
+            raise ValueError("no refresh token")
         return Token(
             access_token=access_token,
             token_type="bearer",
-            refresh_token=refresh_token if isinstance(refresh_token, str) else None,
+            refresh_token=(
+                refresh_token
+                if isinstance(refresh_token, str) and refresh_token.strip()
+                else None
+            ),
             expires_in=_seconds(answer.get("expires_in")),
             refresh_expires_in=_seconds(answer.get("refresh_expires_in")),
         )
     except (KeyError, TypeError, AttributeError, ValueError):
-        logger.error("%s failed: Keycloak answered without an access token", what)
+        logger.error("%s failed: Keycloak answered without the tokens", what)
         raise _unavailable()
 
 

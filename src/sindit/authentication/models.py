@@ -11,8 +11,9 @@ class Token(BaseModel):
 
 
 class RefreshTokenRequest(BaseModel):
-    """The body of POST /token/refresh and /token/logout: the refresh token
-    goes in the body, never in the URL (the access log records URLs)."""
+    """The body of POST /token/refresh and /token/logout (documentation: the
+    routes read it with ``refresh_token_of_body``): the refresh token goes in
+    the body, never in the URL (the access log records URLs)."""
 
     refresh_token: str = Field(max_length=16384)
 
