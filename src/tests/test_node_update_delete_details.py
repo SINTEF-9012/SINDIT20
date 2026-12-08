@@ -99,6 +99,9 @@ class ValueProperty(Property):
         (1, XSD.boolean, True),
         # The integer a float holds, not its shortest text (round 2).
         (1e23, XSD.integer, int(1e23)),
+        # Zero with any exponent is zero (round 3).
+        ("0e4000", XSD.integer, 0),
+        ("-0.0e-5", XSD.integer, 0),
         ("2026-12-07T10:00:00", XSD.dateTime, datetime(2026, 12, 7, 10)),
     ],
 )

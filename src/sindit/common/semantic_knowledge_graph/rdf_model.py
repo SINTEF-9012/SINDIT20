@@ -83,6 +83,8 @@ def _to_int(value: Any) -> int:
             decimal = Decimal(str(value).strip())
         except InvalidOperation:
             raise ValueError("not an integer")
+        if decimal.is_zero():
+            return 0  # adjusted() counts the exponent of "0e4000"
         if not decimal.is_finite() or decimal.adjusted() >= _MAX_INT_DIGITS:
             raise ValueError("not an integer")
         if decimal != decimal.to_integral_value():
