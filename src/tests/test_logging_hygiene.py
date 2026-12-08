@@ -20,12 +20,14 @@ import requests
 from botocore.exceptions import ClientError
 from dotenv import dotenv_values
 
-from sindit.connectors import connector_mqtt
+from sindit.connectors import connector_influxdb, connector_mqtt, connector_s3
 from sindit.connectors.connector_mqtt import MQTTConnector
 from sindit.connectors.connector_postgresql import UnusableQuery, check_read_query
 from sindit.connectors.property_mqtt import MQTTProperty
 from sindit.connectors.property_s3 import S3Property
+from sindit.dataspace.edc_client import EDCManagementClient
 from sindit.knowledge_graph.graph_model import StreamingProperty
+from sindit.util import client_api
 from sindit.util.environment_and_configuration import get_environment_variable
 from sindit.util.log import error_summary, log_error, redact_url
 
@@ -121,6 +123,114 @@ def test_an_s3_error_is_logged_with_its_code_and_status():
     summary = error_summary(error)
     assert summary.startswith("ClientError (code AccessDenied, HTTP status 403)")
     assert SIGNATURE not in summary
+
+
+def test_an_s3_error_code_that_is_not_known_is_not_logged():
+    error = ClientError(
+        {
+            "Error": {"Code": PRESIGNED, "Message": "made up"},
+            "ResponseMetadata": {"HTTPStatusCode": 400},
+        },
+        "PutObject",
+    )
+    summary = error_summary(error)
+    assert summary.startswith("ClientError (code other, HTTP status 400)")
+    assert SIGNATURE not in summary
+
+
+class FakeBoto3Client:
+    def list_buckets(self):
+        raise ClientError(
+            {"Error": {"Code": "InvalidAccessKeyId"}, "ResponseMetadata": {}},
+            "ListBuckets",
+        )
+
+
+def test_the_s3_endpoint_is_logged_without_user_info(monkeypatch, caplog):
+    monkeypatch.setattr(
+        connector_s3.boto3, "client", lambda *args, **kwargs: FakeBoto3Client()
+    )
+    connector = connector_s3.S3Connector(
+        host="http://minio-user:minio-secret@minio.invalid",
+        port=9000,
+        access_key_id="made-up-id",
+        secret_access_key="made-up-key",
+        uri=EX + "s3",
+    )
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        connector.start()
+
+    logged = _logged(caplog)
+    assert "Endpoint URL: http://minio.invalid:9000" in logged
+    assert "client not started: ClientError (code InvalidAccessKeyId" in logged
+    assert "minio-secret" not in logged and "minio-user" not in logged
+
+
+class FakeInfluxDBClient:
+    def __init__(self, **kwargs):
+        pass
+
+    def ping(self):
+        return True
+
+    def close(self):
+        pass
+
+
+def test_the_influxdb_host_is_logged_without_user_info(monkeypatch, caplog):
+    monkeypatch.setattr(connector_influxdb, "InfluxDBClient", FakeInfluxDBClient)
+    connector = connector_influxdb.InfluxDBConnector(
+        host="http://influx-user:influx-secret@influx.invalid",
+        token="made-up-token",
+        uri=EX + "influx",
+    )
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        connector.start()
+        connector.stop()
+
+    logged = _logged(caplog)
+    assert "connected to InfluxDB http://influx.invalid:8086" in logged
+    assert "influx-secret" not in logged and "influx-user" not in logged
+
+
+def test_the_edc_endpoint_and_request_error_are_not_logged(monkeypatch, caplog):
+    """A health check of an EDC that cannot be reached logs the request and
+    the error type, not the endpoint's user info or query, nor the text of
+    the request error (which quotes the URL)."""
+    endpoint = "http://edc-user:edc-secret@edc.invalid/management?key=edc-key"
+
+    def refused(url, **kwargs):
+        raise requests.ConnectionError(f"cannot reach {url}")
+
+    monkeypatch.setattr(client_api.requests, "post", refused)
+    monkeypatch.setattr(client_api.time, "sleep", lambda seconds: None)
+    client = EDCManagementClient(endpoint=endpoint, auth_key="made-up-key")
+
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        assert client.health_check() is False
+
+    logged = _logged(caplog)
+    assert "EDC health check failed: EDCManagementClientError(" in logged
+    assert "http://edc.invalid/management" in logged
+    for secret in ("edc-secret", "edc-user", "edc-key", "made-up-key"):
+        assert secret not in logged
+
+
+def test_a_failed_get_logs_neither_its_arguments_nor_its_query(monkeypatch, caplog):
+    def refused(url, **kwargs):
+        raise requests.ConnectionError(f"cannot reach {url}")
+
+    monkeypatch.setattr(client_api.requests, "get", refused)
+    api = client_api.ClientAPI("http://service.invalid")
+
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        api.get_json("/items?token=query-key", retries=0, headers={"X": "header-key"})
+
+    logged = _logged(caplog)
+    assert "Failed to execute GET http://service.invalid/items: ConnectionError" in (
+        logged
+    )
+    assert "query-key" not in logged and "header-key" not in logged
 
 
 def test_redact_url_keeps_scheme_host_and_path_only():

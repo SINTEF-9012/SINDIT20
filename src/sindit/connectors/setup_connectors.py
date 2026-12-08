@@ -680,8 +680,8 @@ def _update_connection(
         connector = create_connector(node, username=username, kg_connector=kg)
     except Exception as e:
         if isinstance(e, UnresolvedSecret):
-            # Its text names the secret path, never the secret.
-            logger.error(f"Connection {node.uri} not created: {e}")
+            # Its text (LogSafe) names the secret path, never the secret.
+            log_error("Connection %s not created", e, node.uri)
         else:
             log_error("Error updating connection node %s", e, node.uri)
         with _registry_lock:

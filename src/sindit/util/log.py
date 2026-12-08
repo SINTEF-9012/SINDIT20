@@ -25,6 +25,40 @@ class LogSafe:
     quotes them."""
 
 
+# S3 error codes logged as they are; any other code is response data an
+# S3-compatible service may fill with anything, logged as "other".
+_S3_CODES = frozenset(
+    {
+        "400",
+        "403",
+        "404",
+        "AccessDenied",
+        "AuthorizationHeaderMalformed",
+        "BucketAlreadyExists",
+        "BucketAlreadyOwnedByYou",
+        "BucketNotEmpty",
+        "EntityTooLarge",
+        "ExpiredToken",
+        "InternalError",
+        "InvalidAccessKeyId",
+        "InvalidArgument",
+        "InvalidBucketName",
+        "InvalidRequest",
+        "InvalidToken",
+        "MethodNotAllowed",
+        "NoSuchBucket",
+        "NoSuchKey",
+        "NoSuchUpload",
+        "NotFound",
+        "NotImplemented",
+        "PreconditionFailed",
+        "RequestTimeTooSkewed",
+        "ServiceUnavailable",
+        "SignatureDoesNotMatch",
+        "SlowDown",
+    }
+)
+
 # Causes followed at most (a loop of causes ends there too).
 _MAX_CAUSES = 8
 
@@ -56,7 +90,11 @@ def _status(error: BaseException) -> str:
         error_info = response.get("Error")
         metadata = response.get("ResponseMetadata")
         code = error_info.get("Code") if isinstance(error_info, dict) else None
+        if code is not None and (not isinstance(code, str) or code not in _S3_CODES):
+            code = "other"
         status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
+        if not isinstance(status, int):
+            status = None
         return f" (code {code}, HTTP status {status})"
     status = getattr(response, "status_code", None)
     if isinstance(status, int):
@@ -100,7 +138,8 @@ def log_error(
     and at DEBUG ``error_frames``. ``message`` is a fixed text: values go
     into ``args`` (a URI can hold ``%``)."""
     logger.log(level, message + ": %s", *args, error_summary(error), stacklevel=2)
-    logger.debug(message + ", where:\n%s", *args, error_frames(error), stacklevel=2)
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(message + ", where:\n%s", *args, error_frames(error), stacklevel=2)
 
 
 def redact_url(url) -> str:

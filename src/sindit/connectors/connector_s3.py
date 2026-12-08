@@ -1,7 +1,7 @@
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, redact_url
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -160,7 +160,7 @@ class S3Connector(Connector):
         Start the S3 client.
         """
         logger.debug("Starting s3 connector client...")
-        logger.debug(f"Endpoint URL: {self.endpoint_url}")
+        logger.debug("Endpoint URL: %s", redact_url(self.endpoint_url))
         logger.debug(f"Region: {self.region_name}")
         logger.debug(f"Secure: {self.secure}")
         # A stopped connector can be started again: its URL refresh thread

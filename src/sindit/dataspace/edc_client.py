@@ -11,12 +11,13 @@ so that retry / logging behaviour stays consistent with the rest of SINDIT.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable
 
 import requests
 
 from sindit.util.client_api import ClientAPI
-from sindit.util.log import logger
+from sindit.util.log import LogSafe, log_error, logger, redact_url
 
 
 def _status(response: requests.Response) -> str:
@@ -26,8 +27,11 @@ def _status(response: requests.Response) -> str:
     return f"HTTP {response.status_code}"
 
 
-class EDCManagementClientError(Exception):
-    """Raised on any unrecoverable interaction with the EDC Management API."""
+class EDCManagementClientError(LogSafe, Exception):
+    """Raised on any unrecoverable interaction with the EDC Management API.
+    Its texts name the request, ids and the numeric status, never what the
+    EDC or ``requests`` wrote, nor the endpoint's user info or query, so
+    they are logged (B4.2)."""
 
 
 class EDCAssetOwnedElsewhere(EDCManagementClientError):
@@ -124,21 +128,27 @@ class EDCManagementClient:
                 raise ValueError(f"Unsupported HTTP method: {method}")
         except requests.RequestException as e:
             raise EDCManagementClientError(
-                f"EDC request {method} {self.endpoint}{path} failed: {e}"
+                f"EDC request {method} {redact_url(self.endpoint)}{path} failed "
+                f"({type(e).__name__})"
             ) from e
 
         if response is None:
             # ClientAPI swallows requests.RequestException and returns None on
             # exhausted retries; surface it as a hard failure here.
             raise EDCManagementClientError(
-                f"EDC request {method} {self.endpoint}{path} returned no response"
+                f"EDC request {method} {redact_url(self.endpoint)}{path} "
+                "returned no response"
             )
 
         if response.status_code not in ok_statuses:
             # Status only: EDC bodies can echo data addresses with the
             # callback key (BE-27).
             logger.debug(
-                "EDC %s %s%s -> %s", method, self.endpoint, path, _status(response)
+                "EDC %s %s%s -> %s",
+                method,
+                redact_url(self.endpoint),
+                path,
+                _status(response),
             )
         return response
 
@@ -159,7 +169,7 @@ class EDCManagementClient:
             )
             return response.status_code == 200
         except EDCManagementClientError as e:
-            logger.warning("EDC health check failed: %s", e)
+            log_error("EDC health check failed", e, level=logging.WARNING)
             return False
 
     # ----------------------------------------------------------------- assets
@@ -323,7 +333,12 @@ class EDCManagementClient:
             data = response.json()
             return data if isinstance(data, list) else data.get("@graph", []) or []
         except EDCManagementClientError as e:
-            logger.warning("Failed to list agreements for asset %s: %s", asset_id, e)
+            log_error(
+                "Failed to list agreements for asset %s",
+                e,
+                asset_id,
+                level=logging.WARNING,
+            )
             return []
 
     def delete_agreement(self, agreement_id: str) -> bool:
@@ -336,7 +351,9 @@ class EDCManagementClient:
             )
             return response.status_code in (200, 204)
         except EDCManagementClientError as e:
-            logger.warning("Failed to delete agreement %s: %s", agreement_id, e)
+            log_error(
+                "Failed to delete agreement %s", e, agreement_id, level=logging.WARNING
+            )
             return False
 
     # --------------------------------------------------------------- policies

@@ -290,8 +290,11 @@ def _update_deployment_invoker_locked(
     try:
         api_key = resolve_user_secret(username, node.apiKeyPath)
     except UnresolvedSecret as exc:
-        logger.warning(
-            "update_deployment_invoker: no invoker for %s: %s", node_uri, exc
+        log_error(
+            "update_deployment_invoker: no invoker for %s",
+            exc,
+            node_uri,
+            level=logging.WARNING,
         )
         unhooked += _tear_down_deployment(key, keep_properties=True)
         _set_inactive(node_uri, kg)

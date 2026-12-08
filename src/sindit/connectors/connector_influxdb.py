@@ -4,7 +4,7 @@ import threading
 from influxdb_client import InfluxDBClient
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, redact_url
 
 from sindit.connectors.connector_factory import ObjectBuilder
 from sindit.connectors.connector_factory import connector_factory
@@ -175,8 +175,9 @@ class InfluxDBConnector(Connector):
 
         if self.client.ping():
             logger.info(
-                f"Connector {self.uri} successfully connected to "
-                f"InfluxDB {self.host}:{self.port}"
+                "Connector %s successfully connected to InfluxDB %s",
+                self.uri,
+                redact_url(f"{self.host}:{self.port}"),
             )
             self.update_connection_status(True)
 

@@ -15,6 +15,7 @@ The connector orchestrates two things:
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Iterable
 
 from sindit.connectors.connector import Connector
@@ -37,7 +38,7 @@ from sindit.dataspace.edc_mapping import (
 )
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 
 class DataspaceConnector(Connector):
@@ -106,11 +107,12 @@ class DataspaceConnector(Connector):
                 is_connected,
             )
         except Exception as e:  # noqa: BLE001
-            logger.warning(
-                "Failed to persist isActive=%s on dataspace %s: %s",
+            log_error(
+                "Failed to persist isActive=%s on dataspace %s",
+                e,
                 is_connected,
                 self.uri,
-                e,
+                level=logging.WARNING,
             )
 
     # --------------------------------------------------------------- lifecycle
@@ -133,7 +135,7 @@ class DataspaceConnector(Connector):
                 self.update_connection_status(True)
             logger.info("Dataspace connector %s started", self.uri)
         except EDCManagementClientError as e:
-            logger.error("Failed to start dataspace connector %s: %s", self.uri, e)
+            log_error("Failed to start dataspace connector %s", e, self.uri)
             if not no_status:
                 self.update_connection_status(False)
 
@@ -270,11 +272,8 @@ class DataspaceConnector(Connector):
                 ):
                     failed.append(node_uri)
             except Exception as e:  # noqa: BLE001
-                logger.error(
-                    "Dataspace %s: offer of %s not withdrawn: %s",
-                    self.uri,
-                    node_uri,
-                    e,
+                log_error(
+                    "Dataspace %s: offer of %s not withdrawn", e, self.uri, node_uri
                 )
                 failed.append(node_uri)
         return failed
@@ -296,10 +295,11 @@ class DataspaceConnector(Connector):
         try:
             self.client.create_policy_definition(build_default_public_policy())
         except EDCManagementClientError as e:
-            logger.warning(
-                "Failed to (re)create public policy on dataspace %s: %s",
-                self.uri,
+            log_error(
+                "Failed to (re)create public policy on dataspace %s",
                 e,
+                self.uri,
+                level=logging.WARNING,
             )
             return False
         return True
@@ -344,7 +344,7 @@ class DataspaceConnector(Connector):
         try:
             remote_assets = self.client.list_assets()
         except EDCManagementClientError as e:
-            logger.error("Failed to list assets during sync of %s: %s", self.uri, e)
+            log_error("Failed to list assets during sync of %s", e, self.uri)
             remote_assets = []
             complete = False
         # Only assets this node published: other SINDIT dataspace nodes (e.g. in
@@ -376,9 +376,9 @@ class DataspaceConnector(Connector):
                 published += 1
                 published_uris.add(node_uri)
             except EDCAssetOwnedElsewhere as e:
-                logger.error("Failed to publish %s during sync: %s", node_uri, e)
+                log_error("Failed to publish %s during sync", e, node_uri)
             except Exception as e:
-                logger.error("Failed to publish %s during sync: %s", node_uri, e)
+                log_error("Failed to publish %s during sync", e, node_uri)
                 complete = False
 
         # Old ids of listed nodes are read by id, not from the inventory
@@ -390,7 +390,7 @@ class DataspaceConnector(Connector):
             try:
                 existing = self.client.get_asset(legacy_id)
             except EDCManagementClientError as e:
-                logger.error("Failed to read old EDC asset %s: %s", legacy_id, e)
+                log_error("Failed to read old EDC asset %s", e, legacy_id)
                 complete = False
                 continue
             if self._published_here(existing) and is_legacy_asset(existing):
@@ -415,7 +415,7 @@ class DataspaceConnector(Connector):
                 if self.client.delete_asset(asset_id):
                     removed += 1
             except EDCManagementClientError as e:
-                logger.error("Failed to remove orphan asset %s: %s", asset_id, e)
+                log_error("Failed to remove orphan asset %s", e, asset_id)
                 complete = False
 
         summary = {
@@ -440,12 +440,12 @@ class DataspaceConnector(Connector):
             )
             outcome = self.client.delete_asset_unless_agreed(asset_id)
         except EDCManagementClientError as e:
-            logger.error(
+            log_error(
                 "Dataspace %s: moving old EDC asset %s is incomplete, retried "
-                "on the next sync: %s",
+                "on the next sync",
+                e,
                 self.uri,
                 asset_id,
-                e,
             )
             return None
         if outcome == "referenced":

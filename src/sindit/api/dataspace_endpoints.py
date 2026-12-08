@@ -1,4 +1,5 @@
 import contextlib
+import logging
 import threading
 import time
 from typing import Any, List
@@ -37,7 +38,7 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeExists, NodeNotFound
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 # Depth at which the callback serves a published node (the node and its direct
 # triples). Fixed: a ``depth`` query parameter is ignored (BE-05).
@@ -114,13 +115,13 @@ def _start_dataspaces_at_startup() -> None:
     try:
         stored = workspaceService.stored_workspaces()
     except Exception as e:  # noqa: BLE001
-        logger.error("Dataspaces not started at startup: %s", e)
+        log_error("Dataspaces not started at startup", e)
         return
     for username, workspace_uri in stored:
         try:
             kg = sindit_kg_connector.for_graph(workspace_uri.strip())
         except Exception as e:  # noqa: BLE001
-            logger.error("Dataspaces of a stored workspace not started: %s", e)
+            log_error("Dataspaces of a stored workspace not started", e)
             continue
         workspaces.append((username, kg))
         startup.first_attempts[kg.get_graph_uri()] = threading.Event()
@@ -411,9 +412,7 @@ def publish_nodes_to_dataspace(
                 try:
                     connector.publish_node(node)
                 except Exception as e:  # noqa: BLE001
-                    logger.error(
-                        "Dataspace %s: publishing %s failed: %s", uri, node_uri, e
-                    )
+                    log_error("Dataspace %s: publishing %s failed", e, uri, node_uri)
                     failed[node_uri] = "EDC publish failed"
                     if node_uri not in listed:
                         # The asset may have been created without its
@@ -592,7 +591,12 @@ def dataspace_node_callback(
     try:
         valid = connector.validate_callback_key(x_api_key)
     except ValueError as e:
-        logger.warning("Callback key validation error for %s: %s", dataspace_uri, e)
+        log_error(
+            "Callback key validation error for %s",
+            e,
+            dataspace_uri,
+            level=logging.WARNING,
+        )
         # Not told to the unauthenticated caller (BE-32).
         raise HTTPException(
             status_code=503, detail="The dataspace callback is not configured"
@@ -671,7 +675,7 @@ def _load_or_none(load, what: str):
     except _NODE_ABSENT_ERRORS:
         return None
     except Exception as e:  # noqa: BLE001
-        logger.error("Dataspace callback could not read %s: %s", what, e)
+        log_error("Dataspace callback could not read %s", e, what)
         raise HTTPException(status_code=503, detail="Knowledge graph unavailable")
 
 
@@ -755,11 +759,11 @@ def _list_published(ws: RequestWorkspace, ds_node, published, connector):
             reconcile_dataspace(ws.uri, dataspace_uri)
             raise e
         if all(u in now_listed for u in added):
-            logger.warning(
-                "Dataspace %s: saving its published list raised, but it was "
-                "saved: %s",
-                dataspace_uri,
+            log_error(
+                "Dataspace %s: saving its published list raised, but it was saved",
                 e,
+                dataspace_uri,
+                level=logging.WARNING,
             )
             return
         _withdraw(

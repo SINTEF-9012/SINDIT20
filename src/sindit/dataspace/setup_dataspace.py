@@ -11,6 +11,7 @@ node is removed.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -23,7 +24,7 @@ from sindit.initialize_vault import (
 )
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 # Active dataspace connectors keyed by ``"<workspace_uri>::<node_uri>"``.
 # The composite key is required because different users / workspaces may create
@@ -215,7 +216,7 @@ def _build_connector_from_node(
             )
         )
     except UnresolvedSecret as e:
-        logger.error("Dataspace %s not started: %s", node.uri, e)
+        log_error("Dataspace %s not started", e, node.uri)
         return None
     workspace_uri = kg_connector.get_graph_uri()
 
@@ -244,7 +245,9 @@ def _mark_inactive(node_uri: str, workspace_kg: SINDITKGConnector) -> None:
             False,
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning("Failed to mark dataspace %s inactive: %s", node_uri, e)
+        log_error(
+            "Failed to mark dataspace %s inactive", e, node_uri, level=logging.WARNING
+        )
 
 
 # --------------------------------------------------------------------- update
@@ -322,7 +325,7 @@ def _update_dataspace_locked(
     try:
         connector.start()
     except Exception as e:  # noqa: BLE001
-        logger.error("Failed to start dataspace connector %s: %s", key, e)
+        log_error("Failed to start dataspace connector %s", e, key)
         return None
 
     with _lock:
@@ -338,7 +341,7 @@ def _initial_sync(connector: DataspaceConnector, node, key: str) -> bool:
         connector.sync(node)
         synced = bool(getattr(connector, "last_sync_complete", True))
     except Exception as e:  # noqa: BLE001
-        logger.error("Initial sync of dataspace %s failed: %s", connector.uri, e)
+        log_error("Initial sync of dataspace %s failed", e, connector.uri)
         synced = False
     complete = synced and bool(connector.is_connected)
     with _lock:
@@ -377,7 +380,9 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
     try:
         connector.stop()
     except Exception as e:  # noqa: BLE001
-        logger.warning("Error stopping dataspace connector %s: %s", node_uri, e)
+        log_error(
+            "Error stopping dataspace connector %s", e, node_uri, level=logging.WARNING
+        )
     return True
 
 
@@ -417,9 +422,7 @@ def take_down_dataspace(
                 node, username, kg_connector, withdraw_only=True
             )
         except Exception as e:  # noqa: BLE001
-            logger.error(
-                "Dataspace %s: no connector to withdraw offers: %s", node_uri, e
-            )
+            log_error("Dataspace %s: no connector to withdraw offers", e, node_uri)
     if connector is None:
         logger.warning(
             "Dataspace %s deleted without withdrawing its EDC offers of %s",
@@ -540,7 +543,7 @@ def start_all_dataspaces(
         try:
             return start_missing_dataspaces(username, kg, stop=stop)
         except Exception as e:  # noqa: BLE001
-            logger.error("Starting a workspace's dataspaces failed: %s", e)
+            log_error("Starting a workspace's dataspaces failed", e)
             return False
 
     pool = ThreadPoolExecutor(STARTUP_WORKERS, thread_name_prefix="dataspace-start")
@@ -598,7 +601,7 @@ def _list_dataspace_uris(
             if len(page) < DATASPACE_PAGE_SIZE:
                 return uris
     except Exception as e:  # noqa: BLE001
-        logger.error("Failed to load dataspace nodes for current graph: %s", e)
+        log_error("Failed to load dataspace nodes for current graph", e)
         return None
 
 
@@ -641,7 +644,7 @@ def _start_dataspaces(
         try:
             started = _start_dataspace(kg_connector, username, node_uri, replace)
         except Exception as e:  # noqa: BLE001
-            logger.error("Failed to (re)start dataspace %s: %s", node_uri, e)
+            log_error("Failed to (re)start dataspace %s", e, node_uri)
             started = False
         if not started:
             not_running.append(node_uri)
@@ -750,9 +753,9 @@ def unpublish_node_from_dataspaces(
         try:
             connector.unpublish_node(str(node_uri))
         except Exception as e:  # noqa: BLE001
-            logger.error(
-                "Failed to unpublish node %s from dataspace %s: %s",
+            log_error(
+                "Failed to unpublish node %s from dataspace %s",
+                e,
                 node_uri,
                 dataspace_uri,
-                e,
             )

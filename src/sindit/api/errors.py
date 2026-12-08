@@ -106,7 +106,8 @@ def api_error(error: BaseException, action: str) -> HTTPException:
         cause, status, detail, level = found
         detail = _detail(cause, status, detail)
     logger.log(level, "Error %s (%d): %s", action, status, error_summary(error))
-    logger.debug("Error %s, where:\n%s", action, error_frames(error))
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("Error %s, where:\n%s", action, error_frames(error))
     return HTTPException(status_code=status, detail=detail)
 
 

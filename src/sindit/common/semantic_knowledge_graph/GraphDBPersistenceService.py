@@ -5,7 +5,7 @@ from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import 
     SemanticKGPersistenceService,
 )
 from sindit.util.client_api import ClientAPI
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 
 class GraphDBQueryError(RuntimeError):
@@ -86,9 +86,10 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
 
                 logger.info("Connected to GraphDB.")
             except Exception as e:
-                logger.error(
-                    "GraphDB unavailable or Authentication invalid!. "
-                    + f"Reason: {e}. Trying again in 10 seconds..."
+                log_error(
+                    "GraphDB unavailable or Authentication invalid! "
+                    "Trying again in 10 seconds",
+                    e,
                 )
                 time.sleep(10)
 

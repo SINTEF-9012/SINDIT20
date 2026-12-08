@@ -240,7 +240,7 @@ poetry run coverage report
 - Formatter: Black (line length 88)
 - Import sorting: isort (black profile)
 - Linting: Use existing patterns in codebase
-- Logging (B4.2): log a caught exception with `log_error(message, e, *args)` from `util/log.py` (types, S3/HTTP/PostgreSQL status and where it was raised; frames at DEBUG), never with `{e}`, `logger.exception` or `exc_info`: texts can quote presigned URLs, payloads, queries or credentials. Exceptions whose texts are made for the log subclass `LogSafe` (`UnusableQuery`). No values, payloads or presigned URLs in log lines; URLs through `redact_url`. The dataspace modules still log the texts of EDC and GraphDB errors, which carry the request and its status only (B1.5, B2.4). The image and Compose default is `LOG_LEVEL=INFO`
+- Logging (B4.2): log a caught exception with `log_error(message, e, *args)` from `util/log.py` (types, S3/HTTP/PostgreSQL status and where it was raised; frames at DEBUG), never with `{e}`, `logger.exception` or `exc_info`: texts can quote presigned URLs, payloads, queries or credentials. Exceptions whose texts are made for the log subclass `LogSafe` (`UnusableQuery`, `UnresolvedSecret`, `EDCManagementClientError`: request, ids and numeric status, endpoint through `redact_url`). No values, payloads, presigned URLs or `inputMapping` values in log lines; URLs through `redact_url`. The image and Compose default is `LOG_LEVEL=INFO`
 
 ## Environment Variables
 

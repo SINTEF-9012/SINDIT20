@@ -242,10 +242,10 @@ class AIInferencePropertyInvoker(Property):
             try:
                 input_mapping = json.loads(input_mapping)
             except Exception as exc:
-                logger.error(
-                    "AIInferencePropertyInvoker %s: invalid inputMapping JSON: %s",
-                    self.uri,
+                log_error(
+                    "AIInferencePropertyInvoker %s: invalid inputMapping JSON",
                     exc,
+                    self.uri,
                 )
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
@@ -274,13 +274,14 @@ class AIInferencePropertyInvoker(Property):
             if not valid or not (
                 prop_uri_str.startswith("http") or prop_uri_str.startswith("urn:")
             ):
+                # Without the value: it may be anything, a signed URL say
+                # (BE-31).
                 logger.error(
-                    "AIInferencePropertyInvoker %s: inputMapping['%s'] = %r "
+                    "AIInferencePropertyInvoker %s: inputMapping['%s'] "
                     "is not a valid KG node URI (expected http:// or urn: prefix). "
                     "Update the AIInferenceProperty with the correct property URI.",
                     self.uri,
                     feature_name,
-                    prop_uri_str,
                 )
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
@@ -294,33 +295,30 @@ class AIInferencePropertyInvoker(Property):
                 if prop_node is not None and hasattr(prop_node, "propertyValue"):
                     input_data[feature_name] = prop_node.propertyValue
                 else:
+                    # The input is named by its feature, not its URI, which
+                    # may be any http URI (BE-31).
                     logger.warning(
-                        "AIInferencePropertyInvoker %s: input '%s' (%s) "
+                        "AIInferencePropertyInvoker %s: input '%s' "
                         "has no propertyValue — using None",
                         self.uri,
                         feature_name,
-                        prop_uri_str,
                     )
                     input_data[feature_name] = None
             except NodeNotFound:
                 logger.error(
-                    "AIInferencePropertyInvoker %s: input '%s' (URI: %s) is not "
-                    "stored",
+                    "AIInferencePropertyInvoker %s: input '%s' is not stored",
                     self.uri,
                     feature_name,
-                    prop_uri_str,
                 )
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
                 ) from None
             except Exception as exc:
                 log_error(
-                    "AIInferencePropertyInvoker %s: failed to load input '%s' "
-                    "(URI: %s)",
+                    "AIInferencePropertyInvoker %s: failed to load input '%s'",
                     exc,
                     self.uri,
                     feature_name,
-                    prop_uri_str,
                 )
                 raise InferenceFailed(
                     "The inference property's inputs could not be read", 503

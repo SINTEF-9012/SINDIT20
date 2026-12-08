@@ -152,6 +152,32 @@ def test_a_failed_model_call_raises_and_keeps_the_stored_value(
     prop.update_value(invoker, node=node)
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        # Passes the URI check, but no node has it.
+        "http://minio.invalid/b/k?X-Amz-Signature=" + "made-up-signature",
+        # Not a valid URI.
+        "http://minio.invalid/b k?X-Amz-Signature=" + "made-up-signature",
+    ],
+)
+def test_the_log_has_no_input_mapping_value(kg, caplog, target):
+    """B4.2 (BE-31): an inputMapping value that is no usable node URI is not
+    logged; the input is named by its feature."""
+    node = _prediction(kg, inputMapping={"reading": target})
+
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        with pytest.raises(InferenceFailed):
+            AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg).update_value(
+                _invoker(kg), node=node, raise_errors=True
+            )
+
+    assert "input 'reading' is not stored" in caplog.text or (
+        "inputMapping['reading'] is not a valid KG node URI" in caplog.text
+    )
+    assert "made-up-signature" not in caplog.text
+
+
 def test_the_log_has_no_endpoint_key(kg, monkeypatch, caplog):
     """B4.2 (BE-31): a key in the endpoint URL's query is neither in the
     request's DEBUG line nor in the logged error, whose text quotes the
