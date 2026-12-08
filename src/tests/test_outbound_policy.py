@@ -135,7 +135,9 @@ def test_an_unset_or_empty_setting_allows_only_public_addresses():
 
 
 def test_the_setting_takes_addresses_networks_and_host_names():
-    parsed = OutboundPolicy.parse(" 10.0.0.0/8, 192.168.1.5 ,fd00::/8, MinIO, edc.local.")
+    parsed = OutboundPolicy.parse(
+        " 10.0.0.0/8, 192.168.1.5 ,fd00::/8, MinIO, edc.local."
+    )
     assert [str(n) for n in parsed.networks] == [
         "10.0.0.0/8",
         "192.168.1.5/32",
@@ -561,25 +563,33 @@ def test_an_allowed_edc_does_not_lead_to_a_refused_destination(policy):
 # ------------------------------------------------------------ routes
 
 
-def test_a_connection_to_a_private_host_is_not_saved(fresh, policy):
-    api = fresh
+@pytest.fixture
+def harness(fresh):  # noqa: F811 - the dataspace route harness, imported above
+    """The API over HTTP with an in-memory knowledge graph and a stand-in
+    EDC (test_dataspace_endpoints.py)."""
+    return fresh
+
+
+def test_a_connection_to_a_private_host_is_not_saved(harness, policy):
     uri = EX + "private-connection"
     for host in ("internal.test", "http://metadata.test:8086"):
-        response = api.client.post(
+        response = harness.client.post(
             "/kg/connection",
             json={"uri": uri, "type": "mqtt", "host": host, "port": 1883},
-            headers=_auth(api, "alice"),
+            headers=_auth(harness, "alice"),
         )
         assert response.status_code == 422, response.text
         assert "internal.test" not in response.text
-        assert api.kg_service.dataset.query(
-            f"ASK {{ GRAPH ?g {{ <{uri}> ?p ?o }} }}"
-        ).askAnswer is False
-    assert not api.setup_connectors.connections
+        assert (
+            harness.kg_service.dataset.query(
+                f"ASK {{ GRAPH ?g {{ <{uri}> ?p ?o }} }}"
+            ).askAnswer
+            is False
+        )
+    assert not harness.setup_connectors.connections
 
 
-def test_a_connection_to_a_listed_host_is_saved(fresh, policy, monkeypatch):
-    api = fresh
+def test_a_connection_to_a_listed_host_is_saved(harness, policy, monkeypatch):
     policy("10.0.0.0/8")
     started = []
     monkeypatch.setattr(
@@ -587,26 +597,25 @@ def test_a_connection_to_a_listed_host_is_saved(fresh, policy, monkeypatch):
         "update_connection_node",
         lambda node, **kw: started.append(str(node.host)),
     )
-    response = api.client.post(
+    response = harness.client.post(
         "/kg/connection",
         json={"uri": EX + "listed", "type": "mqtt", "host": "internal.test"},
-        headers=_auth(api, "alice"),
+        headers=_auth(harness, "alice"),
     )
     assert response.status_code == 200, response.text
     assert started == ["internal.test"]
 
 
-def test_an_ai_deployment_with_a_private_endpoint_is_not_saved(fresh, policy):
-    api = fresh
+def test_an_ai_deployment_with_a_private_endpoint_is_not_saved(harness, policy):
     name = "sindit.api.ai_deployment_endpoints"
     saved = sys.modules.pop(name, None)
     try:
         importlib.import_module(name)  # its routes, on this test's app
         uri = EX + "private-deployment"
-        response = api.client.post(
+        response = harness.client.post(
             "/ai_deployment/deployment",
             json={"uri": uri, "endpointUrl": "http://metadata.test/latest"},
-            headers=_auth(api, "alice"),
+            headers=_auth(harness, "alice"),
         )
     finally:
         sys.modules.pop(name, None)
@@ -615,70 +624,69 @@ def test_an_ai_deployment_with_a_private_endpoint_is_not_saved(fresh, policy):
     assert response.status_code == 422, response.text
     assert "metadata.test" not in response.text
     assert (
-        api.kg_service.dataset.query(f"ASK {{ GRAPH ?g {{ <{uri}> ?p ?o }} }}").askAnswer
+        harness.kg_service.dataset.query(
+            f"ASK {{ GRAPH ?g {{ <{uri}> ?p ?o }} }}"
+        ).askAnswer
         is False
     )
 
 
-def test_a_dataspace_with_a_private_edc_is_not_saved(fresh, policy):
-    api = fresh
+def test_a_dataspace_with_a_private_edc_is_not_saved(harness, policy):
     uri = EX + "private-dataspace"
-    response = api.client.post(
+    response = harness.client.post(
         "/dataspace/management",
         json=_dataspace_body(uri, endpoint="http://internal.test/management"),
-        headers=_auth(api, "alice"),
+        headers=_auth(harness, "alice"),
     )
     assert response.status_code == 422, response.text
-    assert not api.registry
+    assert not harness.registry
 
 
-def test_a_refused_edc_counts_as_settled_and_is_marked_inactive(fresh, policy):
+def test_a_refused_edc_counts_as_settled_and_is_marked_inactive(harness, policy):
     """A stored dataspace whose EDC endpoint is refused (stored before the
     policy, or by a host that resolves elsewhere now) does not start, is
     stored inactive and is not tried again at startup, nor does it hold up
     callbacks (BE-21)."""
-    api = fresh
     from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 
-    api.setup_dataspace._refused.clear()
+    harness.setup_dataspace._refused.clear()
     uri = EX + "stored-dataspace"
-    kg = api.kg.for_graph(api.workspaces["alice"])
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
     node = DataspaceManagement(
         **_dataspace_body(uri, endpoint="http://internal.test/management"),
         isActive=True,
     )
     kg.save_node(node)
 
-    assert api.setup_dataspace.start_missing_dataspaces("alice", kg) is True
-    assert not api.registry
-    assert not api.setup_dataspace.dataspace_ownership_unknown(uri)
+    assert harness.setup_dataspace.start_missing_dataspaces("alice", kg) is True
+    assert not harness.registry
+    assert not harness.setup_dataspace.dataspace_ownership_unknown(uri)
     assert kg.get_dataspace_node_by_uri(uri).isActive is False
 
     policy("internal.test")
-    assert api.setup_dataspace.update_dataspace_node(
+    assert harness.setup_dataspace.update_dataspace_node(
         kg.get_dataspace_node_by_uri(uri), username="alice", kg_connector=kg
     )
 
 
-def test_a_connection_whose_host_is_refused_is_not_built(fresh, policy):
+def test_a_connection_whose_host_is_refused_is_not_built(harness, policy):
     """A stored connection (or one changed with POST /kg/node) is not built
     when its host is refused: only its status is stored."""
-    api = fresh
     from sindit.knowledge_graph.graph_model import Connection
 
-    kg = api.kg.for_graph(api.workspaces["alice"])
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
     node = Connection(
         uri=EX + "stored-connection", type="mqtt", host="metadata.test", port=1883
     )
     kg.save_node(node)
     kg.set_connection_status(str(node.uri), True)
 
-    result = api.setup_connectors.update_connection_node(
+    result = harness.setup_connectors.update_connection_node(
         node, username="alice", kg_connector=kg
     )
 
     assert result is None
-    assert not api.setup_connectors.connections
+    assert not harness.setup_connectors.connections
     assert kg.load_node_by_uri(str(node.uri)).isConnected is False
 
 

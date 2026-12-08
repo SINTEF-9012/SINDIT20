@@ -352,7 +352,9 @@ def _checked_pool(pool_class):
     checked = type(
         f"Checked{connection_class.__name__}", (_CheckedConnect, connection_class), {}
     )
-    return type(f"Checked{pool_class.__name__}", (pool_class,), {"ConnectionCls": checked})
+    return type(
+        f"Checked{pool_class.__name__}", (pool_class,), {"ConnectionCls": checked}
+    )
 
 
 def checked_pool_classes(pool_classes: dict) -> dict:
