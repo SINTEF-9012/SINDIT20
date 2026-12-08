@@ -20,6 +20,7 @@ def SetUp():
 @pytest.mark.gitlab_exempt(reason="not working in gitlab ci/cd pipeline")
 def test_is_connected():
     kg_service = SetUp()
+    kg_service.connect()
     assert kg_service.is_connected()
 
 

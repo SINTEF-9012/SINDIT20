@@ -133,8 +133,8 @@ class EDCManagementClient:
             ) from e
 
         if response is None:
-            # ClientAPI swallows requests.RequestException and returns None on
-            # exhausted retries; surface it as a hard failure here.
+            # ClientAPI raises the request error after its retries; a None
+            # (from a stand-in client) is a hard failure too.
             raise EDCManagementClientError(
                 f"EDC request {method} {redact_url(self.endpoint)}{path} "
                 "returned no response"

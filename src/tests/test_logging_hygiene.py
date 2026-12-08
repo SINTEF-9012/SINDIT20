@@ -235,7 +235,9 @@ def test_a_failed_get_logs_neither_its_arguments_nor_its_query(monkeypatch, capl
     monkeypatch.setattr(client_api.requests, "get", refused)
     api = client_api.ClientAPI("http://service.invalid")
 
-    with caplog.at_level(logging.DEBUG, logger="sindit"):
+    with caplog.at_level(logging.DEBUG, logger="sindit"), pytest.raises(
+        requests.ConnectionError
+    ):
         api.get_json("/items?token=query-key", retries=0, headers={"X": "header-key"})
 
     logged = _logged(caplog)

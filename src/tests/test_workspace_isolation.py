@@ -110,6 +110,7 @@ _FRESH = (
     "sindit.api.api",
     "sindit.api.authentication_endpoints",
     "sindit.api.connection_endpoints",
+    "sindit.api.health_endpoints",
     "sindit.api.kg_endpoints",
     "sindit.api.kg_relationship_endpoints",
     "sindit.api.workspace_endpoints",
@@ -2832,7 +2833,6 @@ def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(
 # the thread pool).
 ASYNC_ROUTES = {
     "/health/live",
-    "/health/ready",
     "/users/me/",
     "/connections/refresh",
     "/connections/refresh/status",

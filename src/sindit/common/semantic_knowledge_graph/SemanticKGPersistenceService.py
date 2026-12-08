@@ -11,6 +11,14 @@ class SemanticKGPersistenceService:
         """
         pass
 
+    def is_ready(self) -> bool:
+        """
+        Check, once and within a few seconds, whether the database answers
+        a trivial query (the readiness check).
+        :return: True if it answered, False otherwise
+        """
+        pass
+
     def graph_query(self, query: str, accept_content: str) -> any:
         """
         Execute a query on the graph database, including SELECT, CONSTRUCT,

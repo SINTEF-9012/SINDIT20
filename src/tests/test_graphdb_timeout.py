@@ -56,7 +56,6 @@ def stalling_graphdb(request):
 
 
 def _service(monkeypatch, host, port, **kwargs):
-    monkeypatch.setattr(GraphDBPersistenceService, "_connect", lambda self: None)
     return GraphDBPersistenceService(host, str(port), "sindit", **kwargs)
 
 
@@ -97,7 +96,6 @@ def test_the_timeout_defaults_and_must_be_positive(monkeypatch):
 
 
 def test_graphdb_timeout_is_read_from_the_environment(monkeypatch):
-    monkeypatch.setattr(GraphDBPersistenceService, "_connect", lambda self: None)
     for name, value in {
         "GRAPHDB_HOST": "graphdb.invalid",
         "GRAPHDB_PORT": "7200",
