@@ -235,7 +235,9 @@ class AIInferencePropertyInvoker(Property):
             raise InferenceFailed("The inference property is disabled", 409)
 
         # ── 3. Resolve inputMapping ───────────────────────────────────
-        input_mapping = node.inputMapping or {}
+        input_mapping = node.inputMapping
+        if input_mapping is None:
+            input_mapping = {}
         if isinstance(input_mapping, Literal):
             input_mapping = str(input_mapping)
         if isinstance(input_mapping, str):
@@ -260,7 +262,8 @@ class AIInferencePropertyInvoker(Property):
                 "The inference property's inputMapping is not valid", 422
             )
 
-        input_data: dict = {}
+        # Every entry is checked before the first one is read.
+        inputs: list = []
         for feature_name, prop_uri in input_mapping.items():
             prop_uri_str = str(prop_uri).strip()  # strip accidental whitespace
 
@@ -284,7 +287,10 @@ class AIInferencePropertyInvoker(Property):
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
                 )
+            inputs.append((feature_name, prop_uri_str))
 
+        input_data: dict = {}
+        for feature_name, prop_uri_str in inputs:
             try:
                 prop_node = self.kg_connector.load_node_by_uri(prop_uri_str)
                 if prop_node is not None and hasattr(prop_node, "propertyValue"):
@@ -298,6 +304,17 @@ class AIInferencePropertyInvoker(Property):
                         prop_uri_str,
                     )
                     input_data[feature_name] = None
+            except NodeNotFound:
+                logger.error(
+                    "AIInferencePropertyInvoker %s: input '%s' (URI: %s) is not "
+                    "stored",
+                    self.uri,
+                    feature_name,
+                    prop_uri_str,
+                )
+                raise InferenceFailed(
+                    "The inference property's inputMapping is not valid", 422
+                ) from None
             except Exception as exc:
                 logger.error(
                     "AIInferencePropertyInvoker %s: failed to load input '%s' "

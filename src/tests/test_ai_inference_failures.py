@@ -160,6 +160,10 @@ def test_a_failed_model_call_raises_and_keeps_the_stored_value(
         ({"inputMapping": {"x": "http://example.org/<x>"}}, 422),
         ({"inputMapping": Literal('["http://example.org/x"]')}, 422),
         ({"inputMapping": Literal("{not json")}, 422),
+        ({"inputMapping": Literal("")}, 422),
+        ({"inputMapping": {"a": EX + "not-stored"}}, 422),
+        # Checked before the first input is read.
+        ({"inputMapping": {"a": EX + "not-stored", "b": "http://bad uri"}}, 422),
     ],
 )
 def test_a_step_that_calls_no_model_raises(kg, monkeypatch, fields, status):
@@ -448,6 +452,37 @@ def test_a_very_long_interval_waits_in_steps(kg, monkeypatch):
     assert polled[PREDICTION] == [0.0]
     assert len(waits) > 1
     assert max(waits) <= threading.TIMEOUT_MAX
+
+
+def test_a_property_saved_again_during_its_poll_waits_for_it(kg, monkeypatch):
+    """The property is replaced (saved again) while its poll runs: the new
+    observer of that URI is not polled until the old poll has ended, and
+    the old one, if still queued, calls no model."""
+    _prediction(kg, updateInterval=5)
+    invoker = _invoker(kg)
+    calls = []
+    monkeypatch.setattr(invoker, "invoke", lambda data: calls.append(data) or {})
+    executor = SyncExecutor(hold={PREDICTION})
+    invoker._executor = executor
+    old = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
+    invoker.attach(old)
+    invoker._poll_due()
+    assert executor.submitted == [PREDICTION]
+
+    old.retire()
+    invoker.detach(old)
+    new = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
+    invoker.attach(new)
+    invoker._poll_due()
+    assert executor.submitted == [PREDICTION]  # still in progress
+
+    executor.hold.clear()
+    poll, observer = executor.held.pop()
+    poll(observer)  # the old poll ends without calling the model
+    assert calls == []
+    invoker._poll_due()
+    assert executor.submitted == [PREDICTION, PREDICTION]
+    assert calls == [{}]
 
 
 def test_a_new_property_is_polled_at_once(kg, monkeypatch):

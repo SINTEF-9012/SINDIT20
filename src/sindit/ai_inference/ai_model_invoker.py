@@ -96,7 +96,8 @@ class AIModelInvoker(Connector):
         # Monotonic seconds, for the poll schedule.
         self._clock = time.monotonic
         # The poll schedule (held by ``_schedule_lock``): when each attached
-        # property is due next, and the properties being polled now.
+        # property is due next, and the URIs of the properties being polled
+        # now (a property saved again during its poll waits for it).
         self._schedule_lock = threading.Lock()
         self._next_due: dict = {}
         self._in_flight: set = set()
@@ -183,13 +184,14 @@ class AIModelInvoker(Connector):
             attached_set = set(attached)
             for gone in [p for p in self._next_due if p not in attached_set]:
                 del self._next_due[gone]
-            due = [
-                observer
-                for observer in attached
-                if observer not in self._in_flight
-                and self._next_due.get(observer, now) <= now
-            ]
-            self._in_flight.update(due)
+            due = []
+            for observer in attached:
+                uri = str(observer.uri)
+                if uri not in self._in_flight and (
+                    self._next_due.get(observer, now) <= now
+                ):
+                    self._in_flight.add(uri)
+                    due.append(observer)
         for index, observer in enumerate(due):
             try:
                 if self._stop_event.is_set():
@@ -198,13 +200,13 @@ class AIModelInvoker(Connector):
             except RuntimeError:
                 # Stopped (or the pool was shut down): no more polls.
                 with self._schedule_lock:
-                    self._in_flight.difference_update(due[index:])
+                    self._in_flight.difference_update(str(o.uri) for o in due[index:])
                 break
         with self._schedule_lock:
             waiting = [
                 due_at
                 for observer, due_at in self._next_due.items()
-                if observer not in self._in_flight
+                if str(observer.uri) not in self._in_flight
             ]
         if not waiting:
             # None to wait for: an attach or an ending poll wakes the loop.
@@ -216,6 +218,10 @@ class AIModelInvoker(Connector):
         (read after the poll, which reads the property's interval)."""
         started = self._clock()
         try:
+            with self.observers_lock:
+                attached = self._observers.get(observer.uri) is observer
+            if not attached or getattr(observer, "retired", False):
+                return  # detached or replaced while queued: no model call
             logger.debug("AIModelInvoker %s: notifying %s", self.uri, observer.uri)
             observer.update_value(self)
         except Exception as exc:
@@ -228,7 +234,7 @@ class AIModelInvoker(Connector):
         finally:
             interval = getattr(observer, "update_interval", None)
             with self._schedule_lock:
-                self._in_flight.discard(observer)
+                self._in_flight.discard(str(observer.uri))
                 self._next_due[observer] = started + (interval or self.update_interval)
             self._wake.set()
 
