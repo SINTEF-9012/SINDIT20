@@ -1,8 +1,7 @@
 import json
 import logging
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeout
 
 import requests
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
@@ -88,10 +87,6 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
         # (run_sindit.py), so importing the API needs no GraphDB (BE-76).
 
         self.__client_api = ClientAPI(self.__sparql_endpoint)
-        # The readiness probe's thread (started on first use).
-        self.__ready_probes = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="graphdb-ready"
-        )
 
     def connect(
         self,
@@ -147,21 +142,26 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
         JSON result ``true``, in one attempt, within ``timeout`` seconds (at
         most the configured timeout) from the call (BE-77).
 
-        The probe runs in this service's probe thread, so the caller's wait
-        ends at the deadline also when GraphDB keeps sending without
-        finishing; the probe itself stops reading at the deadline (at most
-        one read timeout later). A probe still running makes the next one
-        wait, and it answers False if the wait reaches its deadline."""
+        Each check runs in its own probe thread, so the caller's wait ends
+        at the deadline whatever GraphDB sends, and a probe still reading
+        never delays a later check. The probe reads the answer a byte at a
+        time and stops at the deadline: it ends at most one read timeout
+        (``timeout``) after it, also when GraphDB trickles bytes."""
         timeout = min(timeout, self.__timeout)
         deadline = time.monotonic() + timeout
-        probe = self.__ready_probes.submit(self._ask_true, deadline)
-        try:
-            return probe.result(timeout=max(0.0, deadline - time.monotonic()))
-        except FutureTimeout:
-            probe.cancel()
-            return False
+        answer = []
+        probe = threading.Thread(
+            target=lambda: answer.append(self._ask_true(deadline)),
+            name="graphdb-ready",
+            daemon=True,
+        )
+        probe.start()
+        probe.join(max(0.0, deadline - time.monotonic()))
+        return answer == [True]
 
     def _ask_true(self, deadline: float) -> bool:
+        """The readiness probe; any failure is False (an exception would
+        end the probe thread unseen)."""
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
@@ -180,12 +180,13 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
                 if response.status_code != 200:
                     return False
                 body = bytearray()
-                for chunk in response.iter_content(1024):
-                    body += chunk
+                # A byte at a time: a larger read waits until it is full.
+                for byte in response.iter_content(1):
+                    body += byte
                     if time.monotonic() > deadline or len(body) > READY_MAX_BODY:
                         return False
             answer = json.loads(bytes(body))
-        except (requests.RequestException, ValueError):
+        except Exception:  # noqa: BLE001 - also RecursionError from json
             return False
         return isinstance(answer, dict) and answer.get("boolean") is True
 

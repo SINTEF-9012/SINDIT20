@@ -370,6 +370,7 @@ def test_readiness_is_503_while_graphdb_does_not_answer(api, monkeypatch):
         (_answer(200, b'{"head": {}, "boolean": false}'), False),
         (_answer(200, b"[true]"), False),
         (_answer(200, b'{"boolean": true' + b" " * 5000 + b"}"), False),
+        (_answer(200, b"[" * 4000), False),
         (_answer(200, b'{"head": {}, "boolean": true}'), True),
     ],
     ids=[
@@ -382,6 +383,7 @@ def test_readiness_is_503_while_graphdb_does_not_answer(api, monkeypatch):
         "false",
         "not-an-object",
         "too-long",
+        "too-deep",
         "answered",
     ],
 )
@@ -407,16 +409,21 @@ def test_graphdb_is_ready_when_it_answers_a_trivial_query(monkeypatch, answer, r
     assert kwargs["stream"] is True
 
 
-def test_readiness_ends_at_its_deadline_while_graphdb_keeps_sending():
+TRUE = b'{"head": {}, "boolean": true}'
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["content-length", "chunked"])
+def test_readiness_ends_at_its_deadline_while_graphdb_trickles(chunked):
     """A GraphDB (or proxy) that sends a byte now and then, never finishing,
-    does not hold the readiness check past its deadline; the probe stops
-    reading soon after."""
+    does not hold the readiness check past its deadline, and its probe stops
+    reading soon after; the next check, answered normally, is ready."""
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(4)
     stop = threading.Event()
 
-    def dribble():
+    def serve():
+        first = True
         while not stop.is_set():
             try:
                 connection, _ = server.accept()
@@ -424,29 +431,47 @@ def test_readiness_ends_at_its_deadline_while_graphdb_keeps_sending():
                 return  # closed
             with connection:
                 connection.recv(65536)
+                if not first:
+                    connection.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/sparql-results+json\r\n"
+                        b"Content-Length: %d\r\n\r\n%s" % (len(TRUE), TRUE)
+                    )
+                    continue
+                first = False
+                framing = (
+                    b"Transfer-Encoding: chunked"
+                    if chunked
+                    else b"Content-Length: 100000"
+                )
                 connection.sendall(
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: application/sparql-results+json\r\n"
-                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    + framing
+                    + b"\r\n\r\n"
                 )
                 try:
                     while not stop.wait(0.05):
-                        connection.sendall(b"1\r\n \r\n")
+                        connection.sendall(b"1\r\n \r\n" if chunked else b" ")
                 except OSError:
                     pass  # the probe closed the connection
 
-    thread = threading.Thread(target=dribble, daemon=True)
+    def probes():
+        return [t for t in threading.enumerate() if t.name == "graphdb-ready"]
+
+    thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     host, port = server.getsockname()
     service = GraphDBPersistenceService(host, str(port), "sindit")
     try:
         started = time.monotonic()
         assert service.is_ready(timeout=0.5) is False
-        assert time.monotonic() - started < 0.9
-        # The probe has stopped reading: the next check gets its turn.
-        started = time.monotonic()
-        assert service.is_ready(timeout=2) is False
-        assert time.monotonic() - started < 2.4
+        assert time.monotonic() - started < 0.8
+        for probe in probes():
+            probe.join(timeout=0.5)  # stops reading at the deadline
+        assert probes() == []
+
+        assert service.is_ready(timeout=2) is True
     finally:
         stop.set()
         server.close()
@@ -520,6 +545,7 @@ def test_the_reload_script_fails_when_an_upload_is_not_accepted(tmp_path, refuse
     assert len(calls) == 3
     assert refused in result.stderr
     assert "a.ttl" not in result.stderr and "c.ttl" not in result.stderr
+    assert "MALFORMED" not in result.stderr + result.stdout  # GraphDB's answer
 
 
 def test_the_reload_script_succeeds_when_every_upload_is_accepted(tmp_path):
