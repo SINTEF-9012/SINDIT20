@@ -49,6 +49,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import requests
 from fastapi.testclient import TestClient
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
@@ -57,6 +58,9 @@ from rdflib import RDFS, Dataset, URIRef
 from rdflib import Literal as RDFLiteral
 
 import sindit.connectors.connector_mqtt as connector_mqtt
+from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+    GraphDBQueryError,
+)
 import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
@@ -1454,7 +1458,10 @@ def test_each_workspace_gets_its_own_ai_invokers(ai):
     assert _post_prediction(api, "bob").status_code == 200
     used = []
     bob_property = api.setup_ai.ai_inference_properties[_key(api, "bob", PREDICTION)]
-    bob_property.update_value = lambda invoker, **kw: used.append(invoker)
+    bob_property.update_value = lambda invoker, **kw: used.append(invoker) or {
+        "value": None,
+        "timestamp": None,
+    }
 
     response = api.client.post(
         "/ai_inference/invoke",
@@ -1478,6 +1485,103 @@ def test_each_workspace_gets_its_own_ai_invokers(ai):
     )
     assert property_invoker.connector is deployment_invoker
     assert deployment_invoker.thread is not None  # not stopped
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (RuntimeError("no model in this test"), 502),
+        (requests.exceptions.ConnectionError("refused"), 503),
+    ],
+)
+def test_a_failed_invocation_answers_an_error_not_the_old_value(
+    ai, monkeypatch, error, status
+):
+    """BE-40: the model call fails; ``POST /ai_inference/invoke`` answers
+    with an error status and a generic message, not 200 with the stored
+    value as a fresh result, and the stored value stays."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    _in_graph(api, "alice").update_node(
+        {"uri": PREDICTION, "propertyValue": "yesterday's value"}
+    )
+
+    def invoke(invoker, input_data):
+        api.model_calls.append(invoker.uri)
+        raise error
+
+    monkeypatch.setattr(api.setup_ai.AIModelInvoker, "invoke", invoke)
+
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == status, response.text
+    assert "yesterday" not in response.text
+    assert str(error) not in response.text
+    assert api.model_calls == [DEPLOYMENT]
+    assert str(_node(api, "alice", PREDICTION).propertyValue) == "yesterday's value"
+
+
+def test_an_invocation_with_the_graph_down_answers_503(ai, monkeypatch):
+    """GraphDB fails while the property is read: 503 and a generic message,
+    not 400 with the database's error text."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+
+    def down(*args, **kwargs):
+        raise GraphDBQueryError("GraphDB said something internal")
+
+    monkeypatch.setattr(api.kg_service, "graph_query", down)
+
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 503, response.text
+    assert "internal" not in response.text
+
+
+def test_a_successful_invocation_answers_the_new_value(ai, monkeypatch):
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    monkeypatch.setattr(
+        api.setup_ai.AIModelInvoker, "invoke", lambda invoker, data: "fresh"
+    )
+
+    response = api.client.post(
+        "/ai_inference/invoke",
+        params={"property_uri": PREDICTION},
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 200, response.text
+    assert str(response.json()["value"]) == "fresh"
+    assert response.json()["timestamp"]
+
+
+def test_a_saved_property_gets_its_own_interval(ai):
+    """BE-41: the property invoker built on save polls at the property's
+    ``updateInterval``; the deployment node has none to read."""
+    api = ai
+    response = api.client.post(
+        "/ai_inference/property",
+        json={
+            "uri": PREDICTION,
+            "label": "alice's prediction",
+            "inferenceDeployment": {"uri": DEPLOYMENT},
+            "updateInterval": 5,
+        },
+        headers=_auth(api, "alice"),
+    )
+
+    assert response.status_code == 200, response.text
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    assert prop.update_interval == 5
 
 
 def test_a_queued_ai_refresh_starts_in_the_callers_workspace(ai, monkeypatch):
@@ -1781,7 +1885,10 @@ def test_clearing_the_endpoint_stops_the_invoker_until_it_is_set_again(ai):
     prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
     assert new is not old and prop.connector is new
     used = []
-    prop.update_value = lambda invoker, **kw: used.append(invoker)
+    prop.update_value = lambda invoker, **kw: used.append(invoker) or {
+        "value": None,
+        "timestamp": None,
+    }
     response = api.client.post(
         "/ai_inference/invoke",
         params={"property_uri": PREDICTION},
@@ -2080,7 +2187,8 @@ def test_invoke_uses_the_deployment_the_property_names_now(ai, monkeypatch):
     monkeypatch.setattr(
         api.setup_ai.AIInferencePropertyInvoker,
         "update_value",
-        lambda self, invoker, **kw: used.append(invoker),
+        lambda self, invoker, **kw: used.append(invoker)
+        or {"value": None, "timestamp": None},
     )
 
     response = api.client.post(

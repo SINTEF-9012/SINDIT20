@@ -5,7 +5,7 @@ import json
 import threading
 from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel, URIRefNode
 from sindit.util.log import logger
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 
 
 class Connector:
@@ -176,7 +176,10 @@ class Property(ABC):
         """
         pass
 
-    def update_property_value_to_kg(self, uri, value, timestamp):
+    def update_property_value_to_kg(self, uri, value, timestamp, raise_errors=False):
+        """Store ``value`` and ``timestamp`` as the property's value. A
+        failure to read or write the node is logged; with ``raise_errors`` it
+        is also raised (a node that is not stored: ``NodeNotFound``)."""
         if self.kg_connector is not None:
             # Update the knowledge graph with the new value
             node = None
@@ -184,6 +187,10 @@ class Property(ABC):
                 node = self.kg_connector.load_node_by_uri(uri)
             except Exception as e:
                 logger.error(f"Failed to load node {uri}: {e}")
+                if raise_errors:
+                    raise
+            if node is None and raise_errors:
+                raise NodeNotFound(f"Node {uri} not found")
 
             if node is not None:
                 data_type = node.propertyDataType
@@ -229,6 +236,8 @@ class Property(ABC):
                     )
                 except Exception as e:
                     logger.error(f"Failed to save node {uri} to KG: {e}")
+                    if raise_errors:
+                        raise
 
             # Values may be personal data: only their type is logged.
             logger.debug(

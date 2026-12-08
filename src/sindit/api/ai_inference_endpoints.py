@@ -21,6 +21,7 @@ from typing import List
 
 from fastapi import BackgroundTasks, Depends, HTTPException
 
+from sindit.ai_inference.ai_inference_property_invoker import InferenceFailed
 from sindit.ai_inference.setup_ai_inference import (
     initialize_ai_inference,
     invoke_and_update,
@@ -32,6 +33,9 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.api.workspace_writes import one_write_per_workspace
+from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+    GraphDBQueryError,
+)
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
 from sindit.util.log import logger
 
@@ -46,8 +50,9 @@ def create_ai_inference_property(
 ) -> dict:
     """Create or replace an ``AIInferenceProperty`` and attach its runtime invoker.
 
-    The invoker is started immediately after the node is saved so
-    predictions begin polling on the next ``updateInterval`` tick.
+    The invoker is attached to its deployment's once the node is saved: its
+    first prediction runs at once, then one every ``updateInterval`` seconds
+    (60 when not set).
     """
     try:
         result = workspace.kg.save_node(node)
@@ -128,13 +133,24 @@ def invoke_inference(
 
     Uses the current ``propertyValue`` of each input property in
     ``inputMapping`` as the request payload, then writes the prediction
-    result back to this property's ``propertyValue``.
+    result back to this property's ``propertyValue``. When no result is
+    stored (the model endpoint is not reachable or answers with an error,
+    the property is disabled, ...) it answers with an error status and a
+    generic message, never the stored value (BE-40).
     """
     try:
         return invoke_and_update(
             property_uri,
             username=workspace.user.username,
             kg_connector=workspace.kg,
+        )
+    except InferenceFailed as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except GraphDBQueryError as exc:
+        # A RuntimeError: not the 400 below, and not its text.
+        logger.error("Error invoking inference for %s: %s", property_uri, exc)
+        raise HTTPException(
+            status_code=503, detail="The knowledge graph is not available"
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
