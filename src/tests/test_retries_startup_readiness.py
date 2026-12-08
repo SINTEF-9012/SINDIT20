@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 import requests
 from fastapi.testclient import TestClient
+from requests.auth import _basic_auth_str
 
 import tests.test_workspace_isolation as isolation
 from sindit.api.errors import KG_UNAVAILABLE, api_error
@@ -504,6 +505,39 @@ def test_an_unreachable_graphdb_is_not_ready():
     assert service.is_ready(timeout=0.5) is False
 
 
+def test_readiness_sends_the_credentials_as_every_graphdb_request_does():
+    """Basic auth as ``requests`` encodes it (Latin-1), also for a password
+    that is not ASCII."""
+    graphdb = StandInGraphDB(_http("200 OK", TRUE))
+    service = GraphDBPersistenceService(
+        graphdb.host, str(graphdb.port), "sindit", "reader", "passé"
+    )
+    try:
+        assert service.is_ready() is True
+    finally:
+        graphdb.close()
+    expected = _basic_auth_str("reader", "passé").encode()
+    assert b"Authorization: " + expected in graphdb.requests[0]
+
+
+def test_readiness_goes_through_the_proxy_from_the_environment(monkeypatch):
+    """As every GraphDB request does (``requests`` reads the proxy, and the
+    CA bundle, from the environment)."""
+    proxy = StandInGraphDB(_http("200 OK", TRUE))
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, f"http://{proxy.host}:{proxy.port}")
+    service = GraphDBPersistenceService("graphdb.invalid", "7200", "sindit")
+    try:
+        assert service.is_ready() is True
+    finally:
+        proxy.close()
+    assert proxy.requests[0].startswith(
+        b"POST http://graphdb.invalid:7200/repositories/sindit HTTP/1.1\r\n"
+    )
+
+
 def _healthy(connection, stop):
     connection.sendall(_http("200 OK", TRUE))
 
@@ -521,6 +555,10 @@ TRICKLES = {
     "header": _trickle(b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a"),
     "content-length": _trickle(
         b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", b" "
+    ),
+    "connection-close": _trickle(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n",
+        b" ",
     ),
     "chunked": _trickle(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"1\r\n \r\n"

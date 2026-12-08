@@ -1,13 +1,11 @@
-import base64
-import http.client
 import json
 import logging
 import socket
 import threading
 import time
-from urllib.parse import urlencode, urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
     SemanticKGPersistenceService,
 )
@@ -50,34 +48,45 @@ READY_MAX_BODY = 4096
 
 
 class _ReadyProbe:
-    """One readiness request (``ASK {}``) that ``cancel`` ends at any point:
-    it shuts the socket down, which wakes a blocked read. Uses
-    ``http.client`` (not ``requests``) for access to the socket; proxies
-    from the environment are not used."""
+    """One readiness request (``ASK {}``) that ``cancel`` ends at any point.
+
+    It is sent with ``requests`` like every GraphDB request (same proxies,
+    CA bundle and Basic auth from the environment), through a session of
+    its own whose adapter registers the socket of each connection it opens.
+    ``cancel`` shuts that socket down, which wakes a blocked read of the
+    headers or the body; the probe keeps its own reference, so it works
+    also after ``http.client`` has dropped the connection's (an answer with
+    ``Connection: close``)."""
 
     def __init__(self, url: str, username: str, password: str, deadline: float):
-        parts = urlsplit(url)
         self.deadline = deadline
         self.answer = None
-        self._https = parts.scheme == "https"
-        self._host, self._port = parts.hostname, parts.port
-        self._path = parts.path or "/"
-        credentials = f"{username}:{password}".encode()
-        self._authorization = "Basic " + base64.b64encode(credentials).decode()
+        self._url = url
+        self._auth = (username, password)
         self._lock = threading.Lock()
-        self._connection = None
+        self._sockets = []
         self._cancelled = False
+
+    def register(self, sock) -> None:
+        with self._lock:
+            self._sockets.append(sock)
+            cancelled = self._cancelled
+        if cancelled:  # connected after the deadline
+            self._shut(sock)
 
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
-            connection = self._connection
-        sock = getattr(connection, "sock", None)
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass  # already closed
+            sockets = list(self._sockets)
+        for sock in sockets:
+            self._shut(sock)
+
+    @staticmethod
+    def _shut(sock) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # already closed
 
     def run(self) -> None:
         try:
@@ -89,39 +98,63 @@ class _ReadyProbe:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             return False
-        kind = (
-            http.client.HTTPSConnection if self._https else http.client.HTTPConnection
-        )
-        connection = kind(self._host, self._port, timeout=remaining)
-        with self._lock:
-            if self._cancelled:
-                return False
-            self._connection = connection
-        try:
-            connection.connect()
-            with self._lock:
-                if self._cancelled:  # while connecting: no socket to shut then
-                    return False
-            connection.request(
-                "POST",
-                self._path,
-                body=urlencode({"query": "ASK {}"}),
+        with requests.Session() as session:
+            adapter = _RegisteringAdapter(self.register)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            with session.post(
+                self._url,
+                data={"query": "ASK {}"},
                 headers={
                     "Accept": "application/sparql-results+json",
                     "Content-Type": "application/x-www-form-urlencoded",
-                    "Authorization": self._authorization,
                 },
-            )
-            response = connection.getresponse()
-            if response.status != 200:
-                return False
-            body = response.read(READY_MAX_BODY + 1)
-            if len(body) > READY_MAX_BODY or time.monotonic() > self.deadline:
-                return False
-            answer = json.loads(body)
-            return isinstance(answer, dict) and answer.get("boolean") is True
-        finally:
-            connection.close()
+                timeout=remaining,
+                auth=self._auth,
+                stream=True,
+                allow_redirects=False,
+            ) as response:
+                if response.status_code != 200:
+                    return False
+                body = bytearray()
+                for chunk in response.iter_content(1024):
+                    body += chunk
+                    if len(body) > READY_MAX_BODY:
+                        return False
+        if time.monotonic() > self.deadline:
+            return False
+        answer = json.loads(bytes(body))
+        return isinstance(answer, dict) and answer.get("boolean") is True
+
+
+class _RegisteringAdapter(HTTPAdapter):
+    """An adapter (no retries) that passes the socket of every connection
+    its pools open to ``register`` (for ``_ReadyProbe.cancel``)."""
+
+    def __init__(self, register):
+        super().__init__(max_retries=0)
+        self._register = register
+
+    def get_connection_with_tls_context(self, *args, **kwargs):
+        pool = super().get_connection_with_tls_context(*args, **kwargs)
+        if not getattr(pool, "_registers_sockets", False):
+            new_conn = pool._new_conn
+            register = self._register
+
+            def registering_conn():
+                conn = new_conn()
+                connect = conn.connect
+
+                def connect_and_register():
+                    connect()
+                    register(conn.sock)
+
+                conn.connect = connect_and_register
+                return conn
+
+            pool._new_conn = registering_conn
+            pool._registers_sockets = True
+        return pool
 
 
 class GraphDBPersistenceService(SemanticKGPersistenceService):
