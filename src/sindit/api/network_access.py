@@ -23,10 +23,11 @@ TRUSTED_PROXIES = "TRUSTED_PROXIES"
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Lower-case labels of letters, digits, underscores and inner hyphens (a
-# non-ASCII name in its punycode form, as browsers send it); also matches an
-# IPv4 address.
+# non-ASCII name in its punycode form, as browsers send it), with an optional
+# final dot (kept: browsers send it, so it is another origin); also matches
+# an IPv4 address.
 _LABEL = r"[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?"
-_DNS_NAME = re.compile(rf"{_LABEL}(?:\.{_LABEL})*")
+_DNS_NAME = re.compile(rf"{_LABEL}(?:\.{_LABEL})*\.?")
 
 
 class InvalidNetworkSetting(ValueError):

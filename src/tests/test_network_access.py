@@ -177,6 +177,8 @@ def test_origins_are_read_from_the_environment(monkeypatch):
         (f"{LISTED},{LISTED}/", [LISTED]),
         ("https://[2001:0DB8:0:0::1]", ["https://[2001:db8::1]"]),
         ("https://xn--bcher-kva.example", ["https://xn--bcher-kva.example"]),
+        # The final dot is kept: browsers send it, and it is another origin.
+        (f"{LISTED}., {LISTED}", [f"{LISTED}.", LISTED]),
     ],
 )
 def test_allowed_origins_are_written_as_a_browser_sends_them(value, origins):
@@ -201,7 +203,7 @@ def test_allowed_origins_are_written_as_a_browser_sends_them(value, origins):
         "https://[fe80::1%25eth0]",
         "https://[::1",
         "https://bücher.example",
-        "https://frontend.example.",
+        "https://frontend..example",
     ],
 )
 def test_an_entry_that_is_not_an_origin_stops_the_start(entry):
