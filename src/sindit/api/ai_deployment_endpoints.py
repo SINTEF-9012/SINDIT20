@@ -24,6 +24,7 @@ from sindit.api.authentication_endpoints import (
 )
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
+from sindit.util.outbound import check_configured
 
 # Depth 2 is enough to load the nested ModelInput / ModelOutput helpers
 # in a single request; the model no longer has deeper nesting.
@@ -50,6 +51,8 @@ def create_ai_deployment(
     use the `POST /kg/node` update endpoint instead.
     """
     try:
+        # An endpoint the outbound policy refuses: 422, nothing saved (BE-69).
+        check_configured(node.endpointUrl, url=True)
         result = workspace.kg.save_node(node)
         if result:
             # (Re)start the runtime invoker whenever the deployment is saved,

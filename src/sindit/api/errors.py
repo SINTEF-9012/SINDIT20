@@ -14,6 +14,7 @@ Exception (or its cause)           Status  Detail
 ``EDCAssetOwnedElsewhere``         409     ``OWNED_ELSEWHERE``
 ``InvalidNode``                    422     the fields that are not valid
 ``InvalidSparqlValue``             422     ``INVALID_VALUE``
+``DestinationRefused``             422     ``DESTINATION_REFUSED``
 ``NodeNotFound``                   404     ``NOT_FOUND``
 ``UnknownNodeClass``               404     ``NOT_FOUND``
 ``GraphDBTimeoutError``            504     ``KG_TIMEOUT``
@@ -46,10 +47,15 @@ from sindit.dataspace.edc_client import (
 )
 from sindit.knowledge_graph.kg_connector import InvalidNode, NodeExists, NodeNotFound
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
+from sindit.util.outbound import DestinationRefused
 from sindit.util.log import error_causes, error_frames, error_summary, logger
 
 NOT_FOUND = "Not found"
 INVALID_VALUE = "Invalid URI or value"
+DESTINATION_REFUSED = (
+    "The destination is not allowed: only public addresses, or those the"
+    " server allows (OUTBOUND_ALLOWED_NETWORKS); http or https for URLs"
+)
 KG_TIMEOUT = "The knowledge graph did not answer in time"
 KG_UNAVAILABLE = "The knowledge graph is not available"
 OWNED_ELSEWHERE = "Published by another dataspace or workspace"
@@ -64,6 +70,7 @@ _MAPPED = (
     (EDCAssetOwnedElsewhere, 409, OWNED_ELSEWHERE, logging.WARNING),
     (InvalidNode, 422, None, logging.INFO),
     (InvalidSparqlValue, 422, INVALID_VALUE, logging.INFO),
+    (DestinationRefused, 422, DESTINATION_REFUSED, logging.INFO),
     (NodeNotFound, 404, NOT_FOUND, logging.INFO),
     (UnknownNodeClass, 404, NOT_FOUND, logging.INFO),
     (GraphDBTimeoutError, 504, KG_TIMEOUT, logging.ERROR),

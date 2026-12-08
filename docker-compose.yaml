@@ -32,6 +32,13 @@ services:
       # TRUSTED_PROXIES to its address as seen inside this container.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      # Destinations of connections, AI deployments and dataspaces besides
+      # public addresses: comma-separated IP addresses, CIDR networks and host
+      # names, from the shell or `.env` (see README, "Outbound destinations").
+      # Empty: public addresses only. For services on this Compose network, their
+      # service names; for one on the Docker host, host.docker.internal. Never
+      # graphdb.
+      OUTBOUND_ALLOWED_NETWORKS: ${OUTBOUND_ALLOWED_NETWORKS:-}
     extra_hosts:
       # Lets the backend reach a Keycloak published on the Docker host
       # (KEYCLOAK_SERVER_URL in docker_environment_backend.env).

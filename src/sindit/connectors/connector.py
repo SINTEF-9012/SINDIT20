@@ -126,6 +126,13 @@ class Connector:
         """
         pass
 
+    def check_destination(self) -> None:
+        """Raise ``DestinationRefused`` (``sindit.util.outbound``) if the
+        connector's destination is not allowed. Called before the runtime is
+        built and in ``start``; a connector type that connects to a
+        configured host must override it, and connect through the checked
+        addresses where its client allows it (BE-69)."""
+
     def update_connection_status(self, is_connected: bool) -> None:
         """
         Update the connection status of the connector in the knowledge graph:

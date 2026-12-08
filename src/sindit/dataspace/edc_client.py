@@ -18,6 +18,7 @@ import requests
 
 from sindit.util.client_api import ClientAPI
 from sindit.util.log import LogSafe, log_error, logger, redact_url
+from sindit.util.outbound import check_url, checked_requests
 
 
 def _status(response: requests.Response) -> str:
@@ -68,10 +69,13 @@ class EDCManagementClient:
         if not endpoint:
             raise ValueError("EDC management endpoint must be provided")
         self.endpoint = endpoint.rstrip("/")
+        # Only an allowed destination, checked again at every connection and
+        # redirect (BE-69).
+        check_url(self.endpoint)
         self.auth_type = (auth_type or "").lower() or None
         self.__auth_key = auth_key
         self.timeout = timeout
-        self._client = ClientAPI(self.endpoint)
+        self._client = ClientAPI(self.endpoint, http=checked_requests)
 
     # ------------------------------------------------------------------ utils
 

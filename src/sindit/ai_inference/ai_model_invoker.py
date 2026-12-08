@@ -46,6 +46,7 @@ import requests
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.util import outbound
 from sindit.util.log import log_error, logger, redact_url
 
 # Polls of one deployment's properties that run at the same time: a slow
@@ -258,7 +259,10 @@ class AIModelInvoker(Connector):
         ValueError
             When the deployment node has no ``endpointUrl``.
         requests.HTTPError
-            When the model server returns a non-2xx status.
+            When the model server returns a non-2xx status (a redirect is
+            not followed, BE-69).
+        DestinationRefused
+            When the endpoint is not an allowed http(s) destination.
         """
         endpoint_url = str(getattr(self.deployment_node, "endpointUrl", "") or "")
         if not endpoint_url:
@@ -278,14 +282,27 @@ class AIModelInvoker(Connector):
 
         # Without a query: it can hold the endpoint's key (BE-31).
         logger.debug("AIModelInvoker %s: POST %s", self.uri, redact_url(endpoint_url))
-        response = requests.post(
+        # Only to an allowed address, checked when connecting; a redirect is
+        # not followed: it could lead anywhere, and the answer is stored and
+        # returned to the user (BE-69).
+        response = outbound.checked_requests.post(
             endpoint_url,
             headers=headers,
             data=json.dumps(payload),
             timeout=30,
+            allow_redirects=False,
         )
         response.raise_for_status()
+        if 300 <= response.status_code < 400:
+            raise requests.HTTPError(
+                f"Model endpoint answered HTTP {response.status_code};"
+                " redirects are not followed",
+                response=response,
+            )
         return response.json()
+
+    def check_destination(self) -> None:
+        outbound.check_url(getattr(self.deployment_node, "endpointUrl", None))
 
     @staticmethod
     def _build_payload(endpoint_type: str, input_data: dict) -> dict:

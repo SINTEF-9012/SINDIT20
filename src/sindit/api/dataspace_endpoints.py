@@ -39,6 +39,7 @@ from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeExists, NodeNotFound
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
 from sindit.util.log import log_error, logger
+from sindit.util.outbound import check_configured
 
 # Depth at which the callback serves a published node (the node and its direct
 # triples). Fixed: a ``depth`` query parameter is ignored (BE-05).
@@ -228,6 +229,12 @@ def create_dataspace_management(
     ``isActive`` is updated to reflect whether the EDC Management API is
     reachable.
     """
+    try:
+        # An EDC endpoint the outbound policy refuses: 422, nothing saved
+        # (BE-69).
+        check_configured(payload.endpoint, url=True)
+    except Exception as e:
+        raise api_error(e, "creating dataspace management node")
     if not overwrite:
         # Before the workspace's dataspaces are loaded: a refused request
         # starts or syncs none of them (X-01).

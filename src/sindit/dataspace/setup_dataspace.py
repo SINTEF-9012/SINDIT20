@@ -25,6 +25,7 @@ from sindit.initialize_vault import (
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import log_error, logger
+from sindit.util.outbound import DestinationRefused, check_url
 
 # Active dataspace connectors keyed by ``"<workspace_uri>::<node_uri>"``.
 # The composite key is required because different users / workspaces may create
@@ -40,6 +41,13 @@ _initialized_workspaces: set[str] = set()
 # Registry keys of connectors whose EDC was not reached, or whose initial sync
 # failed, when they were started: loading tries them again (BE-21).
 _incomplete: set[str] = set()
+
+# Registry keys of dataspaces whose EDC endpoint the outbound policy refused
+# (BE-69): they do not run and count as settled, so neither the startup
+# retries nor the requests' loading try them again (a save or a workspace
+# switch does); a callback that names no workspace is not resolved for
+# their URI (``_ownership_unknown``).
+_refused: set[str] = set()
 
 # Workspaces whose dataspace list could not be read the last time, and per
 # workspace the dataspaces that were listed or saved but do not run: for
@@ -84,9 +92,13 @@ def dataspace_ownership_unknown(dataspace_uri: str) -> bool:
 
 
 def _ownership_unknown(dataspace_uri: str) -> bool:
-    """:func:`dataspace_ownership_unknown`; call with ``_lock`` held."""
-    return bool(_unlisted_workspaces) or any(
-        dataspace_uri in uris for uris in _not_started.values()
+    """:func:`dataspace_ownership_unknown`; call with ``_lock`` held. A
+    dataspace refused by the outbound policy does not run either, though it
+    is not tried again (BE-69)."""
+    return (
+        bool(_unlisted_workspaces)
+        or any(dataspace_uri in uris for uris in _not_started.values())
+        or any(key.endswith(f"::{dataspace_uri}") for key in _refused)
     )
 
 
@@ -109,6 +121,7 @@ def forget_dataspace(workspace_uri: str, node_uri: str) -> None:
     with _lock:
         _not_started.get(workspace_uri, set()).discard(str(node_uri))
         _incomplete.discard(_connector_key(workspace_uri, str(node_uri)))
+        _refused.discard(_connector_key(workspace_uri, str(node_uri)))
 
 
 def reconcile_dataspace(workspace_uri: str, node_uri: str) -> None:
@@ -136,11 +149,12 @@ def _settled(workspace_uri: str) -> bool:
 
 
 def _record_started(workspace_uri: str, node_uri: str, gone: bool = False) -> None:
-    """Record whether the dataspace runs (or is ``gone``) after a start."""
+    """Record whether the dataspace runs (or is ``gone``, or refused by the
+    outbound policy) after a start."""
     key = _connector_key(workspace_uri, node_uri)
     with _lock:
         uris = _not_started.setdefault(workspace_uri, set())
-        if gone or key in dataspace_connectors:
+        if gone or key in dataspace_connectors or key in _refused:
             uris.discard(node_uri)
         else:
             uris.add(node_uri)
@@ -175,6 +189,9 @@ def _build_connector_from_node(
     so the same SINDIT instance can talk to multiple dataspaces with
     different EDC endpoints, service users and SINDIT base URLs.
 
+    An EDC endpoint the outbound policy refuses raises
+    ``DestinationRefused``.
+
     Key paths are resolved in the vault of ``username`` (the node's owner)
     only, never in the global vault (BE-06). A key path that is set but not
     in that vault builds nothing (``None``), so the EDC is not contacted
@@ -189,6 +206,9 @@ def _build_connector_from_node(
     require_vault_owner(username)
     if node is None or not getattr(node, "endpoint", None):
         return None
+    # An EDC endpoint the outbound policy refuses: ``DestinationRefused``,
+    # before the vault is read (BE-69).
+    check_url(str(node.endpoint))
 
     sindit_api_base_url = (
         str(node.sinditApiBaseUrl) if getattr(node, "sinditApiBaseUrl", None) else None
@@ -315,7 +335,20 @@ def _update_dataspace_locked(
     # ``isActive`` is system-maintained (set by ``start``/``stop`` and
     # health-check), so we always build & start the connector here. The
     # actual reachability of the EDC determines the persisted status.
-    connector = _build_connector_from_node(node, username, kg_connector)
+    with _lock:
+        if key in _refused:
+            # Not running until this attempt ends: callbacks naming no
+            # workspace stay closed for its URI meanwhile (BE-21).
+            _not_started.setdefault(key.split("::", 1)[0], set()).add(node_uri)
+            _refused.discard(key)
+    try:
+        connector = _build_connector_from_node(node, username, kg_connector)
+    except DestinationRefused as e:
+        # Settled: not retried by the startup or the requests' loading.
+        log_error("Dataspace %s not started", e, node_uri)
+        with _lock:
+            _refused.add(key)
+        connector = None
     if connector is None:
         # Nothing runs for this dataspace now (the one it replaced was
         # stopped above without a status update): record it as inactive.
@@ -324,6 +357,13 @@ def _update_dataspace_locked(
 
     try:
         connector.start()
+    except DestinationRefused as e:
+        # Its EDC redirected to a refused destination: settled, as above.
+        log_error("Dataspace %s not started", e, node_uri)
+        with _lock:
+            _refused.add(key)
+        _mark_inactive(node_uri, kg_connector)
+        return None
     except Exception as e:  # noqa: BLE001
         log_error("Failed to start dataspace connector %s", e, key)
         return None
@@ -656,7 +696,7 @@ def _start_dataspace(
 ) -> bool:
     """Start one dataspace from its node as stored now, under its lock: a
     dataspace deleted since it was listed is not started. True if it runs
-    (or is gone)."""
+    (or is gone, or its EDC endpoint is refused: BE-69)."""
     current_graph = kg_connector.get_graph_uri()
     with dataspace_lock(current_graph, node_uri):
         started = False
@@ -689,12 +729,17 @@ def _start_dataspace_locked(
     with _lock:
         existing = dataspace_connectors.get(key)
         incomplete = key in _incomplete
+        refused = key in _refused
+    if refused and not replace:
+        return True  # settled until it is saved again (BE-69)
     if existing is None or replace:
         connector = update_dataspace_node(
             node, replace=replace, username=username, kg_connector=kg_connector
         )
         with _lock:
-            return connector is not None and key not in _incomplete
+            return (connector is not None and key not in _incomplete) or (
+                key in _refused
+            )
     if not incomplete:
         return True
     # Running, but its EDC was not reached or its sync failed: again.

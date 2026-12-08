@@ -4,6 +4,7 @@ import threading
 from influxdb_client import InfluxDBClient
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.util import outbound
 from sindit.util.log import log_error, logger, redact_url
 
 from sindit.connectors.connector_factory import ObjectBuilder
@@ -31,6 +32,14 @@ def _flux_any_equal(column: str, values) -> str:
     key = flux_string(column)
     tests = " or ".join(f"r[{key}] == {flux_string(v)}" for v in values)
     return f"    |> filter(fn: (r) => {tests})\n"
+
+
+def _guard_connections(client) -> None:
+    """Make ``client`` connect only to allowed addresses of its host
+    (BE-69): its HTTP connections are urllib3's."""
+    api_client = getattr(client, "api_client", None)
+    if api_client is not None:
+        outbound.guard_pool_manager(api_client.rest_client.pool_manager)
 
 
 class InfluxDBConnector(Connector):
@@ -162,6 +171,7 @@ class InfluxDBConnector(Connector):
         if thread is not None and thread.is_alive() and not self._stop_event.is_set():
             # Running: a second polling thread would outlive ``stop``.
             return
+        self.check_destination()
         if self.__token is not None:
             client = InfluxDBClient(
                 url=f"{self.host}:{self.port}",
@@ -169,6 +179,7 @@ class InfluxDBConnector(Connector):
                 org=self.org,
                 **kwargs,
             )
+            _guard_connections(client)
             self.client = client
         else:
             raise ValueError("Token is required to connect to InfluxDB")
@@ -192,6 +203,9 @@ class InfluxDBConnector(Connector):
         else:
             self.update_connection_status(False)
             raise ConnectionError("Failed to connect to InfluxDB")
+
+    def check_destination(self) -> None:
+        outbound.check_url(f"{self.host}:{self.port}")
 
     def _check_if_bucket_name_is_set(self, bucket: str = None) -> bool:
         """Check if bucket name is set.

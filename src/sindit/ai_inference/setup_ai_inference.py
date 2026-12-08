@@ -44,6 +44,7 @@ from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import log_error, logger
+from sindit.util.outbound import DestinationRefused
 
 # ---------------------------------------------------------------------------
 # Runtime registries
@@ -58,6 +59,9 @@ ai_inference_properties: dict[tuple[str, str], AIInferencePropertyInvoker] = {}
 # built yet): (workspace, property URI) -> deployment URI. They are attached
 # when that deployment's invoker is built in that workspace.
 _orphaned_properties: dict[tuple[str, str], str] = {}
+# Deployments whose last build was refused by the outbound policy (BE-69):
+# an on-demand call names that reason (422). Cleared by every teardown.
+_refused_deployments: set[tuple[str, str]] = set()
 
 _pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="ai_inf_init")
 # The requests that change a deployment's invoker (saves, refreshes,
@@ -178,6 +182,7 @@ def _tear_down_deployment(key: tuple[str, str], keep_properties: bool) -> list:
     again (as new invokers) when the deployment's invoker is built in that
     workspace (decision 21, B2.2; BE-39); otherwise they are forgotten.
     Returns what to detach after the lock is released."""
+    _refused_deployments.discard(key)
     old = ai_model_invokers.pop(key, None)
     if old is None:
         return []
@@ -308,6 +313,21 @@ def _update_deployment_invoker_locked(
         uri=node_uri,
         kg_connector=kg,
     )
+    # An endpoint the outbound policy refuses gets no invoker either, as a
+    # missing key (BE-69).
+    try:
+        invoker.check_destination()
+    except DestinationRefused as exc:
+        log_error(
+            "update_deployment_invoker: no invoker for %s",
+            exc,
+            node_uri,
+            level=logging.WARNING,
+        )
+        unhooked += _tear_down_deployment(key, keep_properties=True)
+        _refused_deployments.add(key)
+        _set_inactive(node_uri, kg)
+        return None
 
     # The old invoker stops; its property invokers are rebuilt for the new
     # one below (a late answer of the old endpoint is not stored).
@@ -526,6 +546,18 @@ def _attached_to_named(prop_invoker, deployment_uri, kg) -> bool:
     return named is not None and prop_invoker.connector is named
 
 
+def _raise_if_refused(deployment_uri, kg: SINDITKGConnector) -> None:
+    """``InferenceFailed`` (422, as for a refusal during a call) if the
+    deployment has no invoker because the outbound policy refused its
+    endpoint when it was last built (BE-69)."""
+    if not deployment_uri:
+        return
+    with _registry_lock:
+        refused = registry_key(kg, deployment_uri) in _refused_deployments
+    if refused:
+        raise InferenceFailed("The model endpoint is not an allowed destination", 422)
+
+
 def invoke_and_update(
     property_uri: str,
     username: str | None = None,
@@ -554,7 +586,9 @@ def invoke_and_update(
     prop_invoker = update_inference_property_node(
         node, replace=False, username=username, kg_connector=kg
     )
+    deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
     if prop_invoker is None:
+        _raise_if_refused(deployment_uri, kg)
         raise InferenceFailed(
             f"Could not create a property invoker for {property_uri}. "
             "Ensure the referenced AIModelDeployment has an endpointUrl.",
@@ -564,12 +598,12 @@ def invoke_and_update(
     # The deployment invoker of this workspace that the property names now:
     # a property invoker still attached to another one is rebuilt first, so
     # the inputs never go to a model the property no longer uses.
-    deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
     if not _attached_to_named(prop_invoker, deployment_uri, kg):
         prop_invoker = update_inference_property_node(
             node, replace=True, username=username, kg_connector=kg
         )
     if prop_invoker is None or not _attached_to_named(prop_invoker, deployment_uri, kg):
+        _raise_if_refused(deployment_uri, kg)
         raise InferenceFailed(
             f"No active AIModelInvoker for deployment {deployment_uri}", 400
         )

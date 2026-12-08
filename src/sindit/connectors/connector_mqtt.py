@@ -1,5 +1,7 @@
+import functools
 import itertools
 import logging
+import socket
 import threading
 from concurrent.futures import Future, InvalidStateError
 
@@ -12,6 +14,29 @@ from sindit.util.datetime_util import (
     get_current_local_time,
 )
 from sindit.connectors.connector_factory import connector_factory
+from sindit.util import outbound
+
+
+class _CheckedConnect:
+    """For a paho client: connect (and reconnect) only to an allowed address
+    of the broker's host, without looking it up again, and directly: never
+    through a proxy (paho's ``mqtt_proxy`` from the environment), which
+    would resolve the host itself (BE-69)."""
+
+    def _create_socket_connection(self) -> socket.socket:
+        source = (self._bind_address, self._bind_port)
+
+        def connect(address, port):
+            return socket.create_connection(
+                (address, port), timeout=self._connect_timeout, source_address=source
+            )
+
+        return outbound.open_connection(self._host, self._port, connect)
+
+
+@functools.cache
+def _checked_client_class(client_class):
+    return type(f"Checked{client_class.__name__}", (_CheckedConnect, client_class), {})
 
 
 class MQTTConnector(Connector):
@@ -66,7 +91,9 @@ class MQTTConnector(Connector):
         self.timeout = timeout
         self.__username = username
         self.__password = password
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.client = _checked_client_class(mqtt.Client)(
+            mqtt.CallbackAPIVersion.VERSION2
+        )
         self.client.on_connect = self._on_connect
         self.client.on_message = self._on_message
         self.client.on_disconnect = self._on_disconnect
@@ -96,6 +123,7 @@ class MQTTConnector(Connector):
         self.handshake = Future()
         self._stopping.clear()
         try:
+            self.check_destination()
             if self.__username and self.__password:
                 # set user and pwd if provided
                 self.client.username_pw_set(self.__username, self.__password)
@@ -105,6 +133,9 @@ class MQTTConnector(Connector):
         except BaseException:
             self._end_handshake()
             raise
+
+    def check_destination(self) -> None:
+        outbound.check_host(self.host, self.port)
 
     def _run_loop(self):
         """Run paho's network loop until ``stop``. paho ends the loop when a

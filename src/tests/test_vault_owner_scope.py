@@ -63,6 +63,9 @@ class Recorder:
     def cleanup(self):
         pass
 
+    def check_destination(self):
+        pass
+
     def attach(self, observer):
         self._observers[observer.uri] = observer
         observer.connector = self

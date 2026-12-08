@@ -33,6 +33,7 @@ from sindit.connectors.connector import Connector, Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
 from sindit.util.log import log_error, logger
+from sindit.util.outbound import DestinationRefused
 
 # Poll interval in seconds of a property without a valid ``updateInterval``.
 DEFAULT_UPDATE_INTERVAL = 60
@@ -330,6 +331,10 @@ class AIInferencePropertyInvoker(Property):
         except Exception as exc:
             # The text of an HTTP error quotes the endpoint URL (BE-31).
             log_error("AIInferencePropertyInvoker %s: invoke failed", exc, self.uri)
+            if isinstance(exc, DestinationRefused):
+                raise InferenceFailed(
+                    "The model endpoint is not an allowed destination", 422
+                ) from None
             if isinstance(
                 exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
             ):
