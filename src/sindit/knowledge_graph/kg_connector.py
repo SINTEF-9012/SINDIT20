@@ -68,9 +68,13 @@ get_class_uri_by_uri_query_file = "knowledge_graph/queries/get_class_uri_by_uri.
 node_has_triples_query_file = "knowledge_graph/queries/node_has_triples.sparql"
 get_referrers_query_file = "knowledge_graph/queries/get_referrers.sparql"
 get_members_query_file = "knowledge_graph/queries/get_members.sparql"
-delete_orphan_collections_query_file = (
-    "knowledge_graph/queries/delete_orphan_collections.sparql"
+mark_inline_collections_query_file = (
+    "knowledge_graph/queries/mark_inline_collections.sparql"
 )
+delete_marked_collections_query_file = (
+    "knowledge_graph/queries/delete_marked_collections.sparql"
+)
+unmark_collections_query_file = "knowledge_graph/queries/unmark_collections.sparql"
 get_inline_collection_links_query_file = (
     "knowledge_graph/queries/get_inline_collection_links.sparql"
 )
@@ -748,11 +752,18 @@ class SINDITKGConnector:
 
     def delete_node(self, node_uri: str, inline_levels: int = 0) -> bool:
         """Delete a node from the knowledge graph; with ``inline_levels``, in
-        the same update, the inline (blank-node) property collections nothing
-        refers to any more, that many levels deep (BE-72)."""
-        query = self._query(delete_node_query_file, node_uri=sparql_iri(node_uri))
-        orphans = self._query(delete_orphan_collections_query_file)
-        query = " ;\n".join([query] + [orphans] * inline_levels)
+        the same update, the inline (blank-node) property collections it
+        refers to, and those they list, that many levels deep, once nothing
+        refers to them any more (BE-72)."""
+        node = sparql_iri(node_uri)
+        query = self._query(delete_node_query_file, node_uri=node)
+        if inline_levels > 0:
+            query = " ;\n".join(
+                [self._query(mark_inline_collections_query_file, node_uri=node)]
+                + [query]
+                + [self._query(delete_marked_collections_query_file)] * inline_levels
+                + [self._query(unmark_collections_query_file)]
+            )
         # A failure raises, never adding GraphDB's bytes body to a text
         # (that raised TypeError before, BE-32).
         return self._update(query)
@@ -842,9 +853,9 @@ class SINDITKGConnector:
 
         In delete order, each property before the nodes that list it, so a
         delete that stops part-way leaves the rest listed by a node still
-        stored, for a retry; with the number of inline collections that go
-        with them (they go once nothing refers to them, see
-        :meth:`delete_node`)."""
+        stored, for a retry; with the deepest nesting of the inline
+        collections that go with them (they go once nothing refers to them,
+        see :meth:`delete_node`)."""
         links = self.inline_collection_links()
         into: dict[str, set[str]] = {}  # the inline collections' links
         listed: dict[tuple[str, str], list[str]] = {}
@@ -856,16 +867,18 @@ class SINDITKGConnector:
             """What ``owner`` lists: named nodes and inline collections."""
             if isinstance(owner, str):  # an inline collection
                 return listed.get((owner, str(GRAPH_MODEL.collectionProperties)), [])
-            predicate = (
-                GRAPH_MODEL.assetProperties
-                if isinstance(owner, AbstractAsset)
-                else GRAPH_MODEL.collectionProperties
-            )
+            if isinstance(owner, AbstractAsset):
+                predicate = GRAPH_MODEL.assetProperties
+            elif isinstance(owner, PropertyCollection):
+                predicate = GRAPH_MODEL.collectionProperties
+            else:
+                return []
             inline = listed.get((str(owner.uri), str(predicate)), [])
             return self.members(owner) + [o for o in inline if o.startswith("_:")]
 
         deleting = {str(node.uri)}
-        found, inline_found = [], 0
+        found = []
+        depth: dict[str, int] = {}  # of each inline collection under a node
         pending = members(node)
         referrers = {}
         mapping_users = None
@@ -881,7 +894,10 @@ class SINDITKGConnector:
                         continue  # another node refers to it, for now
                     pending.remove(uri)
                     deleting.add(uri)
-                    inline_found += 1
+                    depth[uri] = 1 + max(
+                        (depth.get(owner, 0) for owner in into.get(uri, ())),
+                        default=0,
+                    )
                     pending.extend(members(uri))
                     changed = True
                     continue
@@ -910,7 +926,7 @@ class SINDITKGConnector:
                 found.append(prop)
                 pending.extend(members(prop))
                 changed = True
-        return list(reversed(found)), inline_found
+        return list(reversed(found)), max(depth.values(), default=0)
 
     def update_node(
         self,

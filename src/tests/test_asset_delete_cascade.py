@@ -553,3 +553,40 @@ def test_an_inline_collection_of_two_deleted_nodes_goes_with_them(cascade):
         assert not _stored(env, "alice", uri), uri
     assert (inline, None, None) not in graph
     assert _running(env, "alice", MEMBER) is None
+
+
+def test_an_unrelated_orphaned_inline_collection_is_left_alone(cascade):
+    """Only the inline collections the delete reaches go: one nothing has
+    referred to since before is unchanged, and no mark is left behind."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(graph, ASSET, MEMBER)
+    orphan = BNode()
+    graph.add((orphan, RDF.type, GRAPH_MODEL.PropertyCollection))
+    graph.add((orphan, GRAPH_MODEL.collectionProperties, URIRef(SHARED)))
+    before = set(graph.triples((orphan, None, None)))
+
+    _delete(env, "alice", ASSET)
+
+    assert (inline, None, None) not in graph
+    assert not _stored(env, "alice", MEMBER)
+    assert set(graph.triples((orphan, None, None))) == before
+    assert (None, GRAPH_MODEL.pendingInlineDelete, None) not in graph
+
+
+def test_an_inline_collection_under_a_plain_property_is_not_followed(cascade):
+    """A ``collectionProperties`` link from a property that is no collection
+    to an inline collection (imported data) makes nothing its own."""
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    _inline_collection(graph, OWN, MEMBER, predicate=GRAPH_MODEL.collectionProperties)
+
+    _delete(env, "alice", ASSET)
+
+    assert not _stored(env, "alice", OWN)
+    assert _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is not None

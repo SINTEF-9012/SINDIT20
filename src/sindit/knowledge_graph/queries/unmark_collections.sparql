@@ -1,0 +1,14 @@
+# Remove the marks mark_inline_collections.sparql set and the delete left:
+# collections something still refers to (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+DELETE {
+  GRAPH [graph_uri] {
+    ?inline sindit:pendingInlineDelete ?mark .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    ?inline sindit:pendingInlineDelete ?mark .
+  }
+}
