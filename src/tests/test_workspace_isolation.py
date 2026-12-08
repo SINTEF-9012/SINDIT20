@@ -3858,6 +3858,24 @@ def test_a_stored_uri_is_matched_before_a_name(two_workspaces, registry):
     assert _label(api, "alice", "plant-Hall") == "plant-hall node"
 
 
+def test_a_stored_uri_with_percent_escapes_is_matched_as_sent(two_workspaces, registry):
+    """``GET /ws/list`` gives a stored URI as stored: one with an escape
+    (``Line%2F1``) selects that workspace, not the one its decoded text
+    names (``Line/1``)."""
+    api = two_workspaces
+    registry("Line-2F1", "plant/Line%2F1")
+    registry("Line-1", "plant/Line/1")
+    api.kg.for_graph("plant/Line%2F1").save_node(
+        AbstractAsset(uri=NODE, label="escaped node")
+    )
+    api.kg.for_graph("plant/Line/1").save_node(
+        AbstractAsset(uri=NODE, label="decoded node")
+    )
+
+    assert _label(api, "alice", "plant/Line%2F1") == "escaped node"
+    assert _label(api, "alice", "plant/Line/1") == "decoded node"
+
+
 def test_a_workspace_name_outside_latin_1_is_sent_percent_encoded(fresh, registry):
     """Browsers send only Latin-1 in headers: a name /ws/switch accepts with
     other characters is sent as percent-encoded UTF-8 (encodeURIComponent),

@@ -85,9 +85,9 @@ def header_value(value: str) -> str | None:
     it has a ``%``, its percent-decoded UTF-8 text (browsers can put only
     Latin-1 in a header, so other characters are sent as
     ``encodeURIComponent`` gives them). Workspace names and the URIs SINDIT
-    makes never contain ``%``, so a value with one is always decoded, before
-    anything else is done with it. None for an empty value or one that does
-    not decode."""
+    makes never contain ``%``, so a name is looked up only decoded (a
+    stored URI is also matched as sent). None for an empty value or one that
+    does not decode."""
     if "%" in value:
         try:
             value = unquote(value, errors="strict")
@@ -351,21 +351,22 @@ class WorkspaceService:
         graph it selects (matched whole, never by its local part, so another
         account's URI never selects one of the user's), or else a workspace
         name, read as ``POST /ws/switch`` reads it (:func:`workspace_key`).
-        A value with a ``%`` is percent-decoded first
-        (:func:`header_value`). Creates nothing and leaves the current
+        URIs are matched as sent, then percent-decoded; a name only
+        percent-decoded (:func:`header_value`), since names never contain
+        ``%``. Creates nothing and leaves the current
         workspace as it is (X-06, decision 12). Raises
         :class:`UsernameCollisionError` if the account is refused."""
         with self._lock:
             self._check_graph_name(user.username)
             user_workspaces = self.workspaces.get(user.username, {})
             value = header_value(workspace)
-            if value is None:
-                return None
-            for ws in user_workspaces.values():
-                uri = str(ws.get("uri", "")).strip()
-                if value in (uri, effective_graph_uri(uri)):
-                    return Workspace(**ws)
-            if not _is_uri(value):
+            # The value as sent first: a stored URI may hold percent escapes.
+            for candidate in dict.fromkeys(v for v in (workspace.strip(), value) if v):
+                for ws in user_workspaces.values():
+                    uri = str(ws.get("uri", "")).strip()
+                    if candidate in (uri, effective_graph_uri(uri)):
+                        return Workspace(**ws)
+            if value is not None and not _is_uri(value):
                 stored = user_workspaces.get(workspace_key(value))
                 if stored is not None:
                     return Workspace(**stored)
