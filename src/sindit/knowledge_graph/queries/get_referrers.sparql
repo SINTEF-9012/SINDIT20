@@ -1,0 +1,15 @@
+# The nodes of the workspace graph that refer to [node_uri] (other than itself
+# and the published lists of dataspaces), each with the source and target of
+# a relationship among them (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+SELECT DISTINCT ?referrer ?end
+WHERE {
+  GRAPH [graph_uri] {
+    ?referrer ?p [node_uri] .
+    FILTER (?referrer != [node_uri] && ?p != sindit:dataspaceAssets)
+    OPTIONAL {
+      ?referrer sindit:relationshipSource|sindit:relationshipTarget ?end .
+    }
+  }
+}

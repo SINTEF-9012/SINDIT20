@@ -24,7 +24,7 @@ from sindit.connectors.setup_connectors import (
     update_property_node,
 )
 from sindit.dataspace.setup_dataspace import (
-    dataspaces_listing_node,
+    dataspaces_listing_nodes,
     unpublish_node_from_dataspaces,
 )
 
@@ -160,40 +160,68 @@ def delete_node(
 ) -> dict:
     """
     Delete a node from the knowledge graph by its URI.
+
+    An asset or a property collection is deleted with the properties it
+    lists that no other node of the workspace refers to (another asset or
+    collection, a relationship, an AI inference property reading it); each
+    of them as if it were deleted on its own. A property another node refers
+    to stays.
     """
     try:
         node = workspace.kg.load_node_by_uri(node_uri)
-        # The caller's dataspaces that publish it (BE-14), read before the
-        # delete removes it from their lists; if that read fails, nothing is
-        # deleted.
-        publishing = (
-            dataspaces_listing_node(node_uri, kg_connector=workspace.kg)
-            if isinstance(node, (AbstractAsset, AbstractAssetProperty))
+        # Its own properties first, then the node (BE-72, decision 10): a
+        # delete that stops part-way is finished by a retry.
+        doomed = (
+            workspace.kg.properties_owned_by(node)
+            if isinstance(node, (AbstractAsset, PropertyCollection))
             else []
         )
+        doomed = [(str(p.uri), p) for p in doomed] + [(node_uri, node)]
+        # The caller's dataspaces that publish each (BE-14), read before any
+        # delete removes them from their lists; if a read fails, nothing is
+        # deleted.
+        publishing = dataspaces_listing_nodes(
+            [
+                uri
+                for uri, n in doomed
+                if isinstance(n, (AbstractAsset, AbstractAssetProperty))
+            ],
+            kg_connector=workspace.kg,
+        )
 
-        result = workspace.kg.delete_node(node_uri)
-
-        if result and node is not None:
-            # Only the runtimes of the caller's workspace (BE-12); AI invokers
-            # stop with their node (BE-39).
-            if isinstance(node, Connection):
-                remove_connection_node(node, kg_connector=workspace.kg)
-            elif isinstance(node, AIInferenceProperty):
-                remove_inference_property_node(node_uri, kg_connector=workspace.kg)
-            elif isinstance(node, AbstractAssetProperty):
-                remove_property_node(node, kg_connector=workspace.kg)
-            elif isinstance(node, AIModelDeployment):
-                remove_deployment_invoker(node_uri, kg_connector=workspace.kg)
-
-            # Best-effort unpublish through those dataspaces only.
-            unpublish_node_from_dataspaces(
-                node_uri, publishing, workspace_uri=workspace.uri
-            )
-
+        for uri, n in doomed:
+            result = _delete_one(uri, n, publishing.get(uri, []), workspace)
         return {"result": result}
     except Exception as e:
         raise api_error(e, "deleting node")
+
+
+def _delete_one(node_uri, node, publishing, workspace: RequestWorkspace) -> bool:
+    """Delete ``node``: stop what runs for it in the caller's workspace and
+    unpublish it from ``publishing`` first, so a graph delete that fails,
+    also one applied before its answer was lost, leaves nothing a retry of
+    the delete cannot finish; stop it again afterwards, also when the delete
+    fails, in case a refresh started it meanwhile."""
+    _stop_runtime(node_uri, node, workspace)
+    # Best-effort unpublish through those dataspaces only.
+    unpublish_node_from_dataspaces(node_uri, publishing, workspace_uri=workspace.uri)
+    try:
+        return workspace.kg.delete_node(node_uri)
+    finally:
+        _stop_runtime(node_uri, node, workspace)
+
+
+def _stop_runtime(node_uri, node, workspace: RequestWorkspace) -> None:
+    """Only the runtimes of the caller's workspace (BE-12); AI invokers stop
+    with their node (BE-39)."""
+    if isinstance(node, Connection):
+        remove_connection_node(node, kg_connector=workspace.kg)
+    elif isinstance(node, AIInferenceProperty):
+        remove_inference_property_node(node_uri, kg_connector=workspace.kg)
+    elif isinstance(node, AbstractAssetProperty):
+        remove_property_node(node, kg_connector=workspace.kg)
+    elif isinstance(node, AIModelDeployment):
+        remove_deployment_invoker(node_uri, kg_connector=workspace.kg)
 
 
 # SINDITKG

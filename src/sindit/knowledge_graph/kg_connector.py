@@ -1,18 +1,26 @@
+import json
 from io import StringIO
 
 import pandas as pd
 from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
     GraphDBQueryError,
 )
-from sindit.common.semantic_knowledge_graph.rdf_model import MapTo, RDFModel
+from sindit.common.semantic_knowledge_graph.rdf_model import (
+    MapTo,
+    RDFModel,
+    UnknownNodeClass,
+)
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
     SemanticKGPersistenceService,
 )
 from sindit.knowledge_graph.graph_model import (
     GRAPH_MODEL,
     KG_NS,
+    AbstractAsset,
+    AbstractAssetProperty,
     Connection,
     NodeURIClassMapping,
+    PropertyCollection,
 )
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 from sindit.knowledge_graph.dataspace_model import DataspaceURIClassMapping
@@ -58,6 +66,9 @@ get_uris_by_classes_after_query_file = (
 )
 get_class_uri_by_uri_query_file = "knowledge_graph/queries/get_class_uri_by_uri.sparql"
 node_has_triples_query_file = "knowledge_graph/queries/node_has_triples.sparql"
+get_referrers_query_file = "knowledge_graph/queries/get_referrers.sparql"
+get_members_query_file = "knowledge_graph/queries/get_members.sparql"
+get_input_mappings_query_file = "knowledge_graph/queries/get_input_mappings.sparql"
 list_named_graphs_query_file = "knowledge_graph/queries/list_named_graphs.sparql"
 search_unit_query_file = "knowledge_graph/queries/find_unit.sparql"
 get_all_units_query_file = "knowledge_graph/queries/get_all_units.sparql"
@@ -88,6 +99,18 @@ def _class_values(uri_class_mapping: dict) -> str:
     because nodes of other classes cannot be loaded and would leave a short
     page while more nodes follow (BE-60)."""
     return " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
+
+
+def _mapped_uris(mapping) -> set[str]:
+    """The property URIs an AI inference property's ``inputMapping`` (a JSON
+    object of feature names to URIs) names; none if it is not one."""
+    try:
+        parsed = json.loads(str(mapping))
+    except ValueError:
+        return set()
+    if not isinstance(parsed, dict):
+        return set()
+    return {v.strip() for v in parsed.values() if isinstance(v, str)}
 
 
 class NodeNotFound(ValueError):
@@ -734,6 +757,106 @@ class SINDITKGConnector:
             class_uris=" ".join(sparql_iri(str(c)) for c in sorted(class_uris)),
         )
         return self._update(query)
+
+    def referrers(self, uri) -> dict[str, set[str]]:
+        """The nodes of the workspace graph that refer to ``uri`` (inline,
+        blank-node, collections too), apart from itself and the dataspaces
+        that publish it, each with its ends (source and target) if it is a
+        relationship."""
+        df = self._select(get_referrers_query_file, uri)
+        found: dict[str, set[str]] = {}
+        for referrer, end in zip(df["referrer"], df["end"]):
+            ends = found.setdefault(referrer, set())
+            if end:
+                ends.add(end)
+        return found
+
+    def _select(self, query_file: str, uri, **terms) -> pd.DataFrame:
+        query = self._query(query_file, node_uri=sparql_iri(str(uri)), **terms)
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        return pd.read_csv(
+            StringIO(query_result), sep=",", dtype=str, keep_default_na=False
+        )
+
+    def members(self, node: RDFModel) -> list[str]:
+        """The named nodes an asset (``assetProperties``) or a property
+        collection (``collectionProperties``) lists; none for another node.
+        Blank nodes and literals are left out."""
+        if isinstance(node, AbstractAsset):
+            predicate = GRAPH_MODEL.assetProperties
+        elif isinstance(node, PropertyCollection):
+            predicate = GRAPH_MODEL.collectionProperties
+        else:
+            return []
+        df = self._select(
+            get_members_query_file, node.uri, predicate=sparql_iri(predicate)
+        )
+        return list(dict.fromkeys(df["child"]))
+
+    def input_mapping_users(self) -> dict[str, set[str]]:
+        """For each property URI an AI inference property of the workspace
+        reads (``inputMapping``), the URIs of those inference properties."""
+        query = self._query(get_input_mappings_query_file)
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        df = pd.read_csv(
+            StringIO(query_result), sep=",", dtype=str, keep_default_na=False
+        )
+        users: dict[str, set[str]] = {}
+        for node, mapping in zip(df["node"], df["mapping"]):
+            for uri in _mapped_uris(mapping):
+                users.setdefault(uri, set()).add(node)
+        return users
+
+    def properties_owned_by(self, node: RDFModel) -> list:
+        """The properties deleted with ``node``, an asset or a property
+        collection (BE-72, decision 10): the named properties it lists that
+        no other node refers to (by a link, a relationship or an AI inference
+        property's ``inputMapping``), and so on for the collections among
+        them. A node deleted with them does not count, nor does a
+        relationship to one of them (deleting a node deletes its
+        relationships). Inline (blank-node) collections are not followed and
+        count as references: they stay as they are. A listed node of no
+        known class is left alone.
+
+        In delete order, each property before the nodes that list it, so a
+        delete that stops part-way leaves the rest listed by a node still
+        stored, for a retry."""
+        deleting = {str(node.uri)}
+        found = []
+        pending = self.members(node)
+        referrers = {}
+        mapping_users = None
+        changed = True
+        while changed:
+            changed = False
+            for uri in list(pending):
+                if uri in deleting:
+                    pending.remove(uri)
+                    continue
+                if uri not in referrers:
+                    if mapping_users is None:
+                        mapping_users = self.input_mapping_users()
+                    referrers[uri] = self.referrers(uri)
+                    for user in mapping_users.get(uri, ()):
+                        if user != uri:
+                            referrers[uri].setdefault(user, set())
+                if any(
+                    referrer not in deleting and not ends & deleting
+                    for referrer, ends in referrers[uri].items()
+                ):
+                    continue  # another node refers to it, for now
+                pending.remove(uri)
+                try:
+                    prop = self.load_node_by_uri(uri)
+                except (NodeNotFound, UnknownNodeClass):
+                    continue  # nothing, or nothing known: left as it is
+                if not isinstance(prop, AbstractAssetProperty):
+                    continue
+                deleting.add(uri)
+                found.append(prop)
+                pending.extend(self.members(prop))
+                changed = True
+        return list(reversed(found))
 
     def update_node(
         self,

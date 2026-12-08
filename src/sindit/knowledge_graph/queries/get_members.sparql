@@ -1,0 +1,10 @@
+# The named nodes [node_uri] lists through [predicate] (an asset's
+# assetProperties, a collection's collectionProperties); no blank nodes, no
+# literals (BE-72).
+SELECT DISTINCT ?child
+WHERE {
+  GRAPH [graph_uri] {
+    [node_uri] [predicate] ?child .
+    FILTER (isIRI(?child))
+  }
+}
