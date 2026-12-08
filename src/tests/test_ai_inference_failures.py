@@ -16,12 +16,13 @@ in test_background_writes.py); the model endpoint is replaced (``invoke`` or
 tested over HTTP in test_workspace_isolation.py.
 """
 
+import threading
 import types
 from pathlib import Path
 
 import pytest
 import requests
-from rdflib import Dataset
+from rdflib import Dataset, Literal
 
 import sindit.ai_inference.ai_model_invoker as ai_model_invoker_module
 import sindit.knowledge_graph.kg_connector as kg_connector_module
@@ -113,6 +114,7 @@ def _answer(status=200, body=None):
         (lambda: _answer(500, b'{"error": "internal detail"}'), 502),
         (lambda: _answer(200, b"not json"), 502),
         (lambda: _answer(200, b'{"other": 1}'), 502),  # nothing at responseField
+        (lambda: _answer(200, b'{"predictions": [null]}'), 502),  # no value
     ],
 )
 def test_a_failed_model_call_raises_and_keeps_the_stored_value(
@@ -154,6 +156,10 @@ def test_a_failed_model_call_raises_and_keeps_the_stored_value(
     [
         ({"isEnabled": False}, 409),
         ({"inputMapping": {"x": "not a uri"}}, 422),
+        ({"inputMapping": {"x": "http://bad uri"}}, 422),
+        ({"inputMapping": {"x": "http://example.org/<x>"}}, 422),
+        ({"inputMapping": Literal('["http://example.org/x"]')}, 422),
+        ({"inputMapping": Literal("{not json")}, 422),
     ],
 )
 def test_a_step_that_calls_no_model_raises(kg, monkeypatch, fields, status):
@@ -192,6 +198,45 @@ def test_a_result_that_cannot_be_stored_raises(kg, monkeypatch):
     assert "GraphDB" not in str(raised.value)
 
 
+def test_a_write_that_matched_nothing_raises(kg, monkeypatch):
+    """The guarded write stored nothing (the data type changed meanwhile):
+    the stored value read back is not this step's, so an error, not 200
+    with the old value."""
+    node = _prediction(kg, propertyValue="old")
+    invoker = _invoker(kg)
+    monkeypatch.setattr(invoker, "invoke", lambda data: {"value": 1})
+    monkeypatch.setattr(kg, "update_node_values", lambda *args, **kwargs: True)
+    prop = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
+
+    with pytest.raises(InferenceFailed) as raised:
+        prop.update_value(invoker, node=node, raise_errors=True)
+
+    assert raised.value.status_code == 409
+
+
+def test_a_result_that_cannot_be_read_back_raises(kg, monkeypatch):
+    node = _prediction(kg, propertyValue="old")
+    invoker = _invoker(kg)
+    monkeypatch.setattr(invoker, "invoke", lambda data: {"value": 1})
+    prop = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
+    load = kg.load_node_by_uri
+    loads = []
+
+    def load_failing_on_read_back(uri, **kwargs):
+        loads.append(uri)
+        if len(loads) == 2:  # 1: the value writer, 2: the read back
+            raise RuntimeError("GraphDB is down")
+        return load(uri, **kwargs)
+
+    monkeypatch.setattr(kg, "load_node_by_uri", load_failing_on_read_back)
+
+    with pytest.raises(InferenceFailed) as raised:
+        prop.update_value(invoker, node=node, raise_errors=True)
+
+    assert raised.value.status_code == 503
+    assert "GraphDB" not in str(raised.value)
+
+
 def test_a_retired_invoker_raises_instead_of_storing(kg, monkeypatch):
     """A step of an invoker replaced meanwhile stores nothing and says so."""
     node = _prediction(kg, propertyValue="old")
@@ -207,15 +252,21 @@ def test_a_retired_invoker_raises_instead_of_storing(kg, monkeypatch):
     assert str(kg.load_node_by_uri(PREDICTION).propertyValue) == "old"
 
 
-def test_a_successful_step_stores_the_result(kg, monkeypatch):
+@pytest.mark.parametrize("prediction", [0.87, 0, False])
+def test_a_successful_step_stores_and_returns_the_result(kg, monkeypatch, prediction):
     node = _prediction(kg, propertyValue="old", responseField="predictions.0")
     invoker = _invoker(kg)
-    monkeypatch.setattr(invoker, "invoke", lambda data: {"predictions": [0.87]})
+    monkeypatch.setattr(invoker, "invoke", lambda data: {"predictions": [prediction]})
     prop = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
 
-    prop.update_value(invoker, node=node, raise_errors=True)
+    result = prop.update_value(invoker, node=node, raise_errors=True)
 
-    assert str(kg.load_node_by_uri(PREDICTION).propertyValue) == "0.87"
+    stored = kg.load_node_by_uri(PREDICTION)
+    assert str(stored.propertyValue) == str(prediction)
+    assert result == {
+        "value": stored.propertyValue,
+        "timestamp": str(stored.propertyValueTimestamp),
+    }
 
 
 # --- BE-41: each property is polled at its own updateInterval -------------
@@ -237,7 +288,27 @@ def test_the_interval_of_a_property(value, seconds):
     assert update_interval_of(types.SimpleNamespace(updateInterval=value)) == seconds
 
 
-def _run_polls(invoker, until):
+class SyncExecutor:
+    """Runs each poll at once, in the poll loop's thread; ``hold`` names the
+    property URIs whose polls stay in progress (not run) until released."""
+
+    def __init__(self, hold=()):
+        self.hold = set(hold)
+        self.held = []
+        self.submitted = []
+
+    def submit(self, fn, observer):
+        self.submitted.append(observer.uri)
+        if observer.uri in self.hold:
+            self.held.append((fn, observer))
+        else:
+            fn(observer)
+
+    def shutdown(self, **kwargs):
+        pass
+
+
+def _run_polls(invoker, until, executor=None, waits=None):
     """Run the poll loop on a fake clock until ``until`` seconds have passed;
     returns, per property URI, the clock times it was polled at."""
     clock = [0.0]
@@ -245,6 +316,8 @@ def _run_polls(invoker, until):
 
     class FakeWake:
         def wait(self, seconds):
+            if waits is not None:
+                waits.append(seconds)
             clock[0] += seconds
             if clock[0] > until:
                 invoker._stop_event.set()
@@ -265,6 +338,7 @@ def _run_polls(invoker, until):
         prop.update_value = record
     invoker._clock = lambda: clock[0]
     invoker._wake = FakeWake()
+    invoker._executor = executor or SyncExecutor()
     invoker._poll_loop()
     return polled
 
@@ -312,6 +386,70 @@ def test_a_changed_interval_holds_from_the_next_poll(kg, monkeypatch):
     assert polled[PREDICTION] == [0.0, 10.0, 13.0, 16.0, 19.0]
 
 
+def test_a_property_in_progress_holds_up_no_other(kg, monkeypatch):
+    """A slow model call of one property: another property of the same
+    deployment is still polled every 5 s, and the slow one is not polled
+    again until its poll has ended."""
+    _prediction(kg, updateInterval=5)
+    _prediction(kg, uri=OTHER, updateInterval=5)
+    invoker = _invoker(kg)
+    monkeypatch.setattr(invoker, "invoke", lambda data: {})
+    invoker.attach(AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg))
+    invoker.attach(AIInferencePropertyInvoker(uri=OTHER, kg_connector=kg))
+    executor = SyncExecutor(hold={OTHER})
+
+    polled = _run_polls(invoker, until=30, executor=executor)
+
+    assert polled[PREDICTION] == [float(t) for t in range(0, 31, 5)]
+    assert executor.submitted.count(OTHER) == 1
+    assert OTHER not in polled
+
+
+def test_polls_run_side_by_side(kg, monkeypatch):
+    """With the invoker's own pool: a property attached while another's
+    model call hangs is polled at once."""
+    _prediction(kg)
+    _prediction(kg, uri=OTHER)
+    invoker = _invoker(kg)
+    hanging, release, other_polled = (threading.Event() for _ in range(3))
+
+    def invoke(data):
+        if not hanging.is_set():
+            hanging.set()
+            release.wait(10)
+        else:
+            other_polled.set()
+        return {}
+
+    monkeypatch.setattr(invoker, "invoke", invoke)
+    monkeypatch.setattr(invoker, "_persist_is_active", lambda active: None)
+    invoker.attach(AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg))
+    invoker.start()
+    try:
+        assert hanging.wait(5)
+        invoker.attach(AIInferencePropertyInvoker(uri=OTHER, kg_connector=kg))
+        assert other_polled.wait(5)
+    finally:
+        release.set()
+        invoker.stop(no_update_connection_status=True)
+
+
+def test_a_very_long_interval_waits_in_steps(kg, monkeypatch):
+    """An interval beyond what ``Event.wait`` takes (``TIMEOUT_MAX``) is
+    waited for in steps: the poll loop does not die of an OverflowError."""
+    _prediction(kg, updateInterval=10**15)
+    invoker = _invoker(kg)
+    monkeypatch.setattr(invoker, "invoke", lambda data: {})
+    invoker.attach(AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg))
+    waits = []
+
+    polled = _run_polls(invoker, until=3 * threading.TIMEOUT_MAX, waits=waits)
+
+    assert polled[PREDICTION] == [0.0]
+    assert len(waits) > 1
+    assert max(waits) <= threading.TIMEOUT_MAX
+
+
 def test_a_new_property_is_polled_at_once(kg, monkeypatch):
     """Attaching a property wakes a waiting poll loop."""
     invoker = _invoker(kg)
@@ -322,4 +460,4 @@ def test_a_new_property_is_polled_at_once(kg, monkeypatch):
 
 def test_an_invoker_without_properties_waits_its_default(kg):
     invoker = _invoker(kg)
-    assert invoker._poll_due({}) == invoker.update_interval
+    assert invoker._poll_due() == invoker.update_interval

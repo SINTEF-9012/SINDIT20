@@ -33,6 +33,9 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.api.workspace_writes import one_write_per_workspace
+from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+    GraphDBQueryError,
+)
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
 from sindit.util.log import logger
 
@@ -143,6 +146,12 @@ def invoke_inference(
         )
     except InferenceFailed as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except GraphDBQueryError as exc:
+        # A RuntimeError: not the 400 below, and not its text.
+        logger.error("Error invoking inference for %s: %s", property_uri, exc)
+        raise HTTPException(
+            status_code=503, detail="The knowledge graph is not available"
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except RuntimeError as exc:

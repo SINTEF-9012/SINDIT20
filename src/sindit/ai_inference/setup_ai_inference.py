@@ -535,7 +535,7 @@ def invoke_and_update(
     is read from ``kg_connector`` (bound to the caller's workspace), before
     and after the step. A step that stores no result (the model endpoint
     failed, for example) raises ``InferenceFailed`` (BE-40): the stored value
-    is not returned as a new one.
+    is not returned as a new one, nor a value another step stored.
 
     Returns
     -------
@@ -570,16 +570,10 @@ def invoke_and_update(
     invoker = prop_invoker.connector
 
     # Run inference synchronously; InferenceFailed when nothing is stored.
-    prop_invoker.update_value(invoker, node=node, raise_errors=True)
-
-    # Return the freshly written value
-    updated = kg.load_node_by_uri(property_uri)
+    # The result is this step's, as read back after it was stored.
+    stored = prop_invoker.update_value(invoker, node=node, raise_errors=True)
     return {
         "property_uri": property_uri,
-        "value": updated.propertyValue if updated else None,
-        "timestamp": (
-            str(updated.propertyValueTimestamp)
-            if updated and updated.propertyValueTimestamp
-            else None
-        ),
+        "value": stored["value"],
+        "timestamp": stored["timestamp"],
     }

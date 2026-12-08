@@ -31,6 +31,7 @@ from rdflib import Literal
 
 from sindit.connectors.connector import Connector, Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
+from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
 from sindit.util.log import logger
 
 # Poll interval in seconds of a property without a valid ``updateInterval``.
@@ -72,6 +73,20 @@ def update_interval_of(node) -> float:
         )
         return DEFAULT_UPDATE_INTERVAL
     return max(seconds, MIN_UPDATE_INTERVAL)
+
+
+def _same_instant(stored, timestamp: datetime) -> bool:
+    """Whether the stored ``propertyValueTimestamp`` is ``timestamp``."""
+    if isinstance(stored, Literal):
+        stored = stored.toPython()
+    if isinstance(stored, str):
+        try:
+            stored = datetime.fromisoformat(stored)
+        except ValueError:
+            return False
+    if not isinstance(stored, datetime) or stored.tzinfo is None:
+        return False
+    return stored == timestamp
 
 
 def _extract_by_dotpath(response: dict | list, field_path: str):
@@ -148,22 +163,26 @@ class AIInferencePropertyInvoker(Property):
 
     def update_value(
         self, connector: Connector, node=None, raise_errors: bool = False, **kwargs
-    ) -> None:
+    ) -> dict | None:
         """Run one inference step triggered by the ``AIModelInvoker`` poll.
 
         ``node`` is the property as read by the caller (on-demand inference,
         which checked its deployment); otherwise it is read here. A step that
         stores no result is logged; with ``raise_errors`` it also raises
-        :class:`InferenceFailed` (BE-40)."""
+        :class:`InferenceFailed` (BE-40), and the stored result is read back
+        and returned (``{"value": ..., "timestamp": ...}``), so the caller
+        gets this step's result, not one stored by another."""
         try:
-            self._run_step(connector, node)
+            return self._run_step(connector, node, confirm=raise_errors)
         except InferenceFailed:
             if raise_errors:
                 raise
+            return None
 
-    def _run_step(self, connector: Connector, node) -> None:
+    def _run_step(self, connector: Connector, node, confirm: bool) -> dict | None:
         """One inference step; raises :class:`InferenceFailed` (after logging
-        the details) when it stores no result."""
+        the details) when it stores no result. With ``confirm`` the stored
+        result is read back (see ``update_value``)."""
         # Import here to avoid circular imports (invoker ↔ setup ↔ invoker).
         from sindit.ai_inference.ai_model_invoker import AIModelInvoker
 
@@ -217,6 +236,8 @@ class AIInferencePropertyInvoker(Property):
 
         # ── 3. Resolve inputMapping ───────────────────────────────────
         input_mapping = node.inputMapping or {}
+        if isinstance(input_mapping, Literal):
+            input_mapping = str(input_mapping)
         if isinstance(input_mapping, str):
             try:
                 input_mapping = json.loads(input_mapping)
@@ -229,13 +250,27 @@ class AIInferencePropertyInvoker(Property):
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
                 ) from None
+        if not isinstance(input_mapping, dict):
+            logger.error(
+                "AIInferencePropertyInvoker %s: inputMapping is a %s, not an object",
+                self.uri,
+                type(input_mapping).__name__,
+            )
+            raise InferenceFailed(
+                "The inference property's inputMapping is not valid", 422
+            )
 
         input_data: dict = {}
         for feature_name, prop_uri in input_mapping.items():
             prop_uri_str = str(prop_uri).strip()  # strip accidental whitespace
 
-            # Guard: reject obviously invalid URIs before hitting SPARQL
-            if not prop_uri_str or not (
+            # Guard: reject invalid URIs before hitting SPARQL
+            try:
+                sparql_iri(prop_uri_str)
+                valid = isinstance(prop_uri, (str, Literal))
+            except InvalidSparqlValue:
+                valid = False
+            if not valid or not (
                 prop_uri_str.startswith("http") or prop_uri_str.startswith("urn:")
             ):
                 logger.error(
@@ -305,6 +340,11 @@ class AIInferencePropertyInvoker(Property):
                 ) from None
         else:
             result = response
+        if result is None:
+            logger.error(
+                "AIInferencePropertyInvoker %s: the model returned no value", self.uri
+            )
+            raise InferenceFailed("The model endpoint returned no value", 502)
 
         # ── 6. Persist result to KG ───────────────────────────────────
         timestamp = datetime.now(tz=timezone.utc)
@@ -328,4 +368,40 @@ class AIInferencePropertyInvoker(Property):
             except Exception:
                 # Logged by update_property_value_to_kg.
                 raise InferenceFailed("The result could not be stored", 503) from None
+            # Read back while no other step of this deployment can store one:
+            # a write that matched nothing (the data type changed meanwhile)
+            # stored no result.
+            stored = self._stored_result(timestamp) if confirm else None
         logger.debug("AIInferencePropertyInvoker %s: updated propertyValue", self.uri)
+        return stored
+
+    def _stored_result(self, timestamp: datetime) -> dict:
+        """The stored value, if it is the one stored at ``timestamp``."""
+        try:
+            stored = self.kg_connector.load_node_by_uri(self.uri)
+        except NodeNotFound:
+            raise InferenceFailed("AIInferenceProperty not found", 404) from None
+        except Exception as exc:
+            logger.error(
+                "AIInferencePropertyInvoker %s: cannot read the result back: %s",
+                self.uri,
+                exc,
+            )
+            raise InferenceFailed("The result could not be read back", 503) from None
+        if not _same_instant(
+            getattr(stored, "propertyValueTimestamp", None), timestamp
+        ):
+            logger.warning(
+                "AIInferencePropertyInvoker %s: the result was not stored "
+                "(the property changed meanwhile)",
+                self.uri,
+            )
+            raise InferenceFailed(
+                "The result was not stored: the property changed meanwhile; "
+                "try again",
+                409,
+            )
+        return {
+            "value": stored.propertyValue,
+            "timestamp": str(stored.propertyValueTimestamp),
+        }
