@@ -59,4 +59,7 @@ if __name__ == "__main__":
         port=get_environment_variable_int("FAST_API_PORT"),
         workers=1,
         access_log=True,
+        # The app reads proxy headers only from TRUSTED_PROXIES (BE-70);
+        # uvicorn's own (FORWARDED_ALLOW_IPS, default 127.0.0.1) stays off.
+        proxy_headers=False,
     )

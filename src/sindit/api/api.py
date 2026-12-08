@@ -2,10 +2,9 @@ from pathlib import Path
 
 import fastapi
 import tomli
-from fastapi.middleware.cors import CORSMiddleware
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from sindit.api.errors import install_error_handlers
+from sindit.api.network_access import install_from_environment
 
 from sindit.util.environment_and_configuration import (
     ConfigGroups,
@@ -104,19 +103,7 @@ app = fastapi.FastAPI(
 # message (BE-32).
 install_error_handlers(app)
 
-# Add ProxyHeadersMiddleware so FastAPI sees the correct scheme/host behind Traefik
-# Otherwise, DELETE get into a https > http > https ping pong where auth header is lost
-app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
-
-
-# TODO: This should not be hardcoded
-# TODO: For actual deployment, this needs to be set properly
-origins = ["*"]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "PUT"],
-    allow_headers=["*"],
-)
+# Proxy headers are read only from TRUSTED_PROXIES, and CORS allows only
+# CORS_ALLOWED_ORIGINS; both default to none (BE-70). Added after the error
+# handlers, so error answers get CORS headers too.
+install_from_environment(app)

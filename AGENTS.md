@@ -256,6 +256,7 @@ poetry run coverage report
 - A GraphDB query or update without a connection is retried 5 times (1 to 16 s apart) and then raises `GraphDBQueryError`; `ClientAPI` sleeps only between attempts and raises the last request error, never returns `None` (BE-26)
 - Startup: importing the API does not contact GraphDB; `run_sindit.py` calls `connect_at_startup()` (`initialize_kg_connectors.py`, `GraphDBPersistenceService.connect`) before it imports the API modules: HTTP 401/403/404 from the repository's health check stop at once, other failures after `CONNECT_ATTEMPTS` (30) attempts `CONNECT_RETRY_DELAY` (10 s) apart, with exit status 1 (BE-76)
 - `LOG_LEVEL` - Logging level (default: `INFO`)
+- `CORS_ALLOWED_ORIGINS` - Comma-separated web origins (`scheme://host[:port]`) that get CORS allow headers, with credentials (default: none; the bundled frontend calls the API from its server-side proxy). `TRUSTED_PROXIES` - Comma-separated IP addresses or CIDR networks whose `X-Forwarded-For`/`-Proto` are used (default: none; uvicorn's own proxy headers are off in `run_sindit.py`). `*`, host names in `TRUSTED_PROXIES` or other invalid entries stop the start (`api/network_access.py`, BE-70)
 
 ### Authentication
 - `USE_KEYCLOAK` - Enable Keycloak auth (`True`/`False`)
