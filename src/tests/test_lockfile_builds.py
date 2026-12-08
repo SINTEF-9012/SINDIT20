@@ -20,6 +20,7 @@ LOCK = REPO / "uv.lock"
 DOCKERFILE = REPO / "Dockerfile"
 GITLAB_CI = REPO / ".gitlab-ci.yml"
 
+
 def _project():
     return tomllib.loads(PYPROJECT.read_text())["project"]
 
