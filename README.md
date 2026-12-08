@@ -259,4 +259,6 @@ Add an entry with that hash to the file, then restart the backend:
 
 The key of an entry and its `username` must be the same: an entry whose `username` differs (or is missing) cannot log in, and the backend names it by its position in a startup warning.
 
+An entry with `"disabled": true` gets no token: its login answers 401, as a wrong password does.
+
 ---
