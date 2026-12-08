@@ -144,10 +144,15 @@ def log_error(
 
 def redact_url(url) -> str:
     """``url`` without user info, query and fragment, which can hold a key
-    or a signature (a presigned URL's)."""
+    or a signature (a presigned URL's). Anything but an HTTP(S) URL with a
+    host (``user:password@host/path`` without a scheme, say) is not logged
+    at all."""
     try:
         parts = urlsplit(str(url))
+        hostname = parts.hostname
     except ValueError:
-        return "<not a URL>"
+        return "<not an HTTP URL>"
+    if parts.scheme.lower() not in ("http", "https") or not hostname:
+        return "<not an HTTP URL>"
     host = parts.netloc.rpartition("@")[2]
     return urlunsplit((parts.scheme, host, parts.path, "", ""))

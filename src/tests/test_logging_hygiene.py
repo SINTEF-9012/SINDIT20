@@ -193,11 +193,23 @@ def test_the_influxdb_host_is_logged_without_user_info(monkeypatch, caplog):
     assert "influx-secret" not in logged and "influx-user" not in logged
 
 
-def test_the_edc_endpoint_and_request_error_are_not_logged(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "endpoint, shown",
+    [
+        (
+            "http://edc-user:edc-secret@edc.invalid/management?key=edc-key",
+            "http://edc.invalid/management",
+        ),
+        # Without a scheme, urlsplit sees no host: nothing of it is logged.
+        ("edc-user:edc-secret@edc.invalid/management?key=edc-key", "<not an HTTP URL>"),
+    ],
+)
+def test_the_edc_endpoint_and_request_error_are_not_logged(
+    monkeypatch, caplog, endpoint, shown
+):
     """A health check of an EDC that cannot be reached logs the request and
     the error type, not the endpoint's user info or query, nor the text of
     the request error (which quotes the URL)."""
-    endpoint = "http://edc-user:edc-secret@edc.invalid/management?key=edc-key"
 
     def refused(url, **kwargs):
         raise requests.ConnectionError(f"cannot reach {url}")
@@ -211,7 +223,7 @@ def test_the_edc_endpoint_and_request_error_are_not_logged(monkeypatch, caplog):
 
     logged = _logged(caplog)
     assert "EDC health check failed: EDCManagementClientError(" in logged
-    assert "http://edc.invalid/management" in logged
+    assert shown in logged
     for secret in ("edc-secret", "edc-user", "edc-key", "made-up-key"):
         assert secret not in logged
 
@@ -242,6 +254,13 @@ def test_redact_url_keeps_scheme_host_and_path_only():
         == "https://model.invalid/predict"
     )
     assert redact_url("http://[::1]:8080/x?y=1") == "http://[::1]:8080/x"
+    for not_http in (
+        "user:secret@host/path",
+        "//user:secret@host/path",
+        "ftp://user:secret@host/path",
+        "http://[::1/x",
+    ):
+        assert redact_url(not_http) == "<not an HTTP URL>"
 
 
 # --- BE-31: MQTT payloads --------------------------------------------------
