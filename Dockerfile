@@ -11,11 +11,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy only dependency files first (for better caching)
-COPY pyproject.toml README.md /app/
+COPY pyproject.toml uv.lock README.md /app/
 
-# Create virtual environment and install dependencies
-RUN uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python -e .
+# Install the versions pinned in uv.lock into /app/.venv, with the image's
+# Python. --locked fails the build when uv.lock does not match pyproject.toml.
+# The application is copied below and found through PYTHONPATH, not installed.
+ENV UV_PYTHON_DOWNLOADS=never \
+    UV_LINK_MODE=copy
+RUN uv sync --locked --no-install-project --no-cache \
+    --python /usr/local/bin/python3.11
 
 # Now copy the application code
 COPY src/sindit /app/sindit/
