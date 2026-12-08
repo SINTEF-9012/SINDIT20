@@ -13,17 +13,17 @@ work on AI deployment nodes as well; the routes here add a typed,
 deployment-centric surface for the most common operations.
 """
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends
 
 from sindit.ai_inference.setup_ai_inference import update_deployment_invoker
 from sindit.api.api import app
+from sindit.api.errors import api_error
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
-from sindit.util.log import logger
 
 # Depth 2 is enough to load the nested ModelInput / ModelOutput helpers
 # in a single request; the model no longer has deeper nesting.
@@ -62,8 +62,7 @@ def create_ai_deployment(
             )
         return {"result": result}
     except Exception as e:
-        logger.error(f"Error saving AI deployment node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving AI deployment node {node.uri}")
 
 
 @app.get(
@@ -88,8 +87,7 @@ def get_ai_deployment(
     try:
         return workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
-        logger.error(f"Error getting AI deployment node {node_uri}: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, f"getting AI deployment node {node_uri}")
 
 
 @app.get(
@@ -116,5 +114,4 @@ def get_all_ai_deployments(
             limit=limit,
         )
     except Exception as e:
-        logger.error(f"Error getting AI deployment nodes: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting AI deployment nodes")

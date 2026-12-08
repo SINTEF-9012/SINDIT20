@@ -38,13 +38,8 @@ class KeycloakAuthService(AuthService):
         try:
             token = self._client().token(username, password)
             return Token(access_token=token["access_token"], token_type="bearer")
-
-        except (KeycloakAuthenticationError, Exception) as e:
-            logger.error("Authentication failed for user '%s': %s", username, e)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication failed: " + str(e),
-            )
+        except Exception as e:
+            raise _keycloak_error(e, "Login", "Incorrect username or password")
 
     def verify_token(self, token: str) -> User:
         """
@@ -52,18 +47,43 @@ class KeycloakAuthService(AuthService):
         """
         try:
             user_info = self._client().userinfo(token)
-            # print(user_info)
-            if not user_info:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
-                )
+        except Exception as e:
+            raise _keycloak_error(e, "Token check", "Could not validate credentials")
+        try:
             return User(
                 username=user_info["preferred_username"],
                 email=user_info.get("email"),
                 full_name=user_info.get("name"),
             )
-        except (KeycloakAuthenticationError, Exception) as e:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Could not validate credentials: " + str(e),
-            )
+        except (KeyError, TypeError, AttributeError, ValueError):
+            # No user information for the token (or not a usable one).
+            raise _refused("Could not validate credentials")
+
+
+UNAVAILABLE = "The authentication service is not available"
+
+
+def _refused(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _keycloak_error(error: Exception, what: str, refused: str) -> HTTPException:
+    """The answer when Keycloak did not accept or answer a call (BE-33).
+
+    Keycloak refusing the credentials or the token (HTTP 400, 401 or 403):
+    401 with ``refused``. Keycloak not reachable, failing (5xx) or answering
+    in an unexpected way: 503, so a client does not take an outage for a
+    logout. Neither the username nor Keycloak's text is logged or sent."""
+    code = getattr(error, "response_code", None)
+    if isinstance(error, KeycloakAuthenticationError) or code in (400, 401, 403):
+        logger.info("%s refused by Keycloak (HTTP %s)", what, code)
+        return _refused(refused)
+    reason = f"HTTP {code}" if code is not None else type(error).__name__
+    logger.error("%s failed: Keycloak is not available (%s)", what, reason)
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=UNAVAILABLE
+    )

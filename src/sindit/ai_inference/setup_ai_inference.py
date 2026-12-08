@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from sindit.ai_inference.ai_inference_property_invoker import (
     AIInferencePropertyInvoker,
+    InferenceFailed,
     update_interval_of,
 )
 from sindit.ai_inference.ai_model_invoker import AIModelInvoker
@@ -545,16 +546,17 @@ def invoke_and_update(
     kg = kg_connector
     node = kg.load_node_by_uri(property_uri, depth=2)
     if not isinstance(node, AIInferenceProperty):
-        raise ValueError(f"No AIInferenceProperty found at URI: {property_uri}")
+        raise NodeNotFound(f"No AIInferenceProperty found at URI: {property_uri}")
 
     # Ensure property invoker exists (in this workspace)
     prop_invoker = update_inference_property_node(
         node, replace=False, username=username, kg_connector=kg
     )
     if prop_invoker is None:
-        raise RuntimeError(
+        raise InferenceFailed(
             f"Could not create a property invoker for {property_uri}. "
-            "Ensure the referenced AIModelDeployment has an endpointUrl."
+            "Ensure the referenced AIModelDeployment has an endpointUrl.",
+            400,
         )
 
     # The deployment invoker of this workspace that the property names now:
@@ -566,7 +568,9 @@ def invoke_and_update(
             node, replace=True, username=username, kg_connector=kg
         )
     if prop_invoker is None or not _attached_to_named(prop_invoker, deployment_uri, kg):
-        raise RuntimeError(f"No active AIModelInvoker for deployment {deployment_uri}")
+        raise InferenceFailed(
+            f"No active AIModelInvoker for deployment {deployment_uri}", 400
+        )
     invoker = prop_invoker.connector
 
     # Run inference synchronously; InferenceFailed when nothing is stored.

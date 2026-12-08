@@ -1,12 +1,12 @@
 from fastapi import Body, HTTPException, Depends, Query
 from pydantic import BaseModel
-from sindit.common.vault.vault import VaultFileError
+from sindit.common.vault.vault import InvalidSecretPath, VaultFileError
 from sindit.initialize_vault import vault_service
 from sindit.util.log import logger
 from sindit.api.authentication_endpoints import User, get_current_active_user
 
 from sindit.api.api import app
-
+from sindit.api.errors import api_error
 
 STORAGE_ERROR = {
     "description": "The vault's storage could not be read or written",
@@ -85,11 +85,14 @@ def store_secret(
         return {"result": result}
     except (VaultFileError, OSError) as e:
         raise _storage_error("storing a secret", e)
-    except Exception as e:
-        # Neither the path (the caller's text) nor the value is logged.
-        # Only the error type: backend errors can quote the path.
+    except InvalidSecretPath as e:
+        # Its message describes the path's form, not the path (B1.6b).
         logger.error("Error storing a secret (%s)", type(e).__name__)
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        # Neither the path (the caller's text) nor the value is logged.
+        # Only the error type: backend errors can quote the path (BE-32).
+        raise api_error(e, "storing a secret", log_text=False)
 
 
 @app.get(
@@ -130,5 +133,4 @@ def list_secret_paths(
     except (VaultFileError, OSError) as e:
         raise _storage_error("listing secret paths", e)
     except Exception as e:
-        logger.error(f"Error listing secret paths: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise api_error(e, "listing secret paths", log_text=False)

@@ -6,6 +6,7 @@ from sindit.connectors.setup_connectors import (
     when_all_ended,
 )
 from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
+from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
 
 from sindit.util.log import logger
 from sindit.api.api import app
@@ -75,8 +76,10 @@ def _require_node(workspace: RequestWorkspace, uri: str, node_class, detail: str
     is not a missing node and reaches the caller as an error."""
     try:
         node = workspace.kg.load_node_by_uri(uri)
+    except InvalidSparqlValue:
+        raise  # not a valid IRI: 422 (BE-32)
     except ValueError:
-        # Not stored, not a valid IRI, or of no known class.
+        # Not stored, or of no known class.
         node = None
     if not isinstance(node, node_class):
         raise HTTPException(status_code=404, detail=detail)

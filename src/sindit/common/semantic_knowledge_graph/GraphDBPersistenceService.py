@@ -146,5 +146,11 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             # headers={"Content-Type": "application/sparql-update"},
         )
-
+        # As for queries: a failed update raises, without GraphDB's body,
+        # instead of returning a response callers read the body of (BE-32).
+        if response is None:
+            raise GraphDBQueryError("GraphDB update got no response")
+        status = getattr(response, "status_code", None)
+        if status is not None and not 200 <= status < 300:
+            raise GraphDBQueryError(f"GraphDB update failed with HTTP {status}")
         return response

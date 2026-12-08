@@ -10,6 +10,7 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.api.create_only import Overwrite, node_exists_error
+from sindit.api.errors import api_error
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
@@ -43,8 +44,7 @@ from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeExists, SINDITKGConnector
 from sindit.api.advanced_search_params import reject_filtering_condition
-from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, SearchOperator
-from sindit.util.log import logger
+from sindit.knowledge_graph.sparql_values import SearchOperator
 from sindit.connectors.streaming_path import (
     InvalidStreamingPath,
     check_streaming_paths,
@@ -81,8 +81,7 @@ def get_all_node_types(
     try:
         return sindit_kg_connector.get_node_types()
     except Exception as e:
-        logger.error(f"Error getting node types: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting node types")
 
 
 @app.get(
@@ -103,8 +102,7 @@ def get_node_by_uri(
         # The caller's workspace, whatever other requests do (BE-01).
         return workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
-        logger.error(f"Error getting node by URI {node_uri}: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, f"getting node by URI {node_uri}")
 
 
 @app.get(
@@ -129,8 +127,7 @@ def get_nodes_by_type(
             type_uri, depth=depth, skip=skip, limit=limit
         )
     except Exception as e:
-        logger.error(f"Error getting node by type {type_uri}: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, f"getting node by type {type_uri}")
 
 
 # get all nodes
@@ -152,8 +149,7 @@ def get_all_nodes(
     try:
         return workspace.kg.load_all_nodes(depth=depth, skip=skip, limit=limit)
     except Exception as e:
-        logger.error(f"Error getting all nodes: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting all nodes")
 
 
 @app.delete("/kg/node", tags=["Knowledge Graph"])
@@ -196,8 +192,7 @@ def delete_node(
 
         return {"result": result}
     except Exception as e:
-        logger.error(f"Error deleting node by URI {node_uri}: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, f"deleting node by URI {node_uri}")
 
 
 # SINDITKG
@@ -227,8 +222,7 @@ def create_sindit_kg(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 @app.post("/kg/asset", tags=["Knowledge Graph"])
@@ -256,8 +250,7 @@ def create_asset(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 @app.post("/kg/connection", tags=["Knowledge Graph"])
@@ -304,8 +297,7 @@ def create_connection(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving connection node {node}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving connection node {node.uri}")
 
 
 # AbstractAssetProperty
@@ -343,8 +335,7 @@ def create_asset_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 # DatabaseProperty
@@ -382,8 +373,7 @@ def create_database_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 def _check_streaming_paths(node) -> None:
@@ -434,8 +424,7 @@ def create_streaming_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 # TimeseriesProperty
@@ -473,8 +462,7 @@ def create_timeseries_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 # File
@@ -515,8 +503,7 @@ def create_file(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 # S3 File object
@@ -556,8 +543,7 @@ def create_s3_object(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 @app.post("/kg/property_collection", tags=["Knowledge Graph"])
@@ -598,8 +584,7 @@ def create_property_collection(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        logger.error(f"Error saving node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"saving node {node.uri}")
 
 
 @app.post("/kg/node", tags=["Knowledge Graph"])
@@ -664,8 +649,7 @@ def update_node(
             _refresh_runtime(node["uri"], changed, workspace)
             return {"result": result}
     except Exception as e:
-        logger.error(f"Error updating node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"updating node {node.get('uri')}")
 
 
 # Keys whose values no runtime (connector or property) reads when it is
@@ -800,9 +784,12 @@ def stream_property(
         # and is valid before starting the streaming response.
         node = workspace.kg.load_node_by_uri(node_uri)
         if not isinstance(node, _STREAMED_PROPERTIES):
-            raise ValueError(
-                f"Node {node_uri} is not a streaming, timeseries or"
-                " AI inference property"
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Node {node_uri} is not a streaming, timeseries or"
+                    " AI inference property"
+                ),
             )
 
         # If the pre-check passes, then start the streaming response
@@ -814,10 +801,7 @@ def stream_property(
         )
 
     except Exception as e:
-        logger.error(f"Error streaming node {node_uri}: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Error streaming node {node_uri}: {e}"
-        )
+        raise api_error(e, f"streaming node {node_uri}")
 
 
 @app.get(
@@ -881,8 +865,5 @@ def advanced_search_node(
             skip=skip,
             limit=limit,
         )
-    except InvalidSparqlValue as e:
-        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
-        logger.error(f"Error searching node: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, "searching node")

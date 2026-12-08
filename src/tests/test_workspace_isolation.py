@@ -2515,7 +2515,7 @@ def test_refreshing_an_unknown_uri_answers_404(
 ):
     """X-05: a URI that is not a connection (or property) of the caller's
     workspace answers 404 before anything is queued, and leaves no refresh
-    running."""
+    running. A URI that is no IRI answers 422 (BE-32)."""
     api = fresh
     endpoints = sys.modules["sindit.api.connection_endpoints"]
     _save_alices_connection(api)
@@ -2531,7 +2531,7 @@ def test_refreshing_an_unknown_uri_answers_404(
 
     response = _refresh(api, "alice", path, **{parameter: uri})
 
-    assert response.status_code == 404, response.text
+    assert response.status_code == (422 if uri == "not an IRI" else 404), response.text
     assert queued == []
     assert _refresh_running(api, "alice") is False
 

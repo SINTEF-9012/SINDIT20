@@ -26,6 +26,7 @@ from sindit.knowledge_graph.sparql_values import (
     sparql_triples,
     sparql_value,
 )
+from pydantic import ValidationError
 from rdflib import RDF, XSD, BNode, Graph, Literal, URIRef
 
 # from initialize_connectors import update_connection_node, update_propery_node
@@ -91,6 +92,16 @@ class NodeNotFound(ValueError):
     ``ValueError`` with the loader's earlier message, so callers that catch
     that keep working; ``load_node_by_uri`` raised a plain ``ValueError``
     for this before, as it still does for a node whose class is unknown."""
+
+
+class InvalidNode(ValueError):
+    """The values sent for a node are not valid for its class (or the node
+    cannot be updated through the API). ``errors``: what the client can be
+    told, without the values themselves (BE-32)."""
+
+    def __init__(self, message: str, errors=None):
+        super().__init__(message)
+        self.errors = errors if errors is not None else message
 
 
 class NodeExists(Exception):
@@ -692,14 +703,10 @@ class SINDITKGConnector:
     def delete_node(self, node_uri: str) -> bool:
         """Delete a node from the knowledge graph."""
         query = self._query(delete_node_query_file, node_uri=sparql_iri(node_uri))
-        query_result = self.__kg_service.graph_update(query)
-
-        if not query_result.ok:
-            raise Exception(
-                "Failed to delete the node. Reason: " + query_result.content
-            )
-
-        return query_result.ok
+        # graph_update raises GraphDBQueryError when GraphDB fails (BE-32;
+        # adding its bytes body to this text raised TypeError before).
+        self.__kg_service.graph_update(query)
+        return True
 
     def delete_relationship(self, uri: str, class_uris) -> bool:
         """Delete the relationship ``uri`` (its triples and the triples that
@@ -710,12 +717,8 @@ class SINDITKGConnector:
             node_uri=sparql_iri(uri),
             class_uris=" ".join(sparql_iri(str(c)) for c in sorted(class_uris)),
         )
-        query_result = self.__kg_service.graph_update(query)
-        if not query_result.ok:
-            raise Exception(
-                "Failed to delete the relationship. Reason: " + query_result.content
-            )
-        return query_result.ok
+        self.__kg_service.graph_update(query)  # raises when GraphDB fails
+        return True
 
     def update_node(
         self,
@@ -757,7 +760,7 @@ class SINDITKGConnector:
         update, and values ``node_dict`` gives them are not inserted.
         """
         if "uri" not in node_dict:
-            raise Exception("Node uri is required")
+            raise InvalidNode("Node uri is required")
 
         # Work on a shallow copy so we don't mutate the caller's dict
         node_dict = dict(node_dict)
@@ -778,16 +781,17 @@ class SINDITKGConnector:
         query_result = self.__kg_service.graph_query(query, "text/csv")
         df = pd.read_csv(StringIO(query_result), sep=",")
         if len(df) == 0:
-            raise Exception(
+            raise NodeNotFound(
                 f"Cannnot find the class of the node {node_uri}. "
                 "Try to save the node first if it is a new node."
             )
         class_uri = df["class"][0]
         node_class = uri_class_mapping.get(URIRef(class_uri))
         if node_class is None:
-            raise Exception(
+            raise InvalidNode(
                 f"Class {class_uri} of node {node_uri} is not registered in "
-                f"the supplied uri_class_mapping."
+                f"the supplied uri_class_mapping.",
+                "Nodes of this class cannot be updated here",
             )
 
         # Map each touched key to its RDF predicate, ignoring keys the model
@@ -814,6 +818,13 @@ class SINDITKGConnector:
         }
         try:
             node = node_class(**non_none_input)
+        except ValidationError as e:
+            # The fields and why, not the values sent (BE-32).
+            raise InvalidNode(
+                f"Invalid values for the node {node_uri}: {e}",
+                e.errors(include_url=False, include_input=False, include_context=False),
+            ) from e
+        try:
             g_full = node.g()
         except Exception as e:
             raise Exception(f"Failed to update the node {node_uri}. Reason: {e}")
@@ -1159,10 +1170,9 @@ class SINDITKGConnector:
                 node_class_uri = g.value(s, RDF.type)
                 class_uri = self._stored_class(s)
                 if class_uri is not None and class_uri != str(node_class_uri):
-                    raise Exception(
-                        f"Node {s} has a different class {node_class_uri} "
-                        f"than the one in the graph {class_uri}"
-                    )
+                    # Not replaced: 409 on the create routes (BE-32), as
+                    # without overwrite (X-01).
+                    raise NodeExists([str(s)], replaceable=False)
 
         subjects_str = " ".join(sparql_iri(str(s)) for s in subjects)
 

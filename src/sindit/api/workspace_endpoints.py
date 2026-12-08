@@ -1,12 +1,12 @@
-from fastapi import HTTPException, Depends
+from fastapi import Depends
 from sindit.authentication.models import Workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.api.authentication_endpoints import User, get_current_active_user
 from sindit.dataspace.setup_dataspace import load_dataspaces_for_current_graph
 
-from sindit.util.log import logger
 
 from sindit.api.api import app
+from sindit.api.errors import api_error
 from sindit.initialize_authentication import workspaceService
 
 
@@ -44,8 +44,7 @@ def get_workspace(
         current_workspace = workspaceService.get_current_workspace(current_user)
         return current_workspace
     except Exception as e:
-        logger.error(f"Error getting workspace: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting workspace")
 
 
 @app.get(
@@ -83,8 +82,7 @@ def get_workspaces(
     try:
         return workspaceService.list_workspaces(current_user)
     except Exception as e:
-        logger.error(f"Error getting workspaces: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting workspaces")
 
 
 @app.post(
@@ -133,5 +131,4 @@ def switch_workspace(
         # stop/clean up all connections and properties
 
     except Exception as e:
-        logger.error(f"Error setting workspace: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise api_error(e, "setting workspace")

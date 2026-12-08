@@ -7,6 +7,7 @@ from fastapi import Depends, Header, HTTPException, Query
 from pydantic import BaseModel
 
 from sindit.api.api import app
+from sindit.api.errors import api_error
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
@@ -155,10 +156,8 @@ def _get_dataspace_node_or_404(uri: str, ws: RequestWorkspace) -> DataspaceManag
     try:
         node = ws.kg.get_dataspace_node_by_uri(uri)
     except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"DataspaceManagement node {uri} not found: {e}",
-        )
+        # Not stored or of another class: 404; GraphDB down: 503 (BE-32).
+        raise api_error(e, f"loading dataspace node {uri}")
     if not isinstance(node, DataspaceManagement):
         raise HTTPException(
             status_code=404, detail=f"DataspaceManagement node {uri} not found"
@@ -177,8 +176,7 @@ def get_all_dataspace_node_types(
     try:
         return ws.kg.get_all_dataspace_node_types()
     except Exception as e:
-        logger.error(f"Error getting dataspace node types: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting dataspace node types")
 
 
 @app.get("/dataspace", tags=["Dataspace"])
@@ -193,8 +191,7 @@ def get_all_dataspace_nodes(
     try:
         return ws.kg.get_all_dataspace_nodes(skip=skip, limit=limit)
     except Exception as e:
-        logger.error(f"Error getting dataspace nodes: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting dataspace nodes")
 
 
 @app.post("/dataspace/management", tags=["Dataspace"])
@@ -234,8 +231,7 @@ def create_dataspace_management(
         except NodeExists as e:
             raise node_exists_error(e)
         except Exception as e:
-            logger.error(f"Error creating dataspace management node: {e}")
-            raise HTTPException(status_code=404, detail=str(e))
+            raise api_error(e, "creating dataspace management node")
     _load_dataspaces(workspace=workspace)
     # One change of this dataspace at a time (startup retries too, BE-21).
     with _management_lock(workspace, payload):
@@ -279,8 +275,7 @@ def create_dataspace_management(
         except NodeExists as e:
             raise node_exists_error(e)
         except Exception as e:
-            logger.error(f"Error creating dataspace management node: {e}")
-            raise HTTPException(status_code=404, detail=str(e))
+            raise api_error(e, "creating dataspace management node")
 
 
 @app.delete("/dataspace/management", tags=["Dataspace"])
@@ -321,9 +316,8 @@ def delete_dataspace_management(
         try:
             result = ws.kg.delete_node(node_uri)
         except Exception as e:
-            logger.error(f"Error deleting dataspace node {node_uri}: {e}")
             reconcile_dataspace(ws.uri, node_uri)
-            raise HTTPException(status_code=500, detail=str(e))
+            raise api_error(e, f"deleting dataspace node {node_uri}")
         forget_dataspace(ws.uri, node_uri)
     return {"result": result}
 
@@ -354,8 +348,7 @@ def test_dataspace_connection(
             connector.update_connection_status(healthy)
             return {"healthy": healthy}
         except Exception as e:
-            logger.error(f"Error testing dataspace {uri}: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise api_error(e, f"testing dataspace {uri}")
 
 
 @app.post("/dataspace/publish", tags=["Dataspace"])
@@ -430,8 +423,7 @@ def publish_nodes_to_dataspace(
                 "failed": failed,
             }
         except Exception as e:
-            logger.error(f"Error publishing to dataspace {uri}: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise api_error(e, f"publishing to dataspace {uri}")
 
 
 @app.delete("/dataspace/publish", tags=["Dataspace"])
@@ -471,8 +463,7 @@ def unpublish_nodes_from_dataspace(
                         unpublished.append(node_uri)
             return {"requested": payload.node_uris, "unpublished": unpublished}
         except Exception as e:
-            logger.error(f"Error unpublishing from dataspace {uri}: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise api_error(e, f"unpublishing from dataspace {uri}")
 
 
 @app.post("/dataspace/sync", tags=["Dataspace"])
@@ -503,8 +494,7 @@ def sync_dataspace(
         except HTTPException:
             raise
         except Exception as e:
-            logger.error(f"Error syncing dataspace {uri}: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise api_error(e, f"syncing dataspace {uri}")
 
 
 @app.get("/dataspace/catalog", tags=["Dataspace"])
@@ -538,8 +528,7 @@ def get_dataspace_catalog(
             if asset_belongs_to(a, connector.uri, connector.sindit_workspace_uri)
         ]
     except Exception as e:
-        logger.error(f"Error listing catalog for {uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, f"listing catalog for {uri}")
 
 
 @app.get("/dataspace/node", tags=["Dataspace"])
@@ -598,7 +587,10 @@ def dataspace_node_callback(
         valid = connector.validate_callback_key(x_api_key)
     except ValueError as e:
         logger.warning("Callback key validation error for %s: %s", dataspace_uri, e)
-        raise HTTPException(status_code=503, detail=str(e))
+        # Not told to the unauthenticated caller (BE-32).
+        raise HTTPException(
+            status_code=503, detail="The dataspace callback is not configured"
+        )
 
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid or missing X-Api-Key")

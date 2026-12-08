@@ -973,11 +973,16 @@ def test_deleting_a_node_unpublishes_it_from_the_callers_edc_only(fresh):
 def test_a_failed_dataspace_read_deletes_nothing(published, monkeypatch):
     """If the caller's dataspaces cannot be read, the node and its place in
     the published list stay, and nothing is unpublished, so the delete can be
-    retried."""
+    retried. The answer is 503 without GraphDB's text (BE-32; it was 404
+    with the error's text)."""
+    from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+        GraphDBQueryError,
+    )
+
     api = published
 
     def unavailable(*args, **kwargs):
-        raise RuntimeError("knowledge graph unavailable")
+        raise GraphDBQueryError("internal graphdb detail")
 
     monkeypatch.setattr(SINDITKGConnector, "get_dataspace_node_by_uri", unavailable)
     FakeEDC.deleted.clear()
@@ -986,7 +991,8 @@ def test_a_failed_dataspace_read_deletes_nothing(published, monkeypatch):
     )
     monkeypatch.undo()
 
-    assert response.status_code == 404
+    assert response.status_code == 503
+    assert "internal graphdb detail" not in response.text
     assert FakeEDC.deleted == []
     kg = _in_graph(api, api.workspaces["alice"])
     assert kg.load_node_by_uri(PUBLISHED) is not None
