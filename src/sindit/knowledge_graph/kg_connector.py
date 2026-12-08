@@ -16,9 +16,11 @@ from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import 
 from sindit.knowledge_graph.graph_model import (
     GRAPH_MODEL,
     KG_NS,
+    AbstractAsset,
     AbstractAssetProperty,
     Connection,
     NodeURIClassMapping,
+    PropertyCollection,
 )
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 from sindit.knowledge_graph.dataspace_model import DataspaceURIClassMapping
@@ -756,29 +758,54 @@ class SINDITKGConnector:
         )
         return self._update(query)
 
-    def referrers(self, uri) -> dict[str, set[str]]:
+    def referrers(self, uri) -> dict[str, tuple[set[str], set[str]]]:
         """The nodes of the workspace graph that refer to ``uri``, apart from
-        itself and the dataspaces that publish it, each with its ends (source
-        and target) if it is a relationship, else an empty set."""
+        itself and the dataspaces that publish it. Each with its ends (source
+        and target) if it is a relationship, and its owners (the named nodes
+        it is listed under) if it is an inline (blank-node) collection."""
         df = self._select(get_referrers_query_file, uri)
-        found: dict[str, set[str]] = {}
-        for referrer, end in zip(df["referrer"], df["end"]):
-            ends = found.setdefault(referrer, set())
+        found: dict[str, tuple[set[str], set[str]]] = {}
+        for referrer, end, owner in zip(df["referrer"], df["end"], df["owner"]):
+            ends, owners = found.setdefault(referrer, (set(), set()))
             if end:
                 ends.add(end)
+            if owner:
+                owners.add(owner)
         return found
 
-    def _select(self, query_file: str, uri) -> pd.DataFrame:
-        query = self._query(query_file, node_uri=sparql_iri(str(uri)))
+    def _select(self, query_file: str, uri, **terms) -> pd.DataFrame:
+        query = self._query(query_file, node_uri=sparql_iri(str(uri)), **terms)
         query_result = self.__kg_service.graph_query(query, "text/csv")
         return pd.read_csv(
             StringIO(query_result), sep=",", dtype=str, keep_default_na=False
         )
 
-    def members(self, uri) -> list[str]:
-        """The named properties the asset or property collection ``uri``
-        lists (blank nodes and literals left out)."""
-        return list(self._select(get_members_query_file, uri)["member"])
+    def members(self, node: RDFModel) -> list[str]:
+        """The named nodes an asset (``assetProperties``) or a property
+        collection (``collectionProperties``) lists, also through the inline
+        (blank-node) collections it lists; none for another node. Literals
+        are no members."""
+        if isinstance(node, AbstractAsset):
+            predicate = GRAPH_MODEL.assetProperties
+        elif isinstance(node, PropertyCollection):
+            predicate = GRAPH_MODEL.collectionProperties
+        else:
+            return []
+        uri = str(node.uri)
+        df = self._select(get_members_query_file, uri, predicate=sparql_iri(predicate))
+        children: dict[str, list[str]] = {}
+        for parent, child in zip(df["parent"], df["child"]):
+            children.setdefault(parent, []).append(child)
+        found, seen, parents = [], set(), [uri]
+        while parents:
+            for child in children.get(parents.pop(), []):
+                if child.startswith("_:"):  # an inline collection
+                    if child not in seen:
+                        seen.add(child)
+                        parents.append(child)
+                elif child not in found:
+                    found.append(child)
+        return found
 
     def input_mapping_users(self) -> dict[str, set[str]]:
         """For each property URI an AI inference property of the workspace
@@ -801,14 +828,15 @@ class SINDITKGConnector:
         property's ``inputMapping``), and so on for the collections among
         them. A node deleted with them does not count, nor does a
         relationship to one of them (deleting a node deletes its
-        relationships). A listed node of no known class is left alone.
+        relationships), nor an inline collection listed only under nodes
+        deleted with them. A listed node of no known class is left alone.
 
         In delete order, each property before the nodes that list it, so a
         delete that stops part-way leaves the rest listed by a node still
         stored, for a retry."""
         deleting = {str(node.uri)}
         found = []
-        pending = self.members(node.uri)
+        pending = self.members(node)
         referrers = {}
         mapping_users = None
         changed = True
@@ -824,10 +852,12 @@ class SINDITKGConnector:
                     referrers[uri] = self.referrers(uri)
                     for user in mapping_users.get(uri, ()):
                         if user != uri:
-                            referrers[uri].setdefault(user, set())
+                            referrers[uri].setdefault(user, (set(), set()))
                 if any(
-                    referrer not in deleting and not ends & deleting
-                    for referrer, ends in referrers[uri].items()
+                    referrer not in deleting
+                    and not ends & deleting
+                    and not (owners and owners <= deleting)
+                    for referrer, (ends, owners) in referrers[uri].items()
                 ):
                     continue  # another node refers to it, for now
                 pending.remove(uri)
@@ -839,7 +869,7 @@ class SINDITKGConnector:
                     continue
                 deleting.add(uri)
                 found.append(prop)
-                pending.extend(self.members(uri))
+                pending.extend(self.members(prop))
                 changed = True
         return list(reversed(found))
 

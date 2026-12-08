@@ -17,6 +17,8 @@ client.
 """
 
 
+import types
+
 import pytest
 from rdflib import RDF, RDFS, BNode, Literal, URIRef
 
@@ -288,7 +290,8 @@ def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
     """Whichever node's graph delete fails, also after the graph applied it
     (an answer lost), the asset is still stored with what is left of its own
     properties, the failed node's runtime is stopped and its offer withdrawn,
-    and sending the delete again removes the rest."""
+    and sending the delete again removes the rest. A runtime a refresh started
+    meanwhile is stopped too."""
     env = cascade
     _mqtt_properties(env, "alice", OWN, MEMBER)
     _post(env, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER))
@@ -310,6 +313,12 @@ def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
     def failing_delete(self, node_uri):
         if str(node_uri) != failing:
             return delete_node(self, node_uri)
+        if failing == MEMBER:
+            # A refresh starts the property again before the graph delete.
+            env.connectors.update_property_node(
+                self.load_node_by_uri(MEMBER), username="alice", kg_connector=self
+            )
+            assert _running(env, "alice", MEMBER) is not None
         if applied:
             delete_node(self, node_uri)
         raise RuntimeError("graph unavailable")
@@ -379,3 +388,76 @@ def test_only_named_members_that_are_known_properties_go(cascade):
     assert (unknown, None, None) in graph
     assert _stored(env, "alice", SHARED)
     assert _running(env, "alice", SHARED) is not None
+
+
+def _inline_collection(graph, owner, *members):
+    """An inline (blank-node) collection listed under ``owner``."""
+    collection = BNode()
+    graph.add((URIRef(owner), GRAPH_MODEL.assetProperties, collection))
+    graph.add((collection, RDF.type, GRAPH_MODEL.PropertyCollection))
+    for member in members:
+        graph.add((collection, GRAPH_MODEL.collectionProperties, URIRef(member)))
+    return collection
+
+
+def test_an_inline_collections_own_properties_go_with_the_asset(cascade):
+    """A named property listed only in an inline collection of the asset goes
+    with the asset; one an inline collection of another asset lists stays."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, SHARED))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    _inline_collection(graph, ASSET, MEMBER)
+    _inline_collection(graph, OTHER_ASSET, SHARED)
+
+    _delete(env, "alice", ASSET)
+
+    assert not _stored(env, "alice", ASSET)
+    assert not _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is None
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
+
+
+def test_only_an_assets_and_a_collections_own_lists_are_followed(cascade):
+    """A ``collectionProperties`` link on a property that is no collection
+    (imported data) makes nothing its own."""
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    graph.add((URIRef(OWN), GRAPH_MODEL.collectionProperties, URIRef(MEMBER)))
+
+    _delete(env, "alice", ASSET)
+
+    assert not _stored(env, "alice", OWN)
+    assert _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is not None
+
+
+def test_a_delete_with_nothing_to_unpublish_reads_no_dataspace():
+    """Deleting a connection or a deployment lists no node: no running
+    dataspace is read, so one that cannot be read does not stop the
+    delete."""
+    from sindit.dataspace import setup_dataspace
+
+    class Unreadable:
+        def get_graph_uri(self):
+            return "http://example.org/workspace"
+
+        def get_dataspace_node_by_uri(self, uri):
+            raise RuntimeError("dataspace node unreadable")
+
+    key = setup_dataspace._connector_key(
+        "http://example.org/workspace", EX + "dataspace"
+    )
+    running = types.SimpleNamespace(uri=EX + "dataspace")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(setup_dataspace.dataspace_connectors, key, running)
+        assert (
+            setup_dataspace.dataspaces_listing_nodes([], kg_connector=Unreadable())
+            == {}
+        )
+        with pytest.raises(RuntimeError):
+            setup_dataspace.dataspaces_listing_nodes([OWN], kg_connector=Unreadable())

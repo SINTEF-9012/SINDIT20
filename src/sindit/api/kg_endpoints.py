@@ -200,14 +200,15 @@ def _delete_one(node_uri, node, publishing, workspace: RequestWorkspace) -> bool
     """Delete ``node``: stop what runs for it in the caller's workspace and
     unpublish it from ``publishing`` first, so a graph delete that fails,
     also one applied before its answer was lost, leaves nothing a retry of
-    the delete cannot finish; stop it again afterwards, in case a refresh
-    started it meanwhile."""
+    the delete cannot finish; stop it again afterwards, also when the delete
+    fails, in case a refresh started it meanwhile."""
     _stop_runtime(node_uri, node, workspace)
     # Best-effort unpublish through those dataspaces only.
     unpublish_node_from_dataspaces(node_uri, publishing, workspace_uri=workspace.uri)
-    result = workspace.kg.delete_node(node_uri)
-    _stop_runtime(node_uri, node, workspace)
-    return result
+    try:
+        return workspace.kg.delete_node(node_uri)
+    finally:
+        _stop_runtime(node_uri, node, workspace)
 
 
 def _stop_runtime(node_uri, node, workspace: RequestWorkspace) -> None:

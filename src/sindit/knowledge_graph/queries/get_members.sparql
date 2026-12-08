@@ -1,11 +1,25 @@
-# The properties [node_uri] lists (an asset's or a property collection's),
-# named ones only: no blank nodes, no literals (BE-72).
+# The membership links that make up what [node_uri] lists through
+# [predicate] (an asset's assetProperties, a collection's
+# collectionProperties): its own, and those of the inline (blank-node)
+# collections among them, as parent-child pairs; no literals (BE-72).
 PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
 
-SELECT DISTINCT ?member
+SELECT DISTINCT ?parent ?child
 WHERE {
   GRAPH [graph_uri] {
-    [node_uri] sindit:assetProperties|sindit:collectionProperties ?member .
-    FILTER (isIRI(?member))
+    {
+      [node_uri] [predicate] ?child .
+      BIND ([node_uri] AS ?parent)
+    }
+    UNION
+    {
+      [node_uri] [predicate] ?first .
+      FILTER (isBlank(?first))
+      ?first sindit:collectionProperties* ?parent .
+      FILTER (isBlank(?parent))
+      ?parent a sindit:PropertyCollection ;
+        sindit:collectionProperties ?child .
+    }
+    FILTER (!isLiteral(?child))
   }
 }

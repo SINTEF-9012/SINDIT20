@@ -764,6 +764,8 @@ def dataspaces_listing_nodes(
     intact.
     """
     listing = {str(uri): [] for uri in node_uris}
+    if not listing:
+        return listing  # nothing to read for (a connection, a deployment)
     workspace_uri = kg_connector.get_graph_uri()
     with _lock:
         running = [
