@@ -2,10 +2,10 @@
 
 A route that fails answers with the status of what went wrong and a fixed
 message. The exception's text can quote GraphDB, a connection string or a
-value the caller sent: the log has the exception types and where it was
-raised, the text and traceback only at DEBUG. ``api_error`` builds the answer for an
-exception a route caught; ``install_error_handlers`` gives the same answers
-for the exceptions a route or dependency does not catch.
+value the caller sent: the log has the exception types and where they were
+raised (frames at DEBUG), never the texts. ``api_error`` builds the answer
+for an exception a route caught; ``install_error_handlers`` gives the same
+answers for the exceptions a route or dependency does not catch.
 
 =================================  ======  ===================================
 Exception (or its cause)           Status  Detail
@@ -122,12 +122,23 @@ def _summary(error: BaseException) -> str:
     return summary
 
 
+def _frames(error: BaseException) -> str:
+    """The traceback frames of ``error``'s chain (file, line, function and
+    source line), each under its exception's type, without the texts."""
+    parts = []
+    for cause in _causes(error):
+        frames = traceback.format_list(traceback.extract_tb(cause.__traceback__))
+        parts.append(type(cause).__name__ + ":\n" + "".join(frames))
+    return "".join(parts)
+
+
 def api_error(error: BaseException, action: str) -> HTTPException:
     """The answer to a request whose ``action`` (for the log, e.g. "loading
     a node") raised ``error``. An ``HTTPException`` is returned as it is.
 
-    The log has the action, the status and the exception types (where the
-    innermost was raised); the exception texts and traceback only at DEBUG.
+    The log has the action (a fixed label), the status and the exception
+    types (where the innermost was raised); at DEBUG also their tracebacks'
+    frames. Never the exception texts: they can quote what the caller sent.
     """
     if isinstance(error, HTTPException):
         return error
@@ -138,7 +149,7 @@ def api_error(error: BaseException, action: str) -> HTTPException:
         cause, status, detail, level = found
         detail = _detail(cause, status, detail)
     logger.log(level, "Error %s (%d): %s", action, status, _summary(error))
-    logger.debug("Error %s", action, exc_info=error)
+    logger.debug("Error %s, where:\n%s", action, _frames(error))
     return HTTPException(status_code=status, detail=detail)
 
 

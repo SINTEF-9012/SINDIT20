@@ -51,8 +51,11 @@ class KeycloakAuthService(AuthService):
         except Exception as e:
             raise _keycloak_error(e, "Token check", "Could not validate credentials")
         try:
+            username = user_info["preferred_username"]
+            if not isinstance(username, str) or not username.strip():
+                raise ValueError("no username")
             return User(
-                username=user_info["preferred_username"],
+                username=username,
                 email=user_info.get("email"),
                 full_name=user_info.get("name"),
             )

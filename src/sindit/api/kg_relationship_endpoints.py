@@ -60,7 +60,7 @@ def create_relationship(
         result = workspace.kg.save_node(relationship)
         return {"result": result}
     except Exception as e:
-        raise api_error(e, f"creating relationship {data.get('uri')}")
+        raise api_error(e, "creating relationship")
 
 
 @app.get(
@@ -123,7 +123,7 @@ def delete_relationship(
     except InvalidSparqlValue:
         raise HTTPException(status_code=422, detail="Invalid relationship URI")
     except Exception as e:
-        raise api_error(e, f"reading the class of {relationship_uri}")
+        raise api_error(e, "reading the class")
     if not classes:
         raise HTTPException(status_code=404, detail="Relationship not found")
     if any(URIRef(c) not in RelationshipURIClassMapping for c in classes):
@@ -137,4 +137,4 @@ def delete_relationship(
         )
         return {"result": result}
     except Exception as e:
-        raise api_error(e, f"deleting relationship by URI {relationship_uri}")
+        raise api_error(e, "deleting relationship")

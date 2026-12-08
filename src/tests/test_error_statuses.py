@@ -108,28 +108,33 @@ def _logged(caplog, level):
 )
 def test_the_log_names_the_error_but_not_its_text(caplog, error):
     """Review of !41: the log had the exception text (or traceback), which
-    can quote what the caller sent. Now the action, status and types; the
-    text only at DEBUG."""
+    can quote what the caller sent. Now the action, status and types, and
+    at DEBUG the frames; never the text."""
     with caplog.at_level(logging.DEBUG, logger="sindit"):
         api_error(error, "loading a node")
 
     logged = _logged(caplog, logging.INFO)
     assert "loading a node" in logged
     assert type(error).__name__ in logged
-    assert "hunter2" not in logged
-    assert "hunter2" in _logged(caplog, logging.DEBUG)
+    assert "hunter2" not in _logged(caplog, logging.DEBUG)
+    assert "Error loading a node, where:" in _logged(caplog, logging.DEBUG)
 
 
-def test_invalid_values_are_not_quoted(seeded, caplog):
-    with caplog.at_level(logging.INFO, logger="sindit"):
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"uri": NODE, "assetProperties": INTERNAL},
+        {"uri": {"password": INTERNAL}, "label": "x"},
+    ],
+)
+def test_invalid_values_are_not_quoted(seeded, caplog, body):
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
         response = seeded.client.post(
-            "/kg/node",
-            json={"uri": NODE, "assetProperties": INTERNAL},
-            headers=_auth(seeded, "alice"),
+            "/kg/node", json=body, headers=_auth(seeded, "alice")
         )
 
     assert response.status_code == 422, response.text
-    assert "hunter2" not in response.text + _logged(caplog, logging.INFO)
+    assert "hunter2" not in response.text + _logged(caplog, logging.DEBUG)
 
 
 def test_a_cause_suppressed_with_from_none_is_not_followed():
@@ -444,7 +449,17 @@ def test_refused_credentials_are_a_generic_401(error, call, caplog):
     assert "hunter2" not in messages
 
 
-@pytest.mark.parametrize("answer", [{}, None, {"email": "x"}])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        None,
+        {"email": "x"},
+        {"preferred_username": ""},
+        {"preferred_username": "  "},
+        {"preferred_username": None},
+    ],
+)
 def test_an_accepted_token_without_a_username_is_503(answer):
     """Keycloak accepted the token; its answer lacks the username: the
     server's configuration, not a reason to log out (review of !41)."""

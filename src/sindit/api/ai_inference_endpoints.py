@@ -63,7 +63,7 @@ def create_ai_inference_property(
             )
         return {"result": result}
     except Exception as exc:
-        raise api_error(exc, f"saving AIInferenceProperty {node.uri}")
+        raise api_error(exc, "saving AIInferenceProperty")
 
 
 @app.get(
@@ -90,7 +90,7 @@ def get_ai_inference_property(
     except HTTPException:
         raise
     except Exception as exc:
-        raise api_error(exc, f"loading AIInferenceProperty {node_uri}")
+        raise api_error(exc, "loading AIInferenceProperty")
 
 
 @app.get(
@@ -144,7 +144,7 @@ def invoke_inference(
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
     except Exception as exc:
         # Not an inference property: 404; GraphDB down: 503 (BE-32).
-        raise api_error(exc, f"invoking inference for {property_uri}")
+        raise api_error(exc, "invoking inference")
 
 
 @app.post("/ai_inference/refresh", tags=["AI"])

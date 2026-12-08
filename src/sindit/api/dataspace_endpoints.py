@@ -160,7 +160,7 @@ def _get_dataspace_node_or_404(uri: str, ws: RequestWorkspace) -> DataspaceManag
         node = ws.kg.get_dataspace_node_by_uri(uri)
     except Exception as e:
         # Not stored or of another class: 404; GraphDB down: 503 (BE-32).
-        raise api_error(e, f"loading dataspace node {uri}")
+        raise api_error(e, "loading dataspace node")
     if not isinstance(node, DataspaceManagement):
         raise HTTPException(
             status_code=404, detail=f"DataspaceManagement node {uri} not found"
@@ -323,7 +323,7 @@ def delete_dataspace_management(
             result = ws.kg.delete_node(node_uri)
         except Exception as e:
             reconcile_dataspace(ws.uri, node_uri)
-            raise api_error(e, f"deleting dataspace node {node_uri}")
+            raise api_error(e, "deleting dataspace node")
         forget_dataspace(ws.uri, node_uri)
     return {"result": result}
 
@@ -354,7 +354,7 @@ def test_dataspace_connection(
             connector.update_connection_status(healthy)
             return {"healthy": healthy}
         except Exception as e:
-            raise api_error(e, f"testing dataspace {uri}")
+            raise api_error(e, "testing dataspace")
 
 
 @app.post("/dataspace/publish", tags=["Dataspace"])
@@ -429,7 +429,7 @@ def publish_nodes_to_dataspace(
                 "failed": failed,
             }
         except Exception as e:
-            raise api_error(e, f"publishing to dataspace {uri}")
+            raise api_error(e, "publishing to dataspace")
 
 
 @app.delete("/dataspace/publish", tags=["Dataspace"])
@@ -469,7 +469,7 @@ def unpublish_nodes_from_dataspace(
                         unpublished.append(node_uri)
             return {"requested": payload.node_uris, "unpublished": unpublished}
         except Exception as e:
-            raise api_error(e, f"unpublishing from dataspace {uri}")
+            raise api_error(e, "unpublishing from dataspace")
 
 
 @app.post("/dataspace/sync", tags=["Dataspace"])
@@ -500,7 +500,7 @@ def sync_dataspace(
         except HTTPException:
             raise
         except Exception as e:
-            raise api_error(e, f"syncing dataspace {uri}")
+            raise api_error(e, "syncing dataspace")
 
 
 @app.get("/dataspace/catalog", tags=["Dataspace"])
@@ -534,7 +534,7 @@ def get_dataspace_catalog(
             if asset_belongs_to(a, connector.uri, connector.sindit_workspace_uri)
         ]
     except Exception as e:
-        raise api_error(e, f"listing catalog for {uri}")
+        raise api_error(e, "listing catalog")
 
 
 @app.get("/dataspace/node", tags=["Dataspace"])

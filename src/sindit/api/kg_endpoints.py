@@ -102,7 +102,7 @@ def get_node_by_uri(
         # The caller's workspace, whatever other requests do (BE-01).
         return workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
-        raise api_error(e, f"getting node by URI {node_uri}")
+        raise api_error(e, "getting node")
 
 
 @app.get(
@@ -127,7 +127,7 @@ def get_nodes_by_type(
             type_uri, depth=depth, skip=skip, limit=limit
         )
     except Exception as e:
-        raise api_error(e, f"getting node by type {type_uri}")
+        raise api_error(e, "getting node")
 
 
 # get all nodes
@@ -192,7 +192,7 @@ def delete_node(
 
         return {"result": result}
     except Exception as e:
-        raise api_error(e, f"deleting node by URI {node_uri}")
+        raise api_error(e, "deleting node")
 
 
 # SINDITKG
@@ -222,7 +222,7 @@ def create_sindit_kg(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 @app.post("/kg/asset", tags=["Knowledge Graph"])
@@ -250,7 +250,7 @@ def create_asset(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 @app.post("/kg/connection", tags=["Knowledge Graph"])
@@ -297,7 +297,7 @@ def create_connection(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving connection node {node.uri}")
+        raise api_error(e, "saving connection node")
 
 
 # AbstractAssetProperty
@@ -335,7 +335,7 @@ def create_asset_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 # DatabaseProperty
@@ -373,7 +373,7 @@ def create_database_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 def _check_streaming_paths(node) -> None:
@@ -424,7 +424,7 @@ def create_streaming_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 # TimeseriesProperty
@@ -462,7 +462,7 @@ def create_timeseries_property(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 # File
@@ -503,7 +503,7 @@ def create_file(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 # S3 File object
@@ -543,7 +543,7 @@ def create_s3_object(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 @app.post("/kg/property_collection", tags=["Knowledge Graph"])
@@ -584,7 +584,7 @@ def create_property_collection(
     except NodeExists as e:
         raise node_exists_error(e)
     except Exception as e:
-        raise api_error(e, f"saving node {node.uri}")
+        raise api_error(e, "saving node")
 
 
 @app.post("/kg/node", tags=["Knowledge Graph"])
@@ -649,7 +649,7 @@ def update_node(
             _refresh_runtime(node["uri"], changed, workspace)
             return {"result": result}
     except Exception as e:
-        raise api_error(e, f"updating node {node.get('uri')}")
+        raise api_error(e, "updating node")
 
 
 # Keys whose values no runtime (connector or property) reads when it is
@@ -801,7 +801,7 @@ def stream_property(
         )
 
     except Exception as e:
-        raise api_error(e, f"streaming node {node_uri}")
+        raise api_error(e, "streaming node")
 
 
 @app.get(

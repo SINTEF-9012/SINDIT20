@@ -62,7 +62,7 @@ def create_ai_deployment(
             )
         return {"result": result}
     except Exception as e:
-        raise api_error(e, f"saving AI deployment node {node.uri}")
+        raise api_error(e, "saving AI deployment node")
 
 
 @app.get(
@@ -87,7 +87,7 @@ def get_ai_deployment(
     try:
         node = workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
-        raise api_error(e, f"getting AI deployment node {node_uri}")
+        raise api_error(e, "getting AI deployment node")
     if not isinstance(node, AIModelDeployment):
         # Another class would fail the response model with a 500 (BE-32).
         raise HTTPException(status_code=404, detail=NOT_FOUND)
