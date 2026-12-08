@@ -799,7 +799,10 @@ def test_an_on_demand_inference_of_a_refused_deployment_answers_422(
         )
     )
     node = kg.load_node_by_uri(deployment)
-    assert setup_ai.update_deployment_invoker(node, username="alice", kg_connector=kg) is None
+    assert (
+        setup_ai.update_deployment_invoker(node, username="alice", kg_connector=kg)
+        is None
+    )
     monkeypatch.setattr(
         setup_ai, "update_inference_property_node", lambda *a, **kw: None
     )
@@ -841,7 +844,9 @@ def test_a_refused_dataspace_saved_again_keeps_callbacks_closed_meanwhile(
     )
     kg.save_node(node)
     try:
-        assert setup.update_dataspace_node(node, username="alice", kg_connector=kg) is None
+        assert (
+            setup.update_dataspace_node(node, username="alice", kg_connector=kg) is None
+        )
         policy("internal.test")
         seen = []
         build = setup._build_connector_from_node
