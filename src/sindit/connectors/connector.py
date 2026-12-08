@@ -1,5 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
+from datetime import datetime
+import json
 import threading
 from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel, URIRefNode
 from sindit.util.log import logger
@@ -139,6 +141,16 @@ class Connector:
                 self.kg_connector.set_connection_status(self.uri, is_connected)
 
 
+def _json_text(value) -> str:
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
+def _json_ready(value):
+    """``value`` as JSON holds it: dates as ISO text, and other values JSON
+    has no type for (decimals, numpy integers) as text."""
+    return json.loads(json.dumps(value, default=_json_text))
+
+
 class Property(ABC):
     connector: Connector = None
     uri: str = None
@@ -175,7 +187,6 @@ class Property(ABC):
 
             if node is not None:
                 data_type = node.propertyDataType
-                node_value = None
 
                 if isinstance(data_type, URIRefNode):
                     data_type = data_type.uri
@@ -184,15 +195,23 @@ class Property(ABC):
                     data_type = str(data_type)
 
                 if isinstance(value, dict):
-                    node_value = {}
-                    for key, item in value.items():
-                        node_value[key] = RDFModel.reverse_to_type(item, data_type)
+                    # Members converted one by one; the value stays JSON
+                    # (BE-56).
+                    value = _json_ready(
+                        {
+                            key: RDFModel.reverse_to_type(item, data_type)
+                            for key, item in value.items()
+                        }
+                    )
+                    stored = value
+                elif isinstance(value, (list, tuple)):
+                    # One JSON text, not Python's repr of the list (BE-56).
+                    value = stored = json.dumps(_json_ready(list(value)))
                 else:
-                    node_value = RDFModel.reverse_to_type(value, data_type)
+                    stored = RDFModel.typed_literal(value, data_type)
+                    value = RDFModel.reverse_to_type(value, data_type)
 
-                value = node_value
-
-                node.propertyValue = value
+                node.propertyValue = stored
                 node.propertyValueTimestamp = timestamp
 
                 try:
