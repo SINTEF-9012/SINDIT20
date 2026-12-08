@@ -3858,10 +3858,11 @@ def test_a_stored_uri_is_matched_before_a_name(two_workspaces, registry):
     assert _label(api, "alice", "plant-Hall") == "plant-hall node"
 
 
-def test_a_workspace_name_outside_latin_1_is_sent_percent_encoded(fresh):
+def test_a_workspace_name_outside_latin_1_is_sent_percent_encoded(fresh, registry):
     """Browsers send only Latin-1 in headers: a name /ws/switch accepts with
     other characters is sent as percent-encoded UTF-8 (encodeURIComponent),
-    in its name or URI form; non-browser clients may send UTF-8 bytes."""
+    in its name or URI form. The value is decoded before anything else, so
+    it never selects the workspace its encoded text gives as a name."""
     api = fresh
     home = _home(api, "alice")
     name = "\u5de5\u5834"  # "factory" in Japanese
@@ -3874,19 +3875,25 @@ def test_a_workspace_name_outside_latin_1_is_sent_percent_encoded(fresh):
         "/ws/switch", params={"workspace_name": home}, headers=_auth(api, "alice")
     )
     assert response.status_code == 200, response.text
+    # The name /ws/switch gives the encoded text ("%" becomes "-").
+    encoded_name = quote(name).replace("%", "-")
+    encoded_uri = api.workspaces["alice"].rsplit("/", 1)[0] + "/" + encoded_name
+    registry(encoded_name, encoded_uri)
     api.kg.for_graph(uri).save_node(AbstractAsset(uri=NODE, label="factory node"))
+    api.kg.for_graph(encoded_uri).save_node(
+        AbstractAsset(uri=NODE, label="encoded-name node")
+    )
     _in_graph(api, "alice").save_node(AbstractAsset(uri=NODE, label="first node"))
 
     assert _label(api, "alice", quote(name)) == "factory node"
     assert _label(api, "alice", quote(uri, safe="")) == "factory node"
-    response = api.client.get(
-        "/kg/node",
-        params={"node_uri": NODE},
-        headers={**_auth(api, "alice"), "X-Workspace": name.encode("utf-8")},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["label"] == "factory node"
+    assert _label(api, "alice", encoded_name) == "encoded-name node"
     assert _label(api, "alice") == "first node"
+    # A value that is not percent-encoded UTF-8 names no workspace.
+    response = api.client.get(
+        "/kg/node", params={"node_uri": NODE}, headers=_as(api, "alice", "%FF")
+    )
+    assert response.status_code == 403, response.text
 
 
 def test_ws_get_answers_the_workspace_of_the_header(two_workspaces):
