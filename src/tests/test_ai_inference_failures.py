@@ -183,6 +183,21 @@ def test_a_step_that_calls_no_model_raises(kg, monkeypatch, fields, status):
     assert str(kg.load_node_by_uri(PREDICTION).propertyValue) == "old"
 
 
+def test_every_input_is_checked_before_one_is_read(kg, monkeypatch):
+    """A malformed second URI is found before the first input is read."""
+    node = _prediction(kg, inputMapping={"a": EX + "not-stored", "b": "http://bad uri"})
+    invoker = _invoker(kg)
+    monkeypatch.setattr(
+        kg, "load_node_by_uri", lambda *a, **kw: pytest.fail("an input was read")
+    )
+    prop = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
+
+    with pytest.raises(InferenceFailed) as raised:
+        prop.update_value(invoker, node=node, raise_errors=True)
+
+    assert raised.value.status_code == 422
+
+
 def test_a_result_that_cannot_be_stored_raises(kg, monkeypatch):
     """The model answered, but the write failed: an error, not success."""
     node = _prediction(kg, propertyValue="old")
