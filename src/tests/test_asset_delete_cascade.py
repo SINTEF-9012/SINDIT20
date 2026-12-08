@@ -42,6 +42,12 @@ MEMBER = EX + "pump-speed"
 RELATED = EX + "pump-flow"
 
 
+@pytest.fixture
+def cascade(fresh):  # noqa: F811 - the route harness, imported above
+    """An empty graph and no runtimes (``fresh`` of test_workspace_isolation)."""
+    return fresh
+
+
 def _mqtt_property(uri):
     return {
         "uri": uri,
@@ -68,82 +74,82 @@ def _collection(uri, *properties):
     }
 
 
-def _stored(api, user, uri):
-    graph = api.kg_service.dataset.graph(URIRef(api.workspaces[user]))
+def _stored(env, user, uri):
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces[user]))
     return (URIRef(uri), None, None) in graph
 
 
-def _running(api, user, uri):
+def _running(env, user, uri):
     """The runtime of property ``uri`` in ``user``'s workspace, attached to
     its connection; None when it has none."""
-    runtime = api.connectors.properties.get(_key(api, user, uri))
+    runtime = env.connectors.properties.get(_key(env, user, uri))
     if runtime is None:
         return None
-    connector = api.connectors.connections[_key(api, user, CONNECTION)]
+    connector = env.connectors.connections[_key(env, user, CONNECTION)]
     assert connector._observers.get(uri) is runtime
     return runtime
 
 
-def _mqtt_properties(api, user, *uris):
-    _post(api, user, "/kg/connection", _mqtt_connection("broker.invalid"))
+def _mqtt_properties(env, user, *uris):
+    _post(env, user, "/kg/connection", _mqtt_connection("broker.invalid"))
     for uri in uris:
-        _post(api, user, "/kg/streaming_property", _mqtt_property(uri))
-        assert _running(api, user, uri) is not None
+        _post(env, user, "/kg/streaming_property", _mqtt_property(uri))
+        assert _running(env, user, uri) is not None
 
 
-def test_an_assets_own_mqtt_property_is_deleted_and_stops(fresh):
+def test_an_assets_own_mqtt_property_is_deleted_and_stops(cascade):
     """The asset's only property goes with it, and its runtime is detached
     from the connection, which keeps running."""
-    api = fresh
-    _mqtt_properties(api, "alice", OWN)
-    _post(api, "alice", "/kg/asset", _asset(ASSET, OWN))
-    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    env = cascade
+    _mqtt_properties(env, "alice", OWN)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
+    connector = env.connectors.connections[_key(env, "alice", CONNECTION)]
 
-    _delete(api, "alice", ASSET)
+    _delete(env, "alice", ASSET)
 
-    assert not _stored(api, "alice", ASSET)
-    assert not _stored(api, "alice", OWN)
-    assert _running(api, "alice", OWN) is None
+    assert not _stored(env, "alice", ASSET)
+    assert not _stored(env, "alice", OWN)
+    assert _running(env, "alice", OWN) is None
     assert OWN not in connector._observers
-    assert _stored(api, "alice", CONNECTION)
-    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is connector
+    assert _stored(env, "alice", CONNECTION)
+    assert env.connectors.connections[_key(env, "alice", CONNECTION)] is connector
 
 
-def test_a_property_shared_by_two_assets_survives_the_first_delete(fresh):
+def test_a_property_shared_by_two_assets_survives_the_first_delete(cascade):
     """A property the other asset lists stays, running and listed there;
     deleting the other asset too deletes it."""
-    api = fresh
-    _mqtt_properties(api, "alice", OWN, SHARED)
-    _post(api, "alice", "/kg/asset", _asset(ASSET, OWN, SHARED))
-    _post(api, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN, SHARED))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
 
-    _delete(api, "alice", ASSET)
+    _delete(env, "alice", ASSET)
 
-    assert not _stored(api, "alice", OWN)
-    assert _stored(api, "alice", SHARED)
-    assert _running(api, "alice", SHARED) is not None
-    other = _in_graph(api, "alice").load_node_by_uri(OTHER_ASSET)
+    assert not _stored(env, "alice", OWN)
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
+    other = _in_graph(env, "alice").load_node_by_uri(OTHER_ASSET)
     assert [str(p.uri) for p in other.assetProperties] == [SHARED]
 
-    _delete(api, "alice", OTHER_ASSET)
+    _delete(env, "alice", OTHER_ASSET)
 
-    assert not _stored(api, "alice", SHARED)
-    assert _running(api, "alice", SHARED) is None
+    assert not _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is None
 
 
-def test_a_property_a_relationship_points_to_survives(fresh):
+def test_a_property_a_relationship_points_to_survives(cascade):
     """A relationship from another node to the property is a reference too;
     one between the asset and its own property is deleted with them."""
-    api = fresh
-    _mqtt_properties(api, "alice", OWN, RELATED)
-    _post(api, "alice", "/kg/asset", _asset(ASSET, OWN, RELATED))
-    _post(api, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, RELATED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN, RELATED))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
     for uri, source, target in (
         (EX + "valve-uses-flow", OTHER_ASSET, RELATED),
         (EX + "pump-monitors-temperature", ASSET, OWN),
     ):
         _post(
-            api,
+            env,
             "alice",
             "/kg/relationship",
             {
@@ -153,133 +159,135 @@ def test_a_property_a_relationship_points_to_survives(fresh):
             },
         )
 
-    _delete(api, "alice", ASSET)
+    _delete(env, "alice", ASSET)
 
-    assert not _stored(api, "alice", OWN)
-    assert not _stored(api, "alice", EX + "pump-monitors-temperature")
-    assert _stored(api, "alice", RELATED)
-    assert _running(api, "alice", RELATED) is not None
-    assert _stored(api, "alice", EX + "valve-uses-flow")
+    assert not _stored(env, "alice", OWN)
+    assert not _stored(env, "alice", EX + "pump-monitors-temperature")
+    assert _stored(env, "alice", RELATED)
+    assert _running(env, "alice", RELATED) is not None
+    assert _stored(env, "alice", EX + "valve-uses-flow")
 
 
-def test_a_collections_own_properties_go_with_it(fresh):
+def test_a_collections_own_properties_go_with_it(cascade):
     """Deleting a collection deletes its unshared members; one another asset
     lists stays."""
-    api = fresh
-    _mqtt_properties(api, "alice", MEMBER, SHARED)
-    _post(api, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER, SHARED))
-    _post(api, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER, SHARED)
+    _post(
+        env, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER, SHARED)
+    )
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
 
-    _delete(api, "alice", COLLECTION)
+    _delete(env, "alice", COLLECTION)
 
-    assert not _stored(api, "alice", COLLECTION)
-    assert not _stored(api, "alice", MEMBER)
-    assert _running(api, "alice", MEMBER) is None
-    assert _stored(api, "alice", SHARED)
-    assert _running(api, "alice", SHARED) is not None
+    assert not _stored(env, "alice", COLLECTION)
+    assert not _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is None
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
 
 
-def test_an_assets_collection_goes_with_its_members(fresh):
+def test_an_assets_collection_goes_with_its_members(cascade):
     """An asset's own collection is one of its properties: it goes, with its
     own members; a member the asset also lists directly is its own too."""
-    api = fresh
-    _mqtt_properties(api, "alice", OWN, MEMBER, SHARED)
-    _post(api, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER, OWN))
-    _post(api, "alice", "/kg/asset", _asset(ASSET, COLLECTION, OWN, SHARED))
-    _post(api, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, MEMBER, SHARED)
+    _post(env, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER, OWN))
+    _post(env, "alice", "/kg/asset", _asset(ASSET, COLLECTION, OWN, SHARED))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
 
-    _delete(api, "alice", ASSET)
+    _delete(env, "alice", ASSET)
 
     for uri in (ASSET, COLLECTION, MEMBER, OWN):
-        assert not _stored(api, "alice", uri), uri
-    assert _running(api, "alice", MEMBER) is None
-    assert _running(api, "alice", OWN) is None
-    assert _stored(api, "alice", SHARED)
+        assert not _stored(env, "alice", uri), uri
+    assert _running(env, "alice", MEMBER) is None
+    assert _running(env, "alice", OWN) is None
+    assert _stored(env, "alice", SHARED)
 
 
-def test_references_count_in_the_callers_workspace_only(fresh):
+def test_references_count_in_the_callers_workspace_only(cascade):
     """Bob's asset listing the same property URI in his workspace keeps
     nothing of Alice's; his property and its runtime are left alone."""
-    api = fresh
+    env = cascade
     for user in ("alice", "bob"):
-        _mqtt_properties(api, user, OWN)
-        _post(api, user, "/kg/asset", _asset(ASSET, OWN))
-    _post(api, "bob", "/kg/asset", _asset(OTHER_ASSET, OWN))
+        _mqtt_properties(env, user, OWN)
+        _post(env, user, "/kg/asset", _asset(ASSET, OWN))
+    _post(env, "bob", "/kg/asset", _asset(OTHER_ASSET, OWN))
 
-    _delete(api, "alice", ASSET)
+    _delete(env, "alice", ASSET)
 
-    assert not _stored(api, "alice", OWN)
-    assert _running(api, "alice", OWN) is None
-    assert _stored(api, "bob", ASSET)
-    assert _stored(api, "bob", OWN)
-    assert _running(api, "bob", OWN) is not None
+    assert not _stored(env, "alice", OWN)
+    assert _running(env, "alice", OWN) is None
+    assert _stored(env, "bob", ASSET)
+    assert _stored(env, "bob", OWN)
+    assert _running(env, "bob", OWN) is not None
 
 
 def test_each_deleted_property_is_unpublished_from_the_dataspaces_listing_it(
-    fresh, monkeypatch
+    cascade, monkeypatch
 ):
     """The lists are read for the asset and every property it takes before
     anything is deleted; each node is then unpublished from its own."""
-    api = fresh
-    _mqtt_properties(api, "alice", OWN, SHARED)
-    _post(api, "alice", "/kg/asset", _asset(ASSET, OWN, SHARED))
-    _post(api, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN, SHARED))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
     dataspace = EX + "dataspace"
     read, unpublished = [], []
 
     def listing(node_uri, *, kg_connector):
-        assert kg_connector.get_graph_uri() == api.workspaces["alice"]
-        assert _stored(api, "alice", node_uri)
-        assert _stored(api, "alice", ASSET), "read before any delete"
+        assert kg_connector.get_graph_uri() == env.workspaces["alice"]
+        assert _stored(env, "alice", node_uri)
+        assert _stored(env, "alice", ASSET), "read before any delete"
         read.append(node_uri)
         return [dataspace]
 
     def unpublish(node_uri, dataspace_uris, *, workspace_uri):
-        assert workspace_uri == api.workspaces["alice"]
+        assert workspace_uri == env.workspaces["alice"]
         unpublished.append((node_uri, dataspace_uris))
 
-    monkeypatch.setattr(api.kg_endpoints, "dataspaces_listing_node", listing)
-    monkeypatch.setattr(api.kg_endpoints, "unpublish_node_from_dataspaces", unpublish)
+    monkeypatch.setattr(env.kg_endpoints, "dataspaces_listing_node", listing)
+    monkeypatch.setattr(env.kg_endpoints, "unpublish_node_from_dataspaces", unpublish)
 
-    _delete(api, "alice", ASSET)
+    _delete(env, "alice", ASSET)
 
     assert sorted(read) == sorted([ASSET, OWN])
     assert sorted(unpublished) == sorted([(ASSET, [dataspace]), (OWN, [dataspace])])
 
 
-def test_a_failed_dataspace_read_deletes_nothing(fresh, monkeypatch):
-    api = fresh
-    _mqtt_properties(api, "alice", OWN)
-    _post(api, "alice", "/kg/asset", _asset(ASSET, OWN))
+def test_a_failed_dataspace_read_deletes_nothing(cascade, monkeypatch):
+    env = cascade
+    _mqtt_properties(env, "alice", OWN)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
 
     def listing(node_uri, *, kg_connector):
         if node_uri == OWN:
             raise RuntimeError("dataspace node unreadable")
         return []
 
-    monkeypatch.setattr(api.kg_endpoints, "dataspaces_listing_node", listing)
+    monkeypatch.setattr(env.kg_endpoints, "dataspaces_listing_node", listing)
 
-    response = api.client.delete(
-        "/kg/node", params={"node_uri": ASSET}, headers=_auth(api, "alice")
+    response = env.client.delete(
+        "/kg/node", params={"node_uri": ASSET}, headers=_auth(env, "alice")
     )
 
     assert response.status_code == 500
-    assert _stored(api, "alice", ASSET)
-    assert _stored(api, "alice", OWN)
-    assert _running(api, "alice", OWN) is not None
+    assert _stored(env, "alice", ASSET)
+    assert _stored(env, "alice", OWN)
+    assert _running(env, "alice", OWN) is not None
 
 
 @pytest.mark.parametrize("failing", [MEMBER, COLLECTION, ASSET])
 def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
-    fresh, monkeypatch, failing
+    cascade, monkeypatch, failing
 ):
     """Whichever node's delete fails, the asset is still stored with what is
     left of its own properties, and sending the delete again removes them."""
-    api = fresh
-    _mqtt_properties(api, "alice", OWN, MEMBER)
-    _post(api, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER))
-    _post(api, "alice", "/kg/asset", _asset(ASSET, COLLECTION, OWN))
-    connector_class = type(_in_graph(api, "alice"))
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, MEMBER)
+    _post(env, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER))
+    _post(env, "alice", "/kg/asset", _asset(ASSET, COLLECTION, OWN))
+    connector_class = type(_in_graph(env, "alice"))
     delete_node = connector_class.delete_node
 
     def failing_delete(self, node_uri):
@@ -288,17 +296,17 @@ def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
         return delete_node(self, node_uri)
 
     monkeypatch.setattr(connector_class, "delete_node", failing_delete)
-    response = api.client.delete(
-        "/kg/node", params={"node_uri": ASSET}, headers=_auth(api, "alice")
+    response = env.client.delete(
+        "/kg/node", params={"node_uri": ASSET}, headers=_auth(env, "alice")
     )
     assert response.status_code == 500
-    assert _stored(api, "alice", ASSET)
-    assert _stored(api, "alice", failing)
+    assert _stored(env, "alice", ASSET)
+    assert _stored(env, "alice", failing)
 
     monkeypatch.setattr(connector_class, "delete_node", delete_node)
-    _delete(api, "alice", ASSET)
+    _delete(env, "alice", ASSET)
 
     for uri in (ASSET, COLLECTION, MEMBER, OWN):
-        assert not _stored(api, "alice", uri), uri
-    assert _running(api, "alice", OWN) is None
-    assert _running(api, "alice", MEMBER) is None
+        assert not _stored(env, "alice", uri), uri
+    assert _running(env, "alice", OWN) is None
+    assert _running(env, "alice", MEMBER) is None
