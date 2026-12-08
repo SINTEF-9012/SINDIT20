@@ -206,7 +206,9 @@ def _delete_one(node_uri, node, publishing, workspace: RequestWorkspace) -> bool
     # Best-effort unpublish through those dataspaces only.
     unpublish_node_from_dataspaces(node_uri, publishing, workspace_uri=workspace.uri)
     try:
-        return workspace.kg.delete_node(node_uri)
+        return workspace.kg.delete_node(
+            node_uri, with_inline=isinstance(node, (AbstractAsset, PropertyCollection))
+        )
     finally:
         _stop_runtime(node_uri, node, workspace)
 

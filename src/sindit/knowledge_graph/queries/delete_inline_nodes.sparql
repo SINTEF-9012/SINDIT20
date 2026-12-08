@@ -1,0 +1,18 @@
+# Delete the blank nodes (inline collections) only [node_uri] refers to, one
+# level, with the node they belong to (BE-72).
+DELETE {
+  GRAPH [graph_uri] {
+    ?inline ?p ?o .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    [node_uri] ?link ?inline .
+    FILTER (isBlank(?inline))
+    FILTER NOT EXISTS {
+      ?other ?otherLink ?inline .
+      FILTER (?other != [node_uri])
+    }
+    ?inline ?p ?o .
+  }
+}

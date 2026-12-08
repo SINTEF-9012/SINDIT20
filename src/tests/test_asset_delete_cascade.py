@@ -310,9 +310,9 @@ def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
         lambda uri, dataspaces, *, workspace_uri: unpublished.append(uri),
     )
 
-    def failing_delete(self, node_uri):
+    def failing_delete(self, node_uri, **kwargs):
         if str(node_uri) != failing:
-            return delete_node(self, node_uri)
+            return delete_node(self, node_uri, **kwargs)
         if failing == MEMBER:
             # A refresh starts the property again before the graph delete.
             env.connectors.update_property_node(
@@ -320,7 +320,7 @@ def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
             )
             assert _running(env, "alice", MEMBER) is not None
         if applied:
-            delete_node(self, node_uri)
+            delete_node(self, node_uri, **kwargs)
         raise RuntimeError("graph unavailable")
 
     monkeypatch.setattr(connector_class, "delete_node", failing_delete)
@@ -408,12 +408,13 @@ def test_an_inline_collections_own_properties_go_with_the_asset(cascade):
     _post(env, "alice", "/kg/asset", _asset(ASSET, SHARED))
     _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
     graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
-    _inline_collection(graph, ASSET, MEMBER)
+    inline = _inline_collection(graph, ASSET, MEMBER)
     _inline_collection(graph, OTHER_ASSET, SHARED)
 
     _delete(env, "alice", ASSET)
 
     assert not _stored(env, "alice", ASSET)
+    assert (inline, None, None) not in graph
     assert not _stored(env, "alice", MEMBER)
     assert _running(env, "alice", MEMBER) is None
     assert _stored(env, "alice", SHARED)
@@ -461,3 +462,46 @@ def test_a_delete_with_nothing_to_unpublish_reads_no_dataspace():
         )
         with pytest.raises(RuntimeError):
             setup_dataspace.dataspaces_listing_nodes([OWN], kg_connector=Unreadable())
+
+
+def test_a_property_left_in_a_deleted_inline_collection_goes_with_its_last_owner(
+    cascade,
+):
+    """The asset's inline collection is deleted with it, so the property
+    another asset lists stays, and goes when that asset is deleted too."""
+    env = cascade
+    _mqtt_properties(env, "alice", SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET, SHARED))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(graph, ASSET, SHARED)
+
+    _delete(env, "alice", ASSET)
+
+    assert (inline, None, None) not in graph
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
+
+    _delete(env, "alice", OTHER_ASSET)
+
+    assert not _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is None
+
+
+def test_an_inline_collection_another_node_refers_to_keeps_its_properties(cascade):
+    """An inline collection that a surviving node also refers to (by any
+    link) is not the asset's alone: it and its properties stay."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(graph, ASSET, MEMBER)
+    graph.add((URIRef(OTHER_ASSET), RDFS.seeAlso, inline))
+
+    _delete(env, "alice", ASSET)
+
+    assert not _stored(env, "alice", ASSET)
+    assert (inline, None, None) in graph
+    assert _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is not None
