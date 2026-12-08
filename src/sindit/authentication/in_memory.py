@@ -324,7 +324,9 @@ class InMemoryAuthService(AuthService):
         but without the password, the account file (as loaded at startup)
         has the account under its own name, with a usable password hash, and
         not disabled (B4.5)."""
-        account = self.users_db.get(username) if isinstance(self.users_db, dict) else None
+        account = (
+            self.users_db.get(username) if isinstance(self.users_db, dict) else None
+        )
         if not _names_its_key(username, account) or not self._has_usable_hash(account):
             return False
         try:
