@@ -1,2 +1,3 @@
 environment_and_configuration/*.properties
 environment_and_configuration/workspace.json
+environment_and_configuration/refresh_tokens.json

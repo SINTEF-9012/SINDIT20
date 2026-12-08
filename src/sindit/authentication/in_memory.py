@@ -9,6 +9,12 @@ from sindit.util.environment_and_configuration import (
 import base64
 from sindit.authentication.authentication_service import AuthService
 from sindit.authentication.workspace_service import graph_name
+from sindit.authentication.refresh_tokens import (
+    REFRESH_TOKEN_FILE,
+    RefreshRefused,
+    RefreshStoreError,
+    RefreshTokenStore,
+)
 import jwt
 import os
 from passlib.context import CryptContext
@@ -136,6 +142,10 @@ class InMemoryAuthService(AuthService):
             _workspace_path
             if os.path.isabs(_workspace_path)
             else os.path.join(_base, _workspace_path)
+        )
+        # Beside the workspace registry: ./data_sindit with Docker (decision 32).
+        self.refresh_tokens = RefreshTokenStore(
+            os.path.join(os.path.dirname(self.WORKSPACE_PATH), REFRESH_TOKEN_FILE)
         )
         # read users from file, create file if it does not exist. The file
         # holds password hashes: it is created with mode 0600, and an existing
@@ -272,7 +282,7 @@ class InMemoryAuthService(AuthService):
         encoded_jwt = jwt.encode(to_encode, self.SECRET_KEY, algorithm=self.ALGORITHM)
         return encoded_jwt
 
-    def create_access_token(self, username: str, password: str) -> str:
+    def create_access_token(self, username: str, password: str) -> Token:
         user = self.authenticate_user(self.users_db, username, password)
         if not user:
             raise HTTPException(
@@ -280,11 +290,54 @@ class InMemoryAuthService(AuthService):
                 detail="Incorrect username or password",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        try:
+            refresh = self.refresh_tokens.issue(user.username)
+        except RefreshStoreError:
+            # The password login still works; the client signs in again when
+            # the access token expires.
+            refresh = None
+        return self._token_pair(user.username, refresh)
+
+    def _token_pair(self, username: str, refresh) -> Token:
         access_token_expires = timedelta(minutes=self.ACCESS_TOKEN_EXPIRE_MINUTES)
         access_token = self.create_token(
-            data={"sub": user.username}, expires_delta=access_token_expires
+            data={"sub": username}, expires_delta=access_token_expires
         )
-        return Token(access_token=access_token, token_type="bearer")
+        return Token(
+            access_token=access_token,
+            token_type="bearer",
+            expires_in=int(access_token_expires.total_seconds()),
+            refresh_token=refresh.token if refresh else None,
+            refresh_expires_in=refresh.expires_in if refresh else None,
+        )
+
+    def _may_sign_in(self, username: str) -> bool:
+        """Whether *username* may still get tokens: the account exists as
+        loaded and is not disabled (B4.5)."""
+        user = self.get_user(self.users_db, username)
+        return user is not None and not user.disabled
+
+    def refresh_access_token(self, refresh_token: str) -> Token:
+        """Spend *refresh_token* and return a new access and refresh token
+        (X-03). 401 for an unknown, expired or spent token or an account that
+        may no longer sign in; 503 if the new token cannot be stored."""
+        try:
+            refresh = self.refresh_tokens.rotate(refresh_token, self._may_sign_in)
+        except RefreshRefused:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired refresh token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        except RefreshStoreError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The token could not be refreshed; try again",
+            )
+        return self._token_pair(refresh.username, refresh)
+
+    def logout(self, refresh_token: str) -> None:
+        self.refresh_tokens.revoke(refresh_token)
 
     def verify_token(self, token: str) -> User:
         credentials_exception = HTTPException(

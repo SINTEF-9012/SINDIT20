@@ -32,15 +32,36 @@ class KeycloakAuthService(AuthService):
             client = self._local.client = KeycloakOpenID(**self._settings)
         return client
 
-    def create_access_token(self, username: str, password: str) -> str:
+    def create_access_token(self, username: str, password: str) -> Token:
         """
         Authenticate the user using Keycloak and return an access token.
         """
         try:
-            token = self._client().token(username, password)
-            return Token(access_token=token["access_token"], token_type="bearer")
+            answer = self._client().token(username, password)
         except Exception as e:
             raise _keycloak_error(e, "Login", "Incorrect username or password")
+        return _token(answer, "Login")
+
+    def refresh_access_token(self, refresh_token: str) -> Token:
+        """A new token pair from Keycloak for *refresh_token* (X-03): 401 if
+        Keycloak refuses it (expired, revoked, already used with rotation),
+        503 if Keycloak is not available."""
+        try:
+            answer = self._client().refresh_token(refresh_token)
+        except Exception as e:
+            raise _keycloak_error(e, "Token refresh", REFRESH_REFUSED)
+        return _token(answer, "Token refresh")
+
+    def logout(self, refresh_token: str) -> None:
+        """End the Keycloak session of *refresh_token*. A token Keycloak
+        refuses (the session has ended already) is not an error; Keycloak
+        not available is (503)."""
+        try:
+            self._client().logout(refresh_token)
+        except Exception as e:
+            error = _keycloak_error(e, "Logout", REFRESH_REFUSED)
+            if error.status_code != status.HTTP_401_UNAUTHORIZED:
+                raise error
 
     def verify_token(self, token: str) -> User:
         """
@@ -67,6 +88,31 @@ class KeycloakAuthService(AuthService):
 
 
 UNAVAILABLE = "The authentication service is not available"
+REFRESH_REFUSED = "Invalid or expired refresh token"
+
+
+def _seconds(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _token(answer, what: str) -> Token:
+    """The ``Token`` of Keycloak's token answer, with its refresh token and
+    lifetimes passed through (X-03); 503 if the answer has no access token."""
+    try:
+        access_token = answer["access_token"]
+        if not isinstance(access_token, str) or not access_token:
+            raise ValueError("no access token")
+        refresh_token = answer.get("refresh_token")
+        return Token(
+            access_token=access_token,
+            token_type="bearer",
+            refresh_token=refresh_token if isinstance(refresh_token, str) else None,
+            expires_in=_seconds(answer.get("expires_in")),
+            refresh_expires_in=_seconds(answer.get("refresh_expires_in")),
+        )
+    except (KeyError, TypeError, AttributeError, ValueError):
+        logger.error("%s failed: Keycloak answered without an access token", what)
+        raise _unavailable()
 
 
 def _refused(detail: str) -> HTTPException:

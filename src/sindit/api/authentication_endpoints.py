@@ -6,11 +6,16 @@ from sindit.api.api import app
 from typing import Annotated
 
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Response, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 
 
-from sindit.authentication.models import User, Token, Workspace
+from sindit.authentication.models import (
+    RefreshTokenRequest,
+    Token,
+    User,
+    Workspace,
+)
 from sindit.authentication.workspace_service import UsernameCollisionError
 
 
@@ -103,6 +108,25 @@ def login_for_access_token(
         username=form_data.username, password=form_data.password
     )
     return access_token
+
+
+@app.post("/token/refresh", tags=["Vault"])
+def refresh_access_token(body: RefreshTokenRequest) -> Token:
+    """A new access token and refresh token for a refresh token from
+    ``/token`` or an earlier refresh, which is then spent (X-03). 401 if the
+    refresh token is unknown, expired, spent or revoked, or the account may
+    no longer sign in; 503 if the authentication service is not available."""
+    return authService.refresh_access_token(body.refresh_token)
+
+
+@app.post("/token/logout", status_code=status.HTTP_204_NO_CONTENT, tags=["Vault"])
+def logout(body: RefreshTokenRequest) -> Response:
+    """End the sign-in of a refresh token: its tokens no longer refresh.
+    Answers 204 for any refresh token, also one that is no longer valid, and
+    needs no access token; 503 if the authentication service is not
+    available."""
+    authService.logout(body.refresh_token)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.get("/users/me/", response_model=User, tags=["Vault"])
