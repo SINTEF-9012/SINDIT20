@@ -1,20 +1,21 @@
 # The nodes of the workspace graph that refer to [node_uri] (other than itself
 # and the published lists of dataspaces), each with the source and target of
-# a relationship among them, and, for a blank node, the nodes that refer to
-# it (BE-72).
+# a relationship among them. Inline (blank-node) property collections that
+# list it are left out: they are read with get_inline_collection_links.sparql
+# (BE-72).
 PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
 
-SELECT DISTINCT ?referrer ?end ?owner
+SELECT DISTINCT ?referrer ?end
 WHERE {
   GRAPH [graph_uri] {
     ?referrer ?p [node_uri] .
     FILTER (?referrer != [node_uri] && ?p != sindit:dataspaceAssets)
-    OPTIONAL {
-      ?referrer sindit:relationshipSource|sindit:relationshipTarget ?end .
+    FILTER NOT EXISTS {
+      ?referrer a sindit:PropertyCollection .
+      FILTER (isBlank(?referrer) && ?p = sindit:collectionProperties)
     }
     OPTIONAL {
-      ?owner ?link ?referrer .
-      FILTER (isBlank(?referrer))
+      ?referrer sindit:relationshipSource|sindit:relationshipTarget ?end .
     }
   }
 }

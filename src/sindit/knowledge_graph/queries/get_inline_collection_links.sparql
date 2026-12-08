@@ -1,0 +1,22 @@
+# The links into the inline (blank-node) property collections of the
+# workspace graph, by any predicate, and their members, in one result so
+# that blank nodes can be told apart (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+SELECT DISTINCT ?s ?p ?o
+WHERE {
+  GRAPH [graph_uri] {
+    {
+      ?s ?p ?o .
+      FILTER (isBlank(?o))
+      ?o a sindit:PropertyCollection .
+    }
+    UNION
+    {
+      ?s a sindit:PropertyCollection ;
+        ?p ?o .
+      FILTER (isBlank(?s) && ?p = sindit:collectionProperties)
+    }
+    FILTER (!isLiteral(?o))
+  }
+}

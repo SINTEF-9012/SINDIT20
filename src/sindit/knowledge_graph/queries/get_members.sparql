@@ -1,26 +1,10 @@
 # The named nodes [node_uri] lists through [predicate] (an asset's
-# assetProperties, a collection's collectionProperties), directly or through
-# an inline (blank-node) collection that only [node_uri] refers to; no
+# assetProperties, a collection's collectionProperties); no blank nodes, no
 # literals (BE-72).
-PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
-
 SELECT DISTINCT ?child
 WHERE {
   GRAPH [graph_uri] {
-    {
-      [node_uri] [predicate] ?child .
-    }
-    UNION
-    {
-      [node_uri] [predicate] ?inline .
-      FILTER (isBlank(?inline))
-      ?inline a sindit:PropertyCollection ;
-        sindit:collectionProperties ?child .
-      FILTER NOT EXISTS {
-        ?other ?link ?inline .
-        FILTER (?other != [node_uri])
-      }
-    }
+    [node_uri] [predicate] ?child .
     FILTER (isIRI(?child))
   }
 }

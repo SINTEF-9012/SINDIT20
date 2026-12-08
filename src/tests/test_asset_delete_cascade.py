@@ -390,10 +390,11 @@ def test_only_named_members_that_are_known_properties_go(cascade):
     assert _running(env, "alice", SHARED) is not None
 
 
-def _inline_collection(graph, owner, *members):
+def _inline_collection(graph, owner, *members, predicate=GRAPH_MODEL.assetProperties):
     """An inline (blank-node) collection listed under ``owner``."""
     collection = BNode()
-    graph.add((URIRef(owner), GRAPH_MODEL.assetProperties, collection))
+    owner = owner if isinstance(owner, BNode) else URIRef(owner)
+    graph.add((owner, predicate, collection))
     graph.add((collection, RDF.type, GRAPH_MODEL.PropertyCollection))
     for member in members:
         graph.add((collection, GRAPH_MODEL.collectionProperties, URIRef(member)))
@@ -505,3 +506,50 @@ def test_an_inline_collection_another_node_refers_to_keeps_its_properties(cascad
     assert (inline, None, None) in graph
     assert _stored(env, "alice", MEMBER)
     assert _running(env, "alice", MEMBER) is not None
+
+
+@pytest.mark.parametrize("survivor", [False, True])
+def test_nested_inline_collections_go_unless_a_survivor_refers_to_them(
+    cascade, survivor
+):
+    """Asset, inline collection, inline collection, named MQTT property: all
+    go with the asset, unless another node refers to the inner collection;
+    then it and the property stay."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    outer = _inline_collection(graph, ASSET)
+    inner = _inline_collection(
+        graph, outer, MEMBER, predicate=GRAPH_MODEL.collectionProperties
+    )
+    if survivor:
+        graph.add((URIRef(OTHER_ASSET), RDFS.seeAlso, inner))
+
+    _delete(env, "alice", ASSET)
+
+    assert not _stored(env, "alice", ASSET)
+    assert (outer, None, None) not in graph
+    assert ((inner, None, None) in graph) is survivor
+    assert _stored(env, "alice", MEMBER) is survivor
+    assert (_running(env, "alice", MEMBER) is not None) is survivor
+
+
+def test_an_inline_collection_of_two_deleted_nodes_goes_with_them(cascade):
+    """An inline collection the asset and its own collection both list goes
+    with them, with its property."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/property_collection", _collection(COLLECTION))
+    _post(env, "alice", "/kg/asset", _asset(ASSET, COLLECTION))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(graph, ASSET, MEMBER)
+    graph.add((URIRef(COLLECTION), GRAPH_MODEL.collectionProperties, inline))
+
+    _delete(env, "alice", ASSET)
+
+    for uri in (ASSET, COLLECTION, MEMBER):
+        assert not _stored(env, "alice", uri), uri
+    assert (inline, None, None) not in graph
+    assert _running(env, "alice", MEMBER) is None

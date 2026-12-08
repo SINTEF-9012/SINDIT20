@@ -68,7 +68,12 @@ get_class_uri_by_uri_query_file = "knowledge_graph/queries/get_class_uri_by_uri.
 node_has_triples_query_file = "knowledge_graph/queries/node_has_triples.sparql"
 get_referrers_query_file = "knowledge_graph/queries/get_referrers.sparql"
 get_members_query_file = "knowledge_graph/queries/get_members.sparql"
-delete_inline_nodes_query_file = "knowledge_graph/queries/delete_inline_nodes.sparql"
+delete_orphan_collections_query_file = (
+    "knowledge_graph/queries/delete_orphan_collections.sparql"
+)
+get_inline_collection_links_query_file = (
+    "knowledge_graph/queries/get_inline_collection_links.sparql"
+)
 get_input_mappings_query_file = "knowledge_graph/queries/get_input_mappings.sparql"
 list_named_graphs_query_file = "knowledge_graph/queries/list_named_graphs.sparql"
 search_unit_query_file = "knowledge_graph/queries/find_unit.sparql"
@@ -741,16 +746,13 @@ class SINDITKGConnector:
             raise GraphDBQueryError("The knowledge graph did not apply the update")
         return True
 
-    def delete_node(self, node_uri: str, with_inline: bool = False) -> bool:
-        """Delete a node from the knowledge graph; ``with_inline``: in the
-        same update, the blank nodes (inline collections) only it refers to
-        (BE-72)."""
+    def delete_node(self, node_uri: str, inline_levels: int = 0) -> bool:
+        """Delete a node from the knowledge graph; with ``inline_levels``, in
+        the same update, the inline (blank-node) property collections nothing
+        refers to any more, that many levels deep (BE-72)."""
         query = self._query(delete_node_query_file, node_uri=sparql_iri(node_uri))
-        if with_inline:
-            inline = self._query(
-                delete_inline_nodes_query_file, node_uri=sparql_iri(node_uri)
-            )
-            query = f"{inline} ;\n{query}"
+        orphans = self._query(delete_orphan_collections_query_file)
+        query = " ;\n".join([query] + [orphans] * inline_levels)
         # A failure raises, never adding GraphDB's bytes body to a text
         # (that raised TypeError before, BE-32).
         return self._update(query)
@@ -766,20 +768,30 @@ class SINDITKGConnector:
         )
         return self._update(query)
 
-    def referrers(self, uri) -> dict[str, tuple[set[str], set[str]]]:
+    def referrers(self, uri) -> dict[str, set[str]]:
         """The nodes of the workspace graph that refer to ``uri``, apart from
-        itself and the dataspaces that publish it. Each with its ends (source
-        and target) if it is a relationship, and its owners (the nodes that
-        refer to it) if it is a blank node, such as an inline collection."""
+        itself, the dataspaces that publish it and inline (blank-node)
+        property collections (see :meth:`inline_collection_links`), each with
+        its ends (source and target) if it is a relationship."""
         df = self._select(get_referrers_query_file, uri)
-        found: dict[str, tuple[set[str], set[str]]] = {}
-        for referrer, end, owner in zip(df["referrer"], df["end"], df["owner"]):
-            ends, owners = found.setdefault(referrer, (set(), set()))
+        found: dict[str, set[str]] = {}
+        for referrer, end in zip(df["referrer"], df["end"]):
+            ends = found.setdefault(referrer, set())
             if end:
                 ends.add(end)
-            if owner:
-                owners.add(owner)
         return found
+
+    def inline_collection_links(self) -> list[tuple[str, str, str]]:
+        """The links into the inline (blank-node) property collections of the
+        workspace graph, by any predicate, and their ``collectionProperties``,
+        as (subject, predicate, object); blank nodes as ``_:`` labels that
+        hold within this one result."""
+        query = self._query(get_inline_collection_links_query_file)
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        df = pd.read_csv(
+            StringIO(query_result), sep=",", dtype=str, keep_default_na=False
+        )
+        return list(zip(df["s"], df["p"], df["o"]))
 
     def _select(self, query_file: str, uri, **terms) -> pd.DataFrame:
         query = self._query(query_file, node_uri=sparql_iri(str(uri)), **terms)
@@ -790,9 +802,8 @@ class SINDITKGConnector:
 
     def members(self, node: RDFModel) -> list[str]:
         """The named nodes an asset (``assetProperties``) or a property
-        collection (``collectionProperties``) lists, also through an inline
-        (blank-node) collection only it refers to; none for another node.
-        Literals are no members."""
+        collection (``collectionProperties``) lists; none for another node.
+        Blank nodes and literals are left out."""
         if isinstance(node, AbstractAsset):
             predicate = GRAPH_MODEL.assetProperties
         elif isinstance(node, PropertyCollection):
@@ -818,23 +829,44 @@ class SINDITKGConnector:
                 users.setdefault(uri, set()).add(node)
         return users
 
-    def properties_owned_by(self, node: RDFModel) -> list:
+    def properties_owned_by(self, node: RDFModel) -> tuple[list, int]:
         """The properties deleted with ``node``, an asset or a property
-        collection (BE-72, decision 10): the named properties it lists that
-        no other node refers to (by a link, a relationship or an AI inference
+        collection (BE-72, decision 10): the named properties it lists,
+        directly or through inline (blank-node) collections, that no other
+        node refers to (by a link, a relationship or an AI inference
         property's ``inputMapping``), and so on for the collections among
         them. A node deleted with them does not count, nor does a
         relationship to one of them (deleting a node deletes its
-        relationships), nor a blank node (an inline collection) that only
-        nodes deleted with them refer to: it is deleted with them. A listed
-        node of no known class is left alone.
+        relationships), nor an inline collection only nodes deleted with
+        them refer to. A listed node of no known class is left alone.
 
         In delete order, each property before the nodes that list it, so a
         delete that stops part-way leaves the rest listed by a node still
-        stored, for a retry."""
+        stored, for a retry; with the number of inline collections that go
+        with them (they go once nothing refers to them, see
+        :meth:`delete_node`)."""
+        links = self.inline_collection_links()
+        into: dict[str, set[str]] = {}  # the inline collections' links
+        listed: dict[tuple[str, str], list[str]] = {}
+        for subject, predicate, obj in links:
+            listed.setdefault((subject, predicate), []).append(obj)
+            into.setdefault(obj, set()).add(subject)
+
+        def members(owner) -> list[str]:
+            """What ``owner`` lists: named nodes and inline collections."""
+            if isinstance(owner, str):  # an inline collection
+                return listed.get((owner, str(GRAPH_MODEL.collectionProperties)), [])
+            predicate = (
+                GRAPH_MODEL.assetProperties
+                if isinstance(owner, AbstractAsset)
+                else GRAPH_MODEL.collectionProperties
+            )
+            inline = listed.get((str(owner.uri), str(predicate)), [])
+            return self.members(owner) + [o for o in inline if o.startswith("_:")]
+
         deleting = {str(node.uri)}
-        found = []
-        pending = self.members(node)
+        found, inline_found = [], 0
+        pending = members(node)
         referrers = {}
         mapping_users = None
         changed = True
@@ -844,18 +876,27 @@ class SINDITKGConnector:
                 if uri in deleting:
                     pending.remove(uri)
                     continue
+                if uri.startswith("_:"):  # an inline collection
+                    if not into.get(uri, set()) <= deleting:
+                        continue  # another node refers to it, for now
+                    pending.remove(uri)
+                    deleting.add(uri)
+                    inline_found += 1
+                    pending.extend(members(uri))
+                    changed = True
+                    continue
                 if uri not in referrers:
                     if mapping_users is None:
                         mapping_users = self.input_mapping_users()
                     referrers[uri] = self.referrers(uri)
                     for user in mapping_users.get(uri, ()):
                         if user != uri:
-                            referrers[uri].setdefault(user, (set(), set()))
+                            referrers[uri].setdefault(user, set())
+                    for inline in into.get(uri, ()):
+                        referrers[uri].setdefault(inline, set())
                 if any(
-                    referrer not in deleting
-                    and not ends & deleting
-                    and not (owners and owners <= deleting)
-                    for referrer, (ends, owners) in referrers[uri].items()
+                    referrer not in deleting and not ends & deleting
+                    for referrer, ends in referrers[uri].items()
                 ):
                     continue  # another node refers to it, for now
                 pending.remove(uri)
@@ -867,9 +908,9 @@ class SINDITKGConnector:
                     continue
                 deleting.add(uri)
                 found.append(prop)
-                pending.extend(self.members(prop))
+                pending.extend(members(prop))
                 changed = True
-        return list(reversed(found))
+        return list(reversed(found)), inline_found
 
     def update_node(
         self,
