@@ -37,6 +37,7 @@ changing the observer or lifecycle machinery.
 
 import json
 import threading
+import time
 
 import requests
 
@@ -47,7 +48,8 @@ from sindit.util.log import logger
 
 
 class AIModelInvoker(Connector):
-    """Connector that periodically notifies attached AI inference properties.
+    """Connector that periodically notifies attached AI inference properties,
+    each at its own interval (the property's ``updateInterval``, BE-41).
 
     Parameters
     ----------
@@ -62,7 +64,8 @@ class AIModelInvoker(Connector):
     kg_connector:
         Used to persist ``isActive`` back to the KG.
     update_interval:
-        Poll interval in seconds.  Defaults to 60.
+        Poll interval in seconds of an attached property without one of its
+        own (``update_interval``).  Defaults to 60.
     """
 
     def __init__(
@@ -82,10 +85,20 @@ class AIModelInvoker(Connector):
 
         self.thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        # Set when the poll loop should look at its schedule again before
+        # its wait ends (a property was attached, or the invoker stops).
+        self._wake = threading.Event()
+        # Monotonic seconds, for the poll schedule.
+        self._clock = time.monotonic
 
     # ------------------------------------------------------------------
     # Connector lifecycle
     # ------------------------------------------------------------------
+
+    def attach(self, property) -> None:
+        """Attach ``property``; it is due at once (the poll loop wakes)."""
+        super().attach(property)
+        self._wake.set()
 
     def start(self, **kwargs) -> None:
         """Start background polling and mark the deployment as active."""
@@ -104,6 +117,7 @@ class AIModelInvoker(Connector):
         """Stop background polling and mark the deployment as inactive."""
         if self.thread is not None:
             self._stop_event.set()
+            self._wake.set()
             self.thread.join(timeout=5)
             self.thread = None
 
@@ -114,14 +128,55 @@ class AIModelInvoker(Connector):
         logger.info("AIModelInvoker stopped for deployment %s", self.uri)
 
     def _poll_loop(self) -> None:
-        """Background thread: call notify() every ``update_interval`` seconds."""
+        """Background thread: notify each attached property when it is due,
+        then wait until the next one is (BE-41). A property is due when it is
+        attached (at once), then each time its ``update_interval`` (else this
+        invoker's) has passed since its last poll started."""
+        next_due: dict = {}
         while not self._stop_event.is_set():
             try:
-                logger.debug("AIModelInvoker %s: notifying observers", self.uri)
-                self.notify()
+                wait = self._poll_due(next_due)
             except Exception as exc:
                 logger.error("AIModelInvoker %s: poll error: %s", self.uri, exc)
-            self._stop_event.wait(self.update_interval)
+                wait = self.update_interval
+            if self._stop_event.is_set():
+                break
+            self._wake.wait(wait)
+            self._wake.clear()
+
+    def _poll_due(self, next_due: dict) -> float:
+        """Notify the attached properties that are due, as ``notify`` does
+        (holding ``observers_lock``); record when each is due next in
+        ``next_due`` (property -> clock time). Returns the seconds until the
+        next one is due."""
+        with self.observers_lock:
+            attached = list(self._observers.values())
+            for gone in [p for p in next_due if all(p is not a for a in attached)]:
+                del next_due[gone]
+            for observer in attached:
+                if self._stop_event.is_set():
+                    break
+                started = self._clock()
+                if next_due.get(observer, started) > started:
+                    continue
+                logger.debug(
+                    "AIModelInvoker %s: notifying %s", self.uri, observer.uri
+                )
+                try:
+                    observer.update_value(self)
+                except Exception as exc:
+                    logger.error(
+                        "AIModelInvoker %s: failed to notify %s: %s",
+                        self.uri,
+                        observer.uri,
+                        exc,
+                    )
+                # Read after the poll, which reads the property's interval.
+                interval = getattr(observer, "update_interval", None)
+                next_due[observer] = started + (interval or self.update_interval)
+        if not next_due:
+            return self.update_interval
+        return max(0.0, min(next_due.values()) - self._clock())
 
     # ------------------------------------------------------------------
     # Prediction request

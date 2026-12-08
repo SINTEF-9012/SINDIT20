@@ -12,17 +12,66 @@ When ``update_value()`` is called by ``AIModelInvoker.notify()``:
    store the full JSON response when ``responseField`` is not set.
 6. Write the result to this property's ``propertyValue`` /
    ``propertyValueTimestamp`` via ``update_property_value_to_kg()``.
+
+A step that stores no result raises :class:`InferenceFailed` when the caller
+asks for it (on-demand inference, BE-40); a poll logs it. Each read of the
+node also sets ``update_interval``, the property's own poll interval
+(``updateInterval``, BE-41).
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
 from datetime import datetime, timezone
 
+import requests
+from rdflib import Literal
+
 from sindit.connectors.connector import Connector, Property
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import logger
+
+# Poll interval in seconds of a property without a valid ``updateInterval``.
+DEFAULT_UPDATE_INTERVAL = 60
+# Shortest poll interval: a smaller positive ``updateInterval`` is raised to
+# it, so a property cannot make its deployment call the model continuously.
+MIN_UPDATE_INTERVAL = 1
+
+
+class InferenceFailed(Exception):
+    """One inference step stored no result. ``str()`` and ``status_code``
+    can go to the client as they are: they name no endpoint, input value or
+    error text (those are logged)."""
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def update_interval_of(node) -> float:
+    """The poll interval in seconds of an ``AIInferenceProperty`` node: its
+    ``updateInterval``, at least ``MIN_UPDATE_INTERVAL``; the default when it
+    is not set or not a positive number."""
+    value = getattr(node, "updateInterval", None)
+    if isinstance(value, Literal):
+        value = value.toPython()
+    if value is None or isinstance(value, bool):
+        return DEFAULT_UPDATE_INTERVAL
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        seconds = math.nan
+    if not math.isfinite(seconds) or seconds <= 0:
+        logger.warning(
+            "AIInferenceProperty %s: updateInterval is not a positive number, "
+            "using %s s",
+            getattr(node, "uri", None),
+            DEFAULT_UPDATE_INTERVAL,
+        )
+        return DEFAULT_UPDATE_INTERVAL
+    return max(seconds, MIN_UPDATE_INTERVAL)
 
 
 def _extract_by_dotpath(response: dict | list, field_path: str):
@@ -62,16 +111,25 @@ class AIInferencePropertyInvoker(Property):
         KG URI of the ``AIInferenceProperty`` this invoker manages.
     kg_connector:
         Used to load input properties and save the prediction result.
+    update_interval:
+        Seconds between two polls of this property (its ``updateInterval``,
+        see :func:`update_interval_of`); updated on every read of the node.
     """
 
     # Set when the registry replaces or removes this invoker (``retire``):
     # it then stores no result.
     retired: bool = False
 
-    def __init__(self, uri: str, kg_connector: SINDITKGConnector):
+    def __init__(
+        self,
+        uri: str,
+        kg_connector: SINDITKGConnector,
+        update_interval: float = DEFAULT_UPDATE_INTERVAL,
+    ):
         self.uri = str(uri)
         self.kg_connector = kg_connector
         self.value = None
+        self.update_interval = update_interval
 
     def retire(self) -> None:
         """Store no result from now on; one being stored finishes first (it
@@ -88,11 +146,24 @@ class AIInferencePropertyInvoker(Property):
         """Called by ``Connector.attach()``; no extra setup needed."""
         pass
 
-    def update_value(self, connector: Connector, node=None, **kwargs) -> None:
+    def update_value(
+        self, connector: Connector, node=None, raise_errors: bool = False, **kwargs
+    ) -> None:
         """Run one inference step triggered by the ``AIModelInvoker`` poll.
 
         ``node`` is the property as read by the caller (on-demand inference,
-        which checked its deployment); otherwise it is read here."""
+        which checked its deployment); otherwise it is read here. A step that
+        stores no result is logged; with ``raise_errors`` it also raises
+        :class:`InferenceFailed` (BE-40)."""
+        try:
+            self._run_step(connector, node)
+        except InferenceFailed:
+            if raise_errors:
+                raise
+
+    def _run_step(self, connector: Connector, node) -> None:
+        """One inference step; raises :class:`InferenceFailed` (after logging
+        the details) when it stores no result."""
         # Import here to avoid circular imports (invoker ↔ setup ↔ invoker).
         from sindit.ai_inference.ai_model_invoker import AIModelInvoker
 
@@ -102,19 +173,26 @@ class AIInferencePropertyInvoker(Property):
         if node is None:
             try:
                 node = self.kg_connector.load_node_by_uri(self.uri, depth=2)
+            except NodeNotFound:
+                node = None
             except Exception as exc:
                 logger.error(
                     "AIInferencePropertyInvoker %s: cannot load node: %s",
                     self.uri,
                     exc,
                 )
-                return
+                raise InferenceFailed(
+                    "The inference property could not be read", 503
+                ) from None
 
         if node is None:
             logger.warning(
                 "AIInferencePropertyInvoker %s: node not found in KG", self.uri
             )
-            return
+            raise InferenceFailed("AIInferenceProperty not found", 404)
+
+        # Its own poll interval, as stored now (BE-41).
+        self.update_interval = update_interval_of(node)
 
         # Only for the deployment this read of the property names: its inputs
         # never go to a model it no longer uses.
@@ -126,14 +204,16 @@ class AIInferencePropertyInvoker(Property):
                 "skipping",
                 self.uri,
             )
-            return
+            raise InferenceFailed(
+                "The inference property names another deployment now", 409
+            )
 
         # ── 2. Respect isEnabled flag ─────────────────────────────────
         if node.isEnabled is False:
             logger.debug(
                 "AIInferencePropertyInvoker %s: isEnabled=False, skipping", self.uri
             )
-            return
+            raise InferenceFailed("The inference property is disabled", 409)
 
         # ── 3. Resolve inputMapping ───────────────────────────────────
         input_mapping = node.inputMapping or {}
@@ -146,7 +226,9 @@ class AIInferencePropertyInvoker(Property):
                     self.uri,
                     exc,
                 )
-                return
+                raise InferenceFailed(
+                    "The inference property's inputMapping is not valid", 422
+                ) from None
 
         input_data: dict = {}
         for feature_name, prop_uri in input_mapping.items():
@@ -164,7 +246,9 @@ class AIInferencePropertyInvoker(Property):
                     feature_name,
                     prop_uri_str,
                 )
-                return
+                raise InferenceFailed(
+                    "The inference property's inputMapping is not valid", 422
+                )
 
             try:
                 prop_node = self.kg_connector.load_node_by_uri(prop_uri_str)
@@ -188,7 +272,9 @@ class AIInferencePropertyInvoker(Property):
                     prop_uri_str,
                     exc,
                 )
-                return
+                raise InferenceFailed(
+                    "The inference property's inputs could not be read", 503
+                ) from None
 
         # ── 4. Call the AI model endpoint ─────────────────────────────
         try:
@@ -197,7 +283,15 @@ class AIInferencePropertyInvoker(Property):
             logger.error(
                 "AIInferencePropertyInvoker %s: invoke failed: %s", self.uri, exc
             )
-            return
+            if isinstance(
+                exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+            ):
+                raise InferenceFailed(
+                    "The model endpoint is not reachable", 503
+                ) from None
+            raise InferenceFailed(
+                "The model endpoint did not return a prediction", 502
+            ) from None
 
         # ── 5. Extract result via responseField (or store full response) ──
         response_field = node.responseField
@@ -206,7 +300,9 @@ class AIInferencePropertyInvoker(Property):
                 result = _extract_by_dotpath(response, str(response_field))
             except ValueError as exc:
                 logger.error("AIInferencePropertyInvoker %s: %s", self.uri, exc)
-                return
+                raise InferenceFailed(
+                    "The model response has no value at the responseField", 502
+                ) from None
         else:
             result = response
 
@@ -218,7 +314,18 @@ class AIInferencePropertyInvoker(Property):
         with lock if lock is not None else contextlib.nullcontext():
             if self.retired or getattr(invoker, "retired", False):
                 logger.debug("AIInferencePropertyInvoker %s: retired", self.uri)
-                return
-            self.value = result
-            self.update_property_value_to_kg(self.uri, result, timestamp)
+                raise InferenceFailed(
+                    "The inference property or its deployment was replaced "
+                    "meanwhile; try again",
+                    409,
+                )
+            try:
+                self.update_property_value_to_kg(
+                    self.uri, result, timestamp, raise_errors=True
+                )
+            except NodeNotFound:
+                raise InferenceFailed("AIInferenceProperty not found", 404) from None
+            except Exception:
+                # Logged by update_property_value_to_kg.
+                raise InferenceFailed("The result could not be stored", 503) from None
         logger.debug("AIInferencePropertyInvoker %s: updated propertyValue", self.uri)

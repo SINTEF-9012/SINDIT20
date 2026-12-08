@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from sindit.ai_inference.ai_inference_property_invoker import (
     AIInferencePropertyInvoker,
+    update_interval_of,
 )
 from sindit.ai_inference.ai_model_invoker import AIModelInvoker
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
@@ -294,20 +295,13 @@ def _update_deployment_invoker_locked(
         _set_inactive(node_uri, kg)
         return None
 
-    # Determine update_interval: prefer node value, fall back to 60 s
-    update_interval = 60
-    if node.updateInterval if hasattr(node, "updateInterval") else None:
-        try:
-            update_interval = int(node.updateInterval)  # type: ignore[arg-type]
-        except Exception:
-            pass
-
+    # Each attached property is polled at its own updateInterval (BE-41);
+    # a deployment has none.
     invoker = AIModelInvoker(
         deployment_node=node,
         api_key=api_key,
         uri=node_uri,
         kg_connector=kg,
-        update_interval=update_interval,
     )
 
     # The old invoker stops; its property invokers are rebuilt for the new
@@ -452,6 +446,7 @@ def _update_inference_property_locked(
     prop_invoker = AIInferencePropertyInvoker(
         uri=node_uri,
         kg_connector=kg,
+        update_interval=update_interval_of(node),
     )
     invoker.attach(prop_invoker)
     ai_inference_properties[key] = prop_invoker
@@ -538,7 +533,9 @@ def invoke_and_update(
 
     Creates transient invokers on the fly when none exist yet. The property
     is read from ``kg_connector`` (bound to the caller's workspace), before
-    and after the step.
+    and after the step. A step that stores no result (the model endpoint
+    failed, for example) raises ``InferenceFailed`` (BE-40): the stored value
+    is not returned as a new one.
 
     Returns
     -------
@@ -572,8 +569,8 @@ def invoke_and_update(
         raise RuntimeError(f"No active AIModelInvoker for deployment {deployment_uri}")
     invoker = prop_invoker.connector
 
-    # Run inference synchronously
-    prop_invoker.update_value(invoker, node=node)
+    # Run inference synchronously; InferenceFailed when nothing is stored.
+    prop_invoker.update_value(invoker, node=node, raise_errors=True)
 
     # Return the freshly written value
     updated = kg.load_node_by_uri(property_uri)
