@@ -159,9 +159,7 @@ class AIModelInvoker(Connector):
                 started = self._clock()
                 if next_due.get(observer, started) > started:
                     continue
-                logger.debug(
-                    "AIModelInvoker %s: notifying %s", self.uri, observer.uri
-                )
+                logger.debug("AIModelInvoker %s: notifying %s", self.uri, observer.uri)
                 try:
                     observer.update_value(self)
                 except Exception as exc:
