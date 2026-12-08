@@ -28,14 +28,12 @@ from sindit.ai_inference.setup_ai_inference import (
     update_inference_property_node,
 )
 from sindit.api.api import app
+from sindit.api.errors import api_error
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
 from sindit.api.workspace_writes import one_write_per_workspace
-from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
-    GraphDBQueryError,
-)
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
 from sindit.util.log import logger
 
@@ -65,8 +63,7 @@ def create_ai_inference_property(
             )
         return {"result": result}
     except Exception as exc:
-        logger.error("Error saving AIInferenceProperty %s: %s", node.uri, exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise api_error(exc, "saving AIInferenceProperty")
 
 
 @app.get(
@@ -93,8 +90,7 @@ def get_ai_inference_property(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Error loading AIInferenceProperty %s: %s", node_uri, exc)
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise api_error(exc, "loading AIInferenceProperty")
 
 
 @app.get(
@@ -119,8 +115,7 @@ def list_ai_inference_properties(
             limit=limit,
         )
     except Exception as exc:
-        logger.error("Error listing AIInferenceProperty nodes: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise api_error(exc, "listing AIInferenceProperty nodes")
 
 
 @app.post("/ai_inference/invoke", tags=["AI"])
@@ -145,20 +140,11 @@ def invoke_inference(
             kg_connector=workspace.kg,
         )
     except InferenceFailed as exc:
+        # Its message and status are made for the client (B3.11).
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
-    except GraphDBQueryError as exc:
-        # A RuntimeError: not the 400 below, and not its text.
-        logger.error("Error invoking inference for %s: %s", property_uri, exc)
-        raise HTTPException(
-            status_code=503, detail="The knowledge graph is not available"
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        logger.error("Error invoking inference for %s: %s", property_uri, exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        # Not an inference property: 404; GraphDB down: 503 (BE-32).
+        raise api_error(exc, "invoking inference")
 
 
 @app.post("/ai_inference/refresh", tags=["AI"])

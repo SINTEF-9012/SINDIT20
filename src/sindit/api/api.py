@@ -5,6 +5,8 @@ import tomli
 from fastapi.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from sindit.api.errors import install_error_handlers
+
 from sindit.util.environment_and_configuration import (
     ConfigGroups,
     get_configuration,
@@ -89,6 +91,10 @@ app = fastapi.FastAPI(
     openapi_tags=tags_metadata,
     license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
 )
+
+# Known errors a route does not catch answer with their status and a fixed
+# message (BE-32).
+install_error_handlers(app)
 
 # Add ProxyHeadersMiddleware so FastAPI sees the correct scheme/host behind Traefik
 # Otherwise, DELETE get into a https > http > https ping pong where auth header is lost

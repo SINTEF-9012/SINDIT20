@@ -11,6 +11,12 @@ from typing_extensions import Annotated
 import json
 
 
+class UnknownNodeClass(ValueError):
+    """The node has no class the given class mapping can load (or is not in
+    the graph read). The API answers 404 for it, as for a node that is not
+    stored (BE-32)."""
+
+
 class PropertyNotSetException(Exception):
     """Required property of RDFModel is not set."""
 
@@ -614,7 +620,7 @@ class RDFModel(BaseModel):
                 node_class = uri_class_mapping.get(class_uri)
 
         if node_class is None:
-            raise ValueError(
+            raise UnknownNodeClass(
                 "Cannot determine node_class from class_uri "
                 "or node_uri. "
                 "Either the class_uri is not defined in the model "

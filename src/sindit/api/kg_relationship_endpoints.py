@@ -1,6 +1,6 @@
 from typing import List
 from fastapi import Body, HTTPException, Depends
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from rdflib import URIRef
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.api.authentication_endpoints import (
@@ -17,9 +17,9 @@ from sindit.knowledge_graph.relationship_model import (
     RelationshipURIClassMapping,
 )
 
-from sindit.util.log import logger
 
 from sindit.api.api import app
+from sindit.api.errors import api_error
 
 _relationship_adapter = TypeAdapter(RelationshipUnion)
 
@@ -34,8 +34,7 @@ def get_all_relationship_types(
     try:
         return sindit_kg_connector.get_all_relationship_types()
     except Exception as e:
-        logger.error(f"Error getting relationship types: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting relationship types")
 
 
 @app.post("/kg/relationship", tags=["Knowledge Graph"])
@@ -49,11 +48,19 @@ def create_relationship(
     """
     try:
         relationship = _relationship_adapter.validate_python(data)
+    except ValidationError as e:
+        # The body's fields and why, not the values sent (BE-32).
+        raise HTTPException(
+            status_code=422,
+            detail=e.errors(
+                include_url=False, include_input=False, include_context=False
+            ),
+        ) from None
+    try:
         result = workspace.kg.save_node(relationship)
         return {"result": result}
     except Exception as e:
-        logger.error(f"Error creating relationship {data}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, "creating relationship")
 
 
 @app.get(
@@ -72,8 +79,7 @@ def get_relationship_by_node(
     try:
         return workspace.kg.get_relationships_by_node(node_uri)
     except Exception as e:
-        logger.error(f"Error getting relationship by URI: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting relationship by URI")
 
 
 @app.get(
@@ -93,8 +99,7 @@ def get_all_relationships(
     try:
         return workspace.kg.get_all_relationships(skip=skip, limit=limit)
     except Exception as e:
-        logger.error(f"Error getting all relationships: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting all relationships")
 
 
 @app.delete("/kg/relationship", tags=["Knowledge Graph"])
@@ -118,8 +123,7 @@ def delete_relationship(
     except InvalidSparqlValue:
         raise HTTPException(status_code=422, detail="Invalid relationship URI")
     except Exception as e:
-        logger.error(f"Error reading the class of {relationship_uri}: {e}")
-        raise HTTPException(status_code=500, detail="Could not read the node")
+        raise api_error(e, "reading the class")
     if not classes:
         raise HTTPException(status_code=404, detail="Relationship not found")
     if any(URIRef(c) not in RelationshipURIClassMapping for c in classes):
@@ -133,5 +137,4 @@ def delete_relationship(
         )
         return {"result": result}
     except Exception as e:
-        logger.error(f"Error deleting relationship by URI {relationship_uri}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, "deleting relationship")

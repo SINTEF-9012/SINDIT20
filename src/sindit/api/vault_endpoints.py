@@ -1,12 +1,13 @@
+import requests
 from fastapi import Body, HTTPException, Depends, Query
 from pydantic import BaseModel
-from sindit.common.vault.vault import VaultFileError
+from sindit.common.vault.vault import InvalidSecretPath, VaultFileError
 from sindit.initialize_vault import vault_service
 from sindit.util.log import logger
 from sindit.api.authentication_endpoints import User, get_current_active_user
 
 from sindit.api.api import app
-
+from sindit.api.errors import api_error
 
 STORAGE_ERROR = {
     "description": "The vault's storage could not be read or written",
@@ -83,13 +84,19 @@ def store_secret(
             secret_path, secret_value
         )
         return {"result": result}
+    except requests.RequestException as e:
+        # HashiCorp Vault not reachable (an OSError too): 503 (BE-32).
+        raise api_error(e, "storing a secret")
     except (VaultFileError, OSError) as e:
         raise _storage_error("storing a secret", e)
-    except Exception as e:
-        # Neither the path (the caller's text) nor the value is logged.
-        # Only the error type: backend errors can quote the path.
+    except InvalidSecretPath as e:
+        # Its message describes the path's form, not the path (B1.6b).
         logger.error("Error storing a secret (%s)", type(e).__name__)
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        # Neither the path (the caller's text) nor the value is logged.
+        # Only the error type: backend errors can quote the path (BE-32).
+        raise api_error(e, "storing a secret")
 
 
 @app.get(
@@ -127,8 +134,14 @@ def list_secret_paths(
                 current_user.username
             ).listSecretPaths()
         }
+    except requests.RequestException as e:
+        raise api_error(e, "listing secret paths")
     except (VaultFileError, OSError) as e:
         raise _storage_error("listing secret paths", e)
-    except Exception as e:
-        logger.error(f"Error listing secret paths: {e}")
+    except InvalidSecretPath as e:
+        # The owner name is checked on reads too; the message describes its
+        # form, not the name.
+        logger.error("Error listing secret paths (%s)", type(e).__name__)
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise api_error(e, "listing secret paths")

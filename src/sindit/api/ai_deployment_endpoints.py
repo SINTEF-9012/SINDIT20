@@ -17,13 +17,13 @@ from fastapi import Depends, HTTPException
 
 from sindit.ai_inference.setup_ai_inference import update_deployment_invoker
 from sindit.api.api import app
+from sindit.api.errors import NOT_FOUND, api_error
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
-from sindit.util.log import logger
 
 # Depth 2 is enough to load the nested ModelInput / ModelOutput helpers
 # in a single request; the model no longer has deeper nesting.
@@ -62,8 +62,7 @@ def create_ai_deployment(
             )
         return {"result": result}
     except Exception as e:
-        logger.error(f"Error saving AI deployment node {node}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise api_error(e, "saving AI deployment node")
 
 
 @app.get(
@@ -86,10 +85,13 @@ def get_ai_deployment(
     single request.
     """
     try:
-        return workspace.kg.load_node_by_uri(node_uri, depth=depth)
+        node = workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
-        logger.error(f"Error getting AI deployment node {node_uri}: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting AI deployment node")
+    if not isinstance(node, AIModelDeployment):
+        # Another class would fail the response model with a 500 (BE-32).
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
+    return node
 
 
 @app.get(
@@ -116,5 +118,4 @@ def get_all_ai_deployments(
             limit=limit,
         )
     except Exception as e:
-        logger.error(f"Error getting AI deployment nodes: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting AI deployment nodes")

@@ -1,10 +1,10 @@
-from fastapi import Depends, HTTPException
+from fastapi import Depends
 from sindit.api.authentication_endpoints import User, get_current_active_user
 from sindit.initialize_kg_connectors import sindit_kg_connector
 
-from sindit.util.log import logger
 
 from sindit.api.api import app
+from sindit.api.errors import api_error
 
 
 @app.get(
@@ -20,8 +20,7 @@ def search_unit(
     try:
         return sindit_kg_connector.search_unit(search_term)
     except Exception as e:
-        logger.error(f"Error searching for unit: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "searching for unit")
 
 
 @app.get(
@@ -35,8 +34,7 @@ def get_unit_by_uri(uri: str, current_user: User = Depends(get_current_active_us
     try:
         return sindit_kg_connector.get_unit_by_uri(uri)
     except Exception as e:
-        logger.error(f"Error getting unit by URI: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting unit by URI")
 
 
 @app.get(
@@ -51,8 +49,7 @@ def get_all_units(current_user: User = Depends(get_current_active_user)):
     try:
         return sindit_kg_connector.get_all_units()
     except Exception as e:
-        logger.error(f"Error getting all units: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting all units")
 
 
 @app.get(
@@ -68,5 +65,4 @@ def get_all_data_type(
     try:
         return sindit_kg_connector.get_all_data_types()
     except Exception as e:
-        logger.error(f"Error getting all data types: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting all data types")
