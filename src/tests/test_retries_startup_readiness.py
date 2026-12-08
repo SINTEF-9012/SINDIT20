@@ -17,6 +17,7 @@ a stand-in ``curl``.
 import os
 import runpy
 import socket
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -381,7 +382,8 @@ class StandInGraphDB:
     ``answers``: bytes to send (then close), or a callable that gets the
     connection and a stop event. Records the requests."""
 
-    def __init__(self, *answers):
+    def __init__(self, *answers, tls=None):
+        self.tls = tls
         self.answers = list(answers)
         self.requests = []
         self.stop = threading.Event()
@@ -397,6 +399,12 @@ class StandInGraphDB:
                 connection, _ = self.server.accept()
             except OSError:
                 return  # closed
+            if self.tls is not None:
+                try:
+                    connection = self.tls.wrap_socket(connection, server_side=True)
+                except OSError:
+                    connection.close()
+                    continue
             with connection:
                 self.requests.append(self._read_request(connection))
                 answer = (
@@ -562,25 +570,94 @@ def test_readiness_ends_while_a_proxy_trickles_its_tunnel_answer(monkeypatch):
     assert proxy.requests[0].startswith(b"CONNECT graphdb.invalid:7200 HTTP/")
 
 
-@pytest.mark.parametrize("hook", ["get_connection", "get_connection_with_tls_context"])
-def test_the_probe_adapter_registers_sockets_with_either_requests_hook(hook):
-    """requests before 2.32.2 asks ``get_connection``, later versions
-    ``get_connection_with_tls_context``; both pools register their
-    sockets."""
+def test_the_probe_adapter_registers_the_sockets_a_session_opens():
+    """Through ``Session.send``, as the probe sends: whichever hook this
+    requests version asks for its pool, the socket is registered. The
+    adapter covers every version's hook."""
     graphdb = StandInGraphDB(_http("200 OK", TRUE))
     registered = []
-    adapter = _RegisteringAdapter(registered.append)
     url = f"http://{graphdb.host}:{graphdb.port}/repositories/sindit"
     try:
-        if hook == "get_connection":
-            pool = adapter.get_connection(url)
-        else:
-            request = requests.Request("POST", url).prepare()
-            pool = adapter.get_connection_with_tls_context(request, True)
-        assert pool.urlopen("POST", "/repositories/sindit").status == 200
+        with requests.Session() as session:
+            session.mount("http://", _RegisteringAdapter(registered.append))
+            assert session.post(url, data={"query": "ASK {}"}).status_code == 200
     finally:
         graphdb.close()
     assert len(registered) == 1 and isinstance(registered[0], socket.socket)
+    for hook in (
+        "get_connection",
+        "_get_connection",
+        "get_connection_with_tls_context",
+    ):
+        assert hook in vars(_RegisteringAdapter)
+
+
+def _tls_files(tmp_path):
+    """A self-signed certificate for 127.0.0.1 and its key (files)."""
+    x509 = pytest.importorskip("cryptography.x509")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    import datetime
+    import ipaddress
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "stand-in")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert_file.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return cert_file, key_file
+
+
+def test_readiness_ends_while_graphdb_trickles_headers_over_tls(tmp_path, monkeypatch):
+    """Direct HTTPS: TLS wrapping detaches the socket the probe registered;
+    the probe still ends at the deadline, and the next check is ready (the
+    CA bundle from the environment is used, as for every GraphDB request)."""
+    cert_file, key_file = _tls_files(tmp_path)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_file, key_file)
+    graphdb = StandInGraphDB(
+        _trickle(b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a"), _healthy, tls=context
+    )
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(cert_file))
+    service = GraphDBPersistenceService(
+        f"https://{graphdb.host}", str(graphdb.port), "sindit"
+    )
+    try:
+        started = time.monotonic()
+        assert service.is_ready(timeout=1) is False
+        assert time.monotonic() - started < 1.3
+        assert _no_probe_left()
+
+        assert service.is_ready(timeout=2) is True
+    finally:
+        graphdb.close()
 
 
 def _healthy(connection, stop):

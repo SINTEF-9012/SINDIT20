@@ -55,8 +55,9 @@ class _ReadyProbe:
     its own whose adapter registers each socket it opens once connected.
     ``cancel`` shuts that socket down, which wakes a blocked read of a
     proxy's ``CONNECT`` answer, the TLS handshake, the headers or the body.
-    The probe keeps its own reference, so this works also after
-    ``http.client`` has dropped the connection's (``Connection: close``)."""
+    The probe keeps its own duplicate of the descriptor, so this works also
+    after TLS wrapping detached the socket and after ``http.client`` dropped
+    the connection's reference (``Connection: close``)."""
 
     def __init__(self, url: str, username: str, password: str, deadline: float):
         self.deadline = deadline
@@ -66,20 +67,26 @@ class _ReadyProbe:
         self._lock = threading.Lock()
         self._sockets = []
         self._cancelled = False
+        self._done = False
 
     def register(self, sock) -> None:
+        """Keep a duplicate of ``sock``'s descriptor: TLS wrapping detaches
+        ``sock`` itself, and shutting the duplicate down ends the shared
+        connection."""
+        duplicate = sock.dup()
         with self._lock:
-            self._sockets.append(sock)
-            cancelled = self._cancelled
-        if cancelled:  # connected after the deadline
-            self._shut(sock)
+            if self._done:
+                duplicate.close()
+                return
+            self._sockets.append(duplicate)
+            if self._cancelled:  # connected after the deadline
+                self._shut(duplicate)
 
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
-            sockets = list(self._sockets)
-        for sock in sockets:
-            self._shut(sock)
+            for duplicate in self._sockets:
+                self._shut(duplicate)
 
     @staticmethod
     def _shut(sock) -> None:
@@ -93,6 +100,12 @@ class _ReadyProbe:
             self.answer = self._ask()
         except Exception:  # noqa: BLE001 - any failure (RecursionError too)
             self.answer = False
+        finally:
+            with self._lock:  # never shut down a descriptor closed here
+                self._done = True
+                for duplicate in self._sockets:
+                    duplicate.close()
+                self._sockets.clear()
 
     def _ask(self) -> bool:
         remaining = self.deadline - time.monotonic()
@@ -137,11 +150,16 @@ class _RegisteringAdapter(HTTPAdapter):
         super().__init__(max_retries=0)
         self._register = register
 
-    # requests >= 2.32.2 asks this one; older versions ``get_connection``.
+    # ``send`` gets its pool from one of these, by requests version:
+    # ``get_connection`` (< 2.32.0), ``_get_connection`` (2.32.0 and
+    # 2.32.1), ``get_connection_with_tls_context`` (2.32.2 and later).
     def get_connection_with_tls_context(self, *args, **kwargs):
         return self._registering(
             super().get_connection_with_tls_context(*args, **kwargs)
         )
+
+    def _get_connection(self, *args, **kwargs):
+        return self._registering(super()._get_connection(*args, **kwargs))
 
     def get_connection(self, *args, **kwargs):
         return self._registering(super().get_connection(*args, **kwargs))
