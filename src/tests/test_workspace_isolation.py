@@ -48,6 +48,7 @@ import types
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -3808,6 +3809,84 @@ def test_the_refresh_status_follows_the_header(two_workspaces):
     assert status("Second") == "running"
     assert status() == "idle"
     assert status(_home(api, "alice")) == "idle"
+
+
+def test_an_answer_varies_on_the_workspace_header(two_workspaces):
+    api = two_workspaces
+
+    for workspace in (None, "Second"):
+        response = api.client.get(
+            "/kg/node", params={"node_uri": NODE}, headers=_as(api, "alice", workspace)
+        )
+        assert response.status_code == 200, response.text
+        assert "x-workspace" in response.headers["vary"].lower()
+
+
+@pytest.fixture
+def registry(api):
+    """Alice's stored workspaces, restored after the test."""
+    service = sys.modules["sindit.initialize_authentication"].workspaceService
+    saved = service.workspaces
+
+    def add(name, uri):
+        workspaces = dict(service.workspaces)
+        workspaces["alice"] = {
+            **workspaces["alice"],
+            name: {"name": name, "uri": uri, "is_default": False},
+        }
+        service._save_workspaces(workspaces)
+
+    yield add
+    service._save_workspaces(saved)
+
+
+def test_a_stored_uri_is_matched_before_a_name(two_workspaces, registry):
+    """A workspace stored with a relative URI (``plant/Hall``), as GET
+    /ws/list gives it, selects that workspace, not the workspace whose name
+    the URI gives as a name (``plant-Hall``)."""
+    api = two_workspaces
+    registry("Hall", "plant/Hall")
+    registry("plant-Hall", api.workspaces["alice"].rsplit("/", 1)[0] + "/plant-Hall")
+    hall = api.kg.for_graph("plant/Hall")
+    hall.save_node(AbstractAsset(uri=NODE, label="hall node"))
+    api.kg.for_graph(
+        api.workspaces["alice"].rsplit("/", 1)[0] + "/plant-Hall"
+    ).save_node(AbstractAsset(uri=NODE, label="plant-hall node"))
+
+    assert _label(api, "alice", "plant/Hall") == "hall node"
+    assert _label(api, "alice", hall.get_graph_uri()) == "hall node"
+    assert _label(api, "alice", "plant-Hall") == "plant-hall node"
+
+
+def test_a_workspace_name_outside_latin_1_is_sent_percent_encoded(fresh):
+    """Browsers send only Latin-1 in headers: a name /ws/switch accepts with
+    other characters is sent as percent-encoded UTF-8 (encodeURIComponent),
+    in its name or URI form; non-browser clients may send UTF-8 bytes."""
+    api = fresh
+    home = _home(api, "alice")
+    name = "\u5de5\u5834"  # "factory" in Japanese
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": name}, headers=_auth(api, "alice")
+    )
+    assert response.status_code == 200, response.text
+    uri = response.json()["uri"].strip()
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": home}, headers=_auth(api, "alice")
+    )
+    assert response.status_code == 200, response.text
+    api.kg.for_graph(uri).save_node(AbstractAsset(uri=NODE, label="factory node"))
+    _in_graph(api, "alice").save_node(AbstractAsset(uri=NODE, label="first node"))
+
+    assert _label(api, "alice", quote(name)) == "factory node"
+    assert _label(api, "alice", quote(uri, safe="")) == "factory node"
+    response = api.client.get(
+        "/kg/node",
+        params={"node_uri": NODE},
+        headers={**_auth(api, "alice"), "X-Workspace": name.encode("utf-8")},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["label"] == "factory node"
+    assert _label(api, "alice") == "first node"
 
 
 def test_ws_get_answers_the_workspace_of_the_header(two_workspaces):

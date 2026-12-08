@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import threading
+from urllib.parse import unquote
 
 from pydantic import ValidationError
 
@@ -77,6 +78,27 @@ def workspace_key(workspace_name: str) -> str:
             (part for part in reversed(parts) if part), workspace_name
         )
     return "".join(c if c.isalnum() or c == "-" else "-" for c in workspace_name)
+
+
+def header_values(value: str) -> list[str]:
+    """What an ``X-Workspace`` header value can stand for, first as sent: the
+    value itself; the text its bytes give as UTF-8 (HTTP servers read header
+    bytes as Latin-1, and non-browser clients may send UTF-8 bytes); and, if
+    it has a ``%``, the percent-decoded UTF-8 text (what a browser sends for
+    characters outside Latin-1: ``encodeURIComponent``). Workspace names and
+    the URIs SINDIT makes never contain ``%``, so decoding is unambiguous.
+    Empty values are left out."""
+    values = [value.strip()]
+    try:
+        values.append(value.encode("latin-1").decode("utf-8").strip())
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    if "%" in value:
+        try:
+            values.append(unquote(value, errors="strict").strip())
+        except UnicodeDecodeError:
+            pass
+    return [v for i, v in enumerate(values) if v and v not in values[:i]]
 
 
 def account_ref(username: str) -> str:
@@ -330,26 +352,28 @@ class WorkspaceService:
     def find_workspace(self, user: User, workspace: str) -> Workspace | None:
         """The user's stored workspace that *workspace* names, or None.
 
-        *workspace* is a workspace name, read as ``POST /ws/switch`` reads it
-        (:func:`workspace_key`), or a workspace graph URI, which must be the
-        whole URI of one of the user's workspaces (not only its local part,
-        so another account's URI never selects one of the user's). Creates
-        nothing and leaves the current workspace as it is (X-06, decision
-        12). Raises :class:`UsernameCollisionError` if the account is
-        refused."""
+        *workspace* is one of the user's workspace URIs, as stored or as the
+        graph it selects (matched whole, never by its local part, so another
+        account's URI never selects one of the user's), or else a workspace
+        name, read as ``POST /ws/switch`` reads it (:func:`workspace_key`).
+        A value sent in an HTTP header may also be percent-encoded UTF-8
+        (:func:`header_values`). Creates nothing and leaves the current
+        workspace as it is (X-06, decision 12). Raises
+        :class:`UsernameCollisionError` if the account is refused."""
         with self._lock:
             self._check_graph_name(user.username)
             user_workspaces = self.workspaces.get(user.username, {})
-            value = workspace.strip()
-            if not value:
-                return None
-            if _is_uri(value):
+            for value in header_values(workspace):
                 for ws in user_workspaces.values():
-                    if effective_graph_uri(str(ws.get("uri", ""))) == value:
+                    uri = str(ws.get("uri", "")).strip()
+                    if value in (uri, effective_graph_uri(uri)):
                         return Workspace(**ws)
-                return None
-            stored = user_workspaces.get(workspace_key(value))
-            return Workspace(**stored) if stored is not None else None
+            for value in header_values(workspace):
+                if not _is_uri(value):
+                    stored = user_workspaces.get(workspace_key(value))
+                    if stored is not None:
+                        return Workspace(**stored)
+            return None
 
     def list_workspaces(self, user: User) -> list[Workspace]:
         with self._lock:
