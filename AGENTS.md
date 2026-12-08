@@ -340,7 +340,7 @@ Stages:
 
 ## API Authentication Flow
 1. `POST /token` with username/password (form data)
-2. Receive JWT access token
+2. Receive JWT access token (in-memory auth: a disabled account gets 401, as for a wrong password; BE-74)
 3. Include `Authorization: Bearer <token>` in subsequent requests
 4. Token validated via `get_current_active_user` dependency
 

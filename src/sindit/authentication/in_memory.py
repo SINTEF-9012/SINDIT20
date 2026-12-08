@@ -254,6 +254,11 @@ class InMemoryAuthService(AuthService):
                 return False
         except ValueError:
             return False
+        if user.disabled:
+            # Checked after the password, and refused as a wrong password is:
+            # the answer does not tell that the account exists or is disabled
+            # (BE-74).
+            return False
         return user
 
     def create_token(self, data: dict, expires_delta: timedelta | None = None):
