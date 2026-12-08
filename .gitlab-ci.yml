@@ -10,6 +10,17 @@ variables:
   IMAGE_PATH: $CI_REGISTRY/$CI_PROJECT_NAMESPACE/$CI_PROJECT_NAME
   DOCKER_TLS_CERTDIR: ""
 
+# Install the versions pinned in uv.lock (with the test extra) into .venv, with
+# the image's Python; --locked fails the job when uv.lock does not match
+# pyproject.toml. uv is pinned (decision 29), to the same version as in the
+# Dockerfile; change both together.
+.locked-install:
+  variables:
+    UV_PYTHON_DOWNLOADS: never
+  before_script:
+    - pip install uv==0.11.23
+    - uv sync --locked --extra test
+
 .base-rules:
   rules:
     # Do not run when creating tags
@@ -107,16 +118,23 @@ check:
     - when: always
 
 # ─── Tests ────────────────────────────────────────────────────────────
+# Also runs in tag pipelines: a failing test stops the image builds of the
+# build stage.
 pytest:
   stage: test
-  extends: .base-rules
+  extends: .locked-install
   image: python:3.11
-  before_script:
-    - pip install uv
-    - uv pip install --system -e .
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: always
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
   script:
-    - uv pip install --system junit-xml
-    - pytest --junitxml=junit.xml -m "not slow and not gitlab_exempt"
+    - uv run --no-sync pytest --junitxml=junit.xml -m "not slow and not gitlab_exempt"
   artifacts:
     when: always
     expire_in: 1 weeks
@@ -127,19 +145,15 @@ pytest:
 
 coverage:
   stage: test
-  extends: .base-rules
+  extends: [.base-rules, .locked-install]
   image: python:3.11
-  before_script:
-    - pip install uv
-    - uv pip install --system -e .
   dependencies:
     - pytest
   script:
-    - uv pip install --system coverage coverage-badge
-    - coverage run -m pytest -m "not slow and not gitlab_exempt"
-    - coverage report
-    - coverage xml -o coverage.xml
-    - coverage-badge -o coverage.svg
+    - uv run --no-sync coverage run -m pytest -m "not slow and not gitlab_exempt"
+    - uv run --no-sync coverage report
+    - uv run --no-sync coverage xml -o coverage.xml
+    - uv run --no-sync coverage-badge -o coverage.svg
   coverage: '/^TOTAL.*\s+(\d+\%)$/'
   artifacts:
     name: ${CI_PROJECT_NAME}-${CI_JOB_NAME}-${CI_COMMIT_REF_NAME}-${CI_COMMIT_SHORT_SHA}

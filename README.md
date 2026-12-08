@@ -96,18 +96,15 @@ To use another file, set `USER_PATH` (relative paths are taken from `src/sindit`
 
 ### API uvicorn server
 
-First, ensure dependencies are installed:
+First, install the dependency versions pinned in `uv.lock` (the Docker image and CI install the same, with `uv sync --locked`, and fail when `uv.lock` does not match `pyproject.toml`):
 ```bash
-uv pip install -e .
+uv sync --locked
 ```
-or
-```bash
-uv sync
-```
+After changing the dependencies or the version in `pyproject.toml`, run `uv lock` and commit `uv.lock` with it. The Docker image and CI also pin uv itself (`pip install uv==<version>` in the `Dockerfile` and in the `.locked-install` template of `.gitlab-ci.yml`); upgrade it in both places in one change.
 
-To start the FastAPI server, run:
+To start the FastAPI server with those dependencies, run from the repository root:
 ```bash
-python run_sindit.py
+uv run --no-sync python src/sindit/run_sindit.py
 ```
 
 
