@@ -66,7 +66,8 @@ def _preflight(client, origin):
         headers={
             "Origin": origin,
             "Access-Control-Request-Method": "GET",
-            "Access-Control-Request-Headers": "authorization",
+            # X-Workspace: each tab's workspace (X-06, decision 12).
+            "Access-Control-Request-Headers": "authorization, x-workspace",
         },
     )
 
@@ -97,7 +98,9 @@ def test_a_listed_origin_gets_cors_allow_headers():
     assert simple.headers["access-control-allow-credentials"] == "true"
     assert preflight.status_code == 200
     assert preflight.headers["access-control-allow-origin"] == LISTED
-    assert "authorization" in preflight.headers["access-control-allow-headers"]
+    allowed = preflight.headers["access-control-allow-headers"].lower()
+    assert "authorization" in allowed
+    assert "x-workspace" in allowed
 
 
 def test_no_origin_is_allowed_by_default(monkeypatch):

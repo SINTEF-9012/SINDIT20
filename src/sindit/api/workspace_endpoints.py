@@ -1,7 +1,12 @@
 from fastapi import Depends
 from sindit.authentication.models import Workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
-from sindit.api.authentication_endpoints import User, get_current_active_user
+from sindit.api.authentication_endpoints import (
+    RequestWorkspace,
+    User,
+    get_current_active_user,
+    get_request_workspace,
+)
 from sindit.dataspace.setup_dataspace import load_dataspaces_for_current_graph
 
 
@@ -35,16 +40,13 @@ from sindit.initialize_authentication import workspaceService
     },
 )
 def get_workspace(
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> Workspace:
     """
-    Get the name (uri) of the current workspace.
+    Get the name (uri) of the workspace of this request: the one the
+    X-Workspace header names, or without it the current workspace.
     """
-    try:
-        current_workspace = workspaceService.get_current_workspace(current_user)
-        return current_workspace
-    except Exception as e:
-        raise api_error(e, "getting workspace")
+    return workspace.record
 
 
 @app.get(
@@ -114,7 +116,9 @@ def switch_workspace(
     current_user: User = Depends(get_current_active_user),
 ):
     """
-    Switch to a new workspace.
+    Switch to a new workspace: it becomes the current workspace, which
+    requests without an X-Workspace header use (requests with one use the
+    workspace it names).
     """
     try:
         new_workspace = workspaceService.create_workspace(current_user, workspace_name)

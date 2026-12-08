@@ -62,6 +62,23 @@ def graph_name(username: str) -> str:
     return "".join(c if c.isalnum() or c == "-" else "-" for c in username)
 
 
+def _is_uri(value: str) -> bool:
+    return value.startswith("http://") or value.startswith("https://")
+
+
+def workspace_key(workspace_name: str) -> str:
+    """The name a workspace is stored under for *workspace_name*, as
+    ``POST /ws/switch`` reads it: the local part of a URI, and every
+    character other than a letter, a digit or ``-`` replaced with ``-``."""
+    if _is_uri(workspace_name):
+        # Split by both # and / and get the last non-empty part
+        parts = workspace_name.replace("#", "/").split("/")
+        workspace_name = next(
+            (part for part in reversed(parts) if part), workspace_name
+        )
+    return "".join(c if c.isalnum() or c == "-" else "-" for c in workspace_name)
+
+
 def account_ref(username: str) -> str:
     """A short reference to *username* for the log, which may be shared: the
     first 12 hex digits of its SHA-256 (README: 'Usernames and workspace
@@ -252,20 +269,7 @@ class WorkspaceService:
             if user.username not in workspaces:
                 workspaces[user.username] = {}
 
-            # If workspace is a uri, extract the local part as workspace_name
-            if workspace_name.startswith("http://") or workspace_name.startswith(
-                "https://"
-            ):
-                # Split by both # and / and get the last non-empty part
-                parts = workspace_name.replace("#", "/").split("/")
-                workspace_name = next(
-                    (part for part in reversed(parts) if part), workspace_name
-                )
-
-            # Replace any special characters in workspacename and username with -
-            workspace_name = "".join(
-                c if c.isalnum() or c in ("-") else "-" for c in workspace_name
-            )
+            workspace_name = workspace_key(workspace_name)
             username = graph_name(user.username)
 
             # Set the new workspace as default, unset other workspaces as default
@@ -322,6 +326,30 @@ class WorkspaceService:
 
             # Otherwise return a default workspace
             return self.create_workspace(user, "DefaultWorkspace")
+
+    def find_workspace(self, user: User, workspace: str) -> Workspace | None:
+        """The user's stored workspace that *workspace* names, or None.
+
+        *workspace* is a workspace name, read as ``POST /ws/switch`` reads it
+        (:func:`workspace_key`), or a workspace graph URI, which must be the
+        whole URI of one of the user's workspaces (not only its local part,
+        so another account's URI never selects one of the user's). Creates
+        nothing and leaves the current workspace as it is (X-06, decision
+        12). Raises :class:`UsernameCollisionError` if the account is
+        refused."""
+        with self._lock:
+            self._check_graph_name(user.username)
+            user_workspaces = self.workspaces.get(user.username, {})
+            value = workspace.strip()
+            if not value:
+                return None
+            if _is_uri(value):
+                for ws in user_workspaces.values():
+                    if effective_graph_uri(str(ws.get("uri", ""))) == value:
+                        return Workspace(**ws)
+                return None
+            stored = user_workspaces.get(workspace_key(value))
+            return Workspace(**stored) if stored is not None else None
 
     def list_workspaces(self, user: User) -> list[Workspace]:
         with self._lock:

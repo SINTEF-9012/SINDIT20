@@ -6,11 +6,11 @@ from sindit.api.api import app
 from typing import Annotated
 
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, Header, HTTPException
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 
 
-from sindit.authentication.models import User, Token
+from sindit.authentication.models import User, Token, Workspace
 from sindit.authentication.workspace_service import UsernameCollisionError
 
 
@@ -36,27 +36,57 @@ class RequestWorkspace:
     user: User
     uri: str
     kg: SINDITKGConnector
+    record: Workspace
+
+
+# The answer to an X-Workspace header that names none of the caller's
+# workspaces. One status and text whether the name is unknown or another
+# account's, so the answer does not tell whether another account has it.
+UNKNOWN_WORKSPACE = "X-Workspace does not name one of this account's workspaces"
 
 
 def get_request_workspace(
     current_user: Annotated[User, Depends(get_current_user)],
+    x_workspace: Annotated[
+        str | None,
+        Header(
+            description=(
+                "The workspace this request reads and writes: a workspace "
+                "name as in POST /ws/switch, or a workspace URI of the "
+                "caller. Without it, the current workspace (the last one "
+                "switched to). A value naming none of the caller's "
+                "workspaces answers 403."
+            ),
+        ),
+    ] = None,
 ) -> RequestWorkspace:
-    """Dependency: the active caller and their workspace, read once per
-    request (FastAPI caches it, so ``get_current_active_user`` in the same
-    request sees the same workspace)."""
+    """Dependency: the active caller and the workspace of this request, read
+    once per request (FastAPI caches it, so ``get_current_active_user`` in the
+    same request sees the same workspace).
+
+    The workspace is the one the ``X-Workspace`` header names, if the request
+    has one, so each browser tab can work in its own workspace (X-06,
+    decision 12); otherwise the caller's current workspace, as before."""
     if current_user.disabled:
         raise HTTPException(status_code=400, detail="Inactive user")
     try:
-        current_workspace = workspaceService.get_current_workspace(current_user)
+        if x_workspace is None:
+            workspace = workspaceService.get_current_workspace(current_user)
+        else:
+            workspace = workspaceService.find_workspace(current_user, x_workspace)
     except UsernameCollisionError as e:
         # Another account owns the workspace graph name this username maps to
         # (BE-13): the account is refused on every route, before any graph is
         # selected.
         raise HTTPException(status_code=403, detail=str(e))
-    # Bound to the caller's workspace; the shared root connector has no
+    if workspace is None:
+        raise HTTPException(status_code=403, detail=UNKNOWN_WORKSPACE)
+    # Bound to the request's workspace; the shared root connector has no
     # workspace graph and is never changed by a login (BE-01, decision 26).
-    kg = sindit_kg_connector.for_graph(current_workspace.uri.strip())
-    return RequestWorkspace(user=current_user, uri=kg.get_graph_uri(), kg=kg)
+    kg = sindit_kg_connector.for_graph(workspace.uri.strip())
+    return RequestWorkspace(
+        user=current_user, uri=kg.get_graph_uri(), kg=kg, record=workspace
+    )
 
 
 def get_current_active_user(
