@@ -48,7 +48,7 @@ class StoreSecretRequest(BaseModel):
     },
 )
 def store_secret(
-    payload: StoreSecretRequest | None = Body(None),
+    payload: StoreSecretRequest = Body(...),
     current_user: User = Depends(get_current_active_user),
 ) -> dict:
     """
@@ -56,13 +56,9 @@ def store_secret(
 
     Send ``{"secret_path": ..., "secret_value": ...}`` as the JSON body. The
     query-parameter form is removed (BE-71): URLs end up in access logs and
-    proxies, which exposed the secret. Query parameters are ignored.
+    proxies, which exposed the secret. Query parameters are ignored; without
+    the body the answer is 422.
     """
-    if payload is None:
-        raise HTTPException(
-            status_code=422,
-            detail="secret_path and secret_value are required in the JSON body",
-        )
     secret_path, secret_value = payload.secret_path, payload.secret_value
     try:
         result = vault_service.get_vault(current_user.username).storeSecret(

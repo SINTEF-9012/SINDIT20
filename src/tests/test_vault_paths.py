@@ -557,7 +557,21 @@ def test_store_route_documents_no_query_parameters(routes):
     assert "parameters" not in operation["post"] or not [
         p for p in operation["post"]["parameters"] if p["in"] == "query"
     ]
-    assert "requestBody" in operation["post"]
+    body = operation["post"]["requestBody"]
+    assert body["required"] is True
+    schema = body["content"]["application/json"]["schema"]
+    assert schema == {"$ref": "#/components/schemas/StoreSecretRequest"}
+
+
+@pytest.mark.parametrize("body", [None, "null"])
+def test_store_route_without_a_body_is_422(routes, body):
+    response = routes.client.post(
+        "/vault/secret",
+        content=body,
+        headers={"Content-Type": "application/json"} if body else {},
+    )
+    assert response.status_code == 422
+    assert routes.kv.calls == []
 
 
 @pytest.mark.parametrize(
