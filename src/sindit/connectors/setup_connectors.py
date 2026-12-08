@@ -1,5 +1,6 @@
 import contextlib
 import contextvars
+import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -17,7 +18,7 @@ from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
 
@@ -30,7 +31,6 @@ import sindit.connectors.property_mqtt  # noqa: F401, E402
 import sindit.connectors.property_influxdb  # noqa: F401, E402
 import sindit.connectors.property_postgresql  # noqa: F401, E402
 import sindit.connectors.property_s3  # noqa: F401, E402
-
 
 # Runtime registries, keyed by (workspace graph URI, node URI) (``registry_key``,
 # BE-12): the same node URI in two workspaces has two independent runtimes,
@@ -171,7 +171,7 @@ def _stop_quietly(connector) -> None:
     try:
         connector.stop(no_update_connection_status=True)
     except Exception as e:
-        logger.debug(f"Could not stop connector {connector.uri}: {e}")
+        log_error("Could not stop connector %s", e, connector.uri, level=logging.DEBUG)
 
 
 def _load_optional(kg: SINDITKGConnector, uri: str):
@@ -260,7 +260,7 @@ def update_property_node(
         except Exception as e:
             # The route has answered already: the log is where it shows
             # (BE-49).
-            logger.error(f"Error updating property {key[1]}: {e}", exc_info=True)
+            log_error("Error updating property %s", e, key[1])
 
     _submit(_update_logged)
     return None  # Async operations don't return the property immediately
@@ -430,7 +430,7 @@ def _restore_orphans(
                 reload=True,
             )
         except Exception as e:
-            logger.error(f"Property {uri} not rebuilt: {e}")
+            log_error("Property %s not rebuilt", e, uri)
 
 
 # TODO: Add support for other types of properties here
@@ -680,9 +680,10 @@ def _update_connection(
         connector = create_connector(node, username=username, kg_connector=kg)
     except Exception as e:
         if isinstance(e, UnresolvedSecret):
-            logger.error(f"Connection {node.uri} not created: {e}")
+            # Its text (LogSafe) names the secret path, never the secret.
+            log_error("Connection %s not created", e, node.uri)
         else:
-            logger.error(f"Error updating connection node {node.uri}: {e}")
+            log_error("Error updating connection node %s", e, node.uri)
         with _registry_lock:
             if not _connection_tickets.is_current(key, ticket):
                 return None  # a newer update decides
@@ -810,7 +811,7 @@ def _mark_start_failed(key, connector: Connector) -> None:
         # the stored node is read or written back.
         _write_status(connector, False)
     except Exception as e:
-        logger.error(f"Could not mark connector {connector.uri} as not connected: {e}")
+        log_error("Could not mark connector %s as not connected", e, connector.uri)
 
 
 def _start_connector_sync(key, connector: Connector):
@@ -827,13 +828,16 @@ def _start_and_check(key, connector: Connector):
         try:
             connector.stop(no_update_connection_status=True)
         except Exception as e:
-            logger.debug(
-                f"Could not stop connector {connector.uri} " f"before starting: {e}"
+            log_error(
+                "Could not stop connector %s before starting",
+                e,
+                connector.uri,
+                level=logging.DEBUG,
             )
 
         connector.start()
     except Exception as e:
-        logger.error(f"Error starting connector {connector.uri}: {e}")
+        log_error("Error starting connector %s", e, connector.uri)
         _mark_start_failed(key, connector)
     with _registry_lock:
         current = connections.get(key) is connector

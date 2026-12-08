@@ -23,6 +23,7 @@ properties.
 
 from __future__ import annotations
 
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -42,7 +43,7 @@ from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 # ---------------------------------------------------------------------------
 # Runtime registries
@@ -131,7 +132,7 @@ def _stop_quietly(invoker) -> None:
     try:
         invoker.stop(no_update_connection_status=True)
     except Exception as exc:
-        logger.debug("Could not stop AI invoker %s: %s", invoker.uri, exc)
+        log_error("Could not stop AI invoker %s", exc, invoker.uri, level=logging.DEBUG)
 
 
 def _unhook(prop_invoker) -> tuple:
@@ -151,7 +152,9 @@ def _detach_later(pairs) -> None:
             try:
                 connector.detach(prop_invoker)
             except Exception as exc:
-                logger.debug("Could not detach %s: %s", prop_invoker.uri, exc)
+                log_error(
+                    "Could not detach %s", exc, prop_invoker.uri, level=logging.DEBUG
+                )
 
 
 def _set_inactive(uri: str, kg: SINDITKGConnector) -> None:
@@ -166,7 +169,7 @@ def _set_inactive(uri: str, kg: SINDITKGConnector) -> None:
             False,
         )
     except Exception as exc:
-        logger.error("AI deployment %s: could not store isActive=False: %s", uri, exc)
+        log_error("AI deployment %s: could not store isActive=False", exc, uri)
 
 
 def _tear_down_deployment(key: tuple[str, str], keep_properties: bool) -> list:
@@ -246,9 +249,7 @@ def update_deployment_invoker(
         try:
             _update()
         except Exception as exc:
-            logger.error(
-                "update_deployment_invoker (async): failed for %s: %s", key[1], exc
-            )
+            log_error("update_deployment_invoker (async): failed for %s", exc, key[1])
 
     _pool.submit(_update_logged)
     return None
@@ -289,8 +290,11 @@ def _update_deployment_invoker_locked(
     try:
         api_key = resolve_user_secret(username, node.apiKeyPath)
     except UnresolvedSecret as exc:
-        logger.warning(
-            "update_deployment_invoker: no invoker for %s: %s", node_uri, exc
+        log_error(
+            "update_deployment_invoker: no invoker for %s",
+            exc,
+            node_uri,
+            level=logging.WARNING,
         )
         unhooked += _tear_down_deployment(key, keep_properties=True)
         _set_inactive(node_uri, kg)
@@ -322,10 +326,8 @@ def _update_deployment_invoker_locked(
     try:
         invoker.start()
     except Exception as exc:
-        logger.error(
-            "update_deployment_invoker: failed to start invoker for %s: %s",
-            node_uri,
-            exc,
+        log_error(
+            "update_deployment_invoker: failed to start invoker for %s", exc, node_uri
         )
         _set_inactive(node_uri, kg)
 

@@ -39,6 +39,7 @@ import asyncio
 import importlib
 import inspect
 import json
+import logging
 import secrets
 import sys
 import threading
@@ -1603,6 +1604,24 @@ def test_a_queued_ai_refresh_starts_in_the_callers_workspace(ai, monkeypatch):
     assert invoker.kg_connector.get_graph_uri() == api.workspaces["alice"]
     assert _node(api, "alice", DEPLOYMENT).isActive is True
     assert _triples(api, "bob", DEPLOYMENT) == bob_before
+
+
+def test_a_failed_ai_refresh_is_logged_without_its_text(ai, monkeypatch, caplog):
+    """B4.2 (BE-31): the error of a background AI refresh is logged by its
+    type; its text, which can quote a parsed graph with a keyed endpoint, is
+    not."""
+    api = ai
+
+    def fail(**kwargs):
+        raise ValueError("http://model.invalid/predict?code=" + "endpoint-key")
+
+    monkeypatch.setattr(api.ai_endpoints, "initialize_ai_inference", fail)
+    with caplog.at_level(logging.ERROR, logger="sindit"):
+        response = api.client.post("/ai_inference/refresh", headers=_auth(api, "alice"))
+
+    assert response.status_code == 200, response.text
+    assert "AI inference refresh failed: ValueError" in caplog.text
+    assert "endpoint-key" not in caplog.text
 
 
 def test_overlapping_ai_starts_of_the_same_uri_each_get_their_own(ai, monkeypatch):

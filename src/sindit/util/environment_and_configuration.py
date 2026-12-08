@@ -49,7 +49,7 @@ def get_environment_variable(
         else:
             raise Exception(
                 "The environmental variable "
-                "{key} is not available but set to required!"
+                f"{key} is not available but set to required!"
             )
 
     return value

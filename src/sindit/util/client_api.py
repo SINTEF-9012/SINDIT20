@@ -5,7 +5,7 @@ from typing import Dict
 import requests
 from requests.exceptions import RequestException as ReqExc
 from urllib3.exceptions import ReadTimeoutError
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger, redact_url
 
 # FAST_API_HOST = get_environment_variable("FAST_API_HOST")
 # FAST_API_PORT = get_environment_variable_int("FAST_API_PORT")
@@ -33,7 +33,7 @@ class ClientAPI:
 
     def _handle_request_exception(self, retry_number: int = 0):
         logger.info("API not available!")
-        logger.info(f"Tried to connect to {self.api_uri}")
+        logger.info("Tried to connect to %s", redact_url(self.api_uri))
 
         # sleep_time = 1 * (2**retry_number)
         sleep_time = min(60, 1 * (2**retry_number))
@@ -78,14 +78,13 @@ class ClientAPI:
 
                 return resp_dict
             except ReqExc as e:
-                logger.error(
-                    "Failed to execute "
-                    + self.api_uri
-                    + relative_path
-                    + " with args "
-                    + str(kwargs)
+                # Not the arguments (headers can hold a key), nor the
+                # URL's query or the error's text, which quotes it (BE-31).
+                log_error(
+                    "Failed to execute GET %s",
+                    e,
+                    redact_url(self.api_uri + relative_path),
                 )
-                logger.error(e)
                 if i < retries:
                     self._handle_request_exception(i)
 

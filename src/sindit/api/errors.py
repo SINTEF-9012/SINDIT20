@@ -29,8 +29,6 @@ wrapper still answers 503, not 500.
 """
 
 import logging
-import traceback
-from pathlib import Path
 
 import requests
 from fastapi import FastAPI, HTTPException
@@ -48,7 +46,7 @@ from sindit.dataspace.edc_client import (
 )
 from sindit.knowledge_graph.kg_connector import InvalidNode, NodeExists, NodeNotFound
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
-from sindit.util.log import logger
+from sindit.util.log import error_causes, error_frames, error_summary, logger
 
 NOT_FOUND = "Not found"
 INVALID_VALUE = "Invalid URI or value"
@@ -74,27 +72,9 @@ _MAPPED = (
     (requests.RequestException, 503, SERVICE_UNAVAILABLE, logging.ERROR),
 )
 
-# Causes followed at most (a loop of causes ends there too).
-_MAX_CAUSES = 8
-
-
-def _causes(error: BaseException):
-    """``error`` and the exceptions it was raised from or while handling,
-    outermost first; not past ``raise ... from None``."""
-    for _ in range(_MAX_CAUSES):
-        if error is None:
-            return
-        yield error
-        if error.__cause__ is not None:
-            error = error.__cause__
-        elif error.__suppress_context__:
-            return
-        else:
-            error = error.__context__
-
 
 def _mapped(error: BaseException):
-    for cause in _causes(error):
+    for cause in error_causes(error):
         for kind, status, detail, level in _MAPPED:
             if isinstance(cause, kind):
                 return cause, status, detail, level
@@ -107,29 +87,6 @@ def _detail(cause: BaseException, status: int, detail):
     if isinstance(cause, NodeExists):
         return node_exists_error(cause).detail
     return cause.errors  # InvalidNode
-
-
-def _summary(error: BaseException) -> str:
-    """What the log says about ``error``: the types of its chain and where
-    the innermost one was raised, not their texts (they can quote values a
-    caller sent, a password in a connection string say)."""
-    chain = list(_causes(error))
-    summary = " <- ".join(type(e).__name__ for e in chain)
-    frames = traceback.extract_tb(chain[-1].__traceback__)
-    if frames:
-        last = frames[-1]
-        summary += f" at {Path(last.filename).name}:{last.lineno} in {last.name}"
-    return summary
-
-
-def _frames(error: BaseException) -> str:
-    """The traceback frames of ``error``'s chain (file, line, function and
-    source line), each under its exception's type, without the texts."""
-    parts = []
-    for cause in _causes(error):
-        frames = traceback.format_list(traceback.extract_tb(cause.__traceback__))
-        parts.append(type(cause).__name__ + ":\n" + "".join(frames))
-    return "".join(parts)
 
 
 def api_error(error: BaseException, action: str) -> HTTPException:
@@ -148,8 +105,9 @@ def api_error(error: BaseException, action: str) -> HTTPException:
     else:
         cause, status, detail, level = found
         detail = _detail(cause, status, detail)
-    logger.log(level, "Error %s (%d): %s", action, status, _summary(error))
-    logger.debug("Error %s, where:\n%s", action, _frames(error))
+    logger.log(level, "Error %s (%d): %s", action, status, error_summary(error))
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("Error %s, where:\n%s", action, error_frames(error))
     return HTTPException(status_code=status, detail=detail)
 
 

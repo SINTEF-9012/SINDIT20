@@ -12,7 +12,7 @@ from sindit.util.environment_and_configuration import (
     get_environment_variable,
     get_environment_variable_bool,
 )
-from sindit.util.log import logger
+from sindit.util.log import LogSafe, logger
 
 logger.info("Initializing vault ...")
 
@@ -41,9 +41,10 @@ class VaultOwnerRequired(ValueError):
     """
 
 
-class UnresolvedSecret(LookupError):
+class UnresolvedSecret(LogSafe, LookupError):
     """A secret path set on a user's node has no value in that user's vault,
-    or the vault could not be read."""
+    or the vault could not be read. Its texts name the path and an error
+    type, never a value, so they are logged (``LogSafe``)."""
 
 
 def get_vault_for_username(username: str | None) -> Vault:

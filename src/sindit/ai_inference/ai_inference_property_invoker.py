@@ -32,7 +32,7 @@ from rdflib import Literal
 from sindit.connectors.connector import Connector, Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 # Poll interval in seconds of a property without a valid ``updateInterval``.
 DEFAULT_UPDATE_INTERVAL = 60
@@ -195,10 +195,8 @@ class AIInferencePropertyInvoker(Property):
             except NodeNotFound:
                 node = None
             except Exception as exc:
-                logger.error(
-                    "AIInferencePropertyInvoker %s: cannot load node: %s",
-                    self.uri,
-                    exc,
+                log_error(
+                    "AIInferencePropertyInvoker %s: cannot load node", exc, self.uri
                 )
                 raise InferenceFailed(
                     "The inference property could not be read", 503
@@ -244,10 +242,10 @@ class AIInferencePropertyInvoker(Property):
             try:
                 input_mapping = json.loads(input_mapping)
             except Exception as exc:
-                logger.error(
-                    "AIInferencePropertyInvoker %s: invalid inputMapping JSON: %s",
-                    self.uri,
+                log_error(
+                    "AIInferencePropertyInvoker %s: invalid inputMapping JSON",
                     exc,
+                    self.uri,
                 )
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
@@ -276,13 +274,14 @@ class AIInferencePropertyInvoker(Property):
             if not valid or not (
                 prop_uri_str.startswith("http") or prop_uri_str.startswith("urn:")
             ):
+                # Without the value: it may be anything, a signed URL say
+                # (BE-31).
                 logger.error(
-                    "AIInferencePropertyInvoker %s: inputMapping['%s'] = %r "
+                    "AIInferencePropertyInvoker %s: inputMapping['%s'] "
                     "is not a valid KG node URI (expected http:// or urn: prefix). "
                     "Update the AIInferenceProperty with the correct property URI.",
                     self.uri,
                     feature_name,
-                    prop_uri_str,
                 )
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
@@ -296,33 +295,30 @@ class AIInferencePropertyInvoker(Property):
                 if prop_node is not None and hasattr(prop_node, "propertyValue"):
                     input_data[feature_name] = prop_node.propertyValue
                 else:
+                    # The input is named by its feature, not its URI, which
+                    # may be any http URI (BE-31).
                     logger.warning(
-                        "AIInferencePropertyInvoker %s: input '%s' (%s) "
+                        "AIInferencePropertyInvoker %s: input '%s' "
                         "has no propertyValue — using None",
                         self.uri,
                         feature_name,
-                        prop_uri_str,
                     )
                     input_data[feature_name] = None
             except NodeNotFound:
                 logger.error(
-                    "AIInferencePropertyInvoker %s: input '%s' (URI: %s) is not "
-                    "stored",
+                    "AIInferencePropertyInvoker %s: input '%s' is not stored",
                     self.uri,
                     feature_name,
-                    prop_uri_str,
                 )
                 raise InferenceFailed(
                     "The inference property's inputMapping is not valid", 422
                 ) from None
             except Exception as exc:
-                logger.error(
-                    "AIInferencePropertyInvoker %s: failed to load input '%s' "
-                    "(URI: %s): %s",
+                log_error(
+                    "AIInferencePropertyInvoker %s: failed to load input '%s'",
+                    exc,
                     self.uri,
                     feature_name,
-                    prop_uri_str,
-                    exc,
                 )
                 raise InferenceFailed(
                     "The inference property's inputs could not be read", 503
@@ -332,9 +328,8 @@ class AIInferencePropertyInvoker(Property):
         try:
             response = invoker.invoke(input_data)
         except Exception as exc:
-            logger.error(
-                "AIInferencePropertyInvoker %s: invoke failed: %s", self.uri, exc
-            )
+            # The text of an HTTP error quotes the endpoint URL (BE-31).
+            log_error("AIInferencePropertyInvoker %s: invoke failed", exc, self.uri)
             if isinstance(
                 exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
             ):
@@ -399,10 +394,10 @@ class AIInferencePropertyInvoker(Property):
         except NodeNotFound:
             raise InferenceFailed("AIInferenceProperty not found", 404) from None
         except Exception as exc:
-            logger.error(
-                "AIInferencePropertyInvoker %s: cannot read the result back: %s",
-                self.uri,
+            log_error(
+                "AIInferencePropertyInvoker %s: cannot read the result back",
                 exc,
+                self.uri,
             )
             raise InferenceFailed("The result could not be read back", 503) from None
         if not _same_instant(

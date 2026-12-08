@@ -6,7 +6,7 @@ from sindit.knowledge_graph.graph_model import S3ObjectProperty
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.connectors.connector_s3 import S3Connector
 from sindit.util.datetime_util import get_current_local_time
-from sindit.util.log import logger
+from sindit.util.log import error_summary, log_error, logger
 import threading
 
 
@@ -117,19 +117,8 @@ class S3UploadPoller:
                     self.unregister(prop)
             except Exception as e:
                 logger.error(
-                    f"Error checking upload for {prop.uri}: {_error_summary(e)}"
+                    f"Error checking upload for {prop.uri}: {error_summary(e)}"
                 )
-
-
-def _error_summary(error: Exception) -> str:
-    """The error's type and, for an S3 error, its code and HTTP status: not
-    its message, which can hold the request URL (bucket and key)."""
-    response = getattr(error, "response", None)
-    if isinstance(response, dict):
-        code = response.get("Error", {}).get("Code")
-        status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        return f"{type(error).__name__} (code {code}, HTTP status {status})"
-    return type(error).__name__
 
 
 def _poll_key(property_obj) -> tuple:
@@ -269,7 +258,8 @@ class S3Property(Property):
             )
             logger.debug(f"Stored {mode} URL for {self.uri}")
         except Exception as e:
-            logger.error(f"Failed to store the {mode} URL for {self.uri}: {e}")
+            # The text can quote the URL (BE-31).
+            log_error("Failed to store the %s URL for %s", e, mode, self.uri)
 
     def _generate_upload_url(self, connector: S3Connector) -> None:
         """
@@ -344,7 +334,7 @@ class S3Property(Property):
         except Exception as e:
             logger.error(
                 f"Could not check whether the object of {self.uri} exists: "
-                f"{_error_summary(e)}"
+                f"{error_summary(e)}"
             )
             return
         if not exists:

@@ -35,7 +35,7 @@ from sindit.api.authentication_endpoints import (
 )
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 _DEFAULT_DEPTH = 2
 
@@ -173,7 +173,7 @@ async def refresh_ai_inference(
             )
             logger.info("AI inference refresh completed")
         except Exception as exc:
-            logger.error("AI inference refresh failed: %s", exc)
+            log_error("AI inference refresh failed", exc)
 
     background_tasks.add_task(_run)
     return {"message": "AI inference refresh started", "replace": replace}

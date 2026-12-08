@@ -4,8 +4,14 @@ import threading
 import psycopg2
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util.log import LogSafe, log_error, logger
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
+
+
+class UnusableQuery(LogSafe, ValueError):
+    """A property's query cannot be run as it is. The text says why and
+    quotes nothing of the query, so it is logged (BE-31)."""
+
 
 # The first word of a query that only reads.
 _READ_KEYWORDS = ("SELECT", "WITH", "VALUES", "TABLE")
@@ -41,7 +47,7 @@ def check_read_query(query_str: str, placeholders: int | None = None) -> str:
     identifiers and comments (dollar quoting).
     """
     if not isinstance(query_str, str) or not query_str.strip():
-        raise ValueError("The query is empty")
+        raise UnusableQuery("The query is empty")
     text = query_str
     code = []  # the text outside literals, identifiers and comments
     i, n = 0, len(text)
@@ -53,9 +59,9 @@ def check_read_query(query_str: str, placeholders: int | None = None) -> str:
             j = i + 1
             while True:
                 if j >= n:
-                    raise ValueError("The query has an unterminated quote")
+                    raise UnusableQuery("The query has an unterminated quote")
                 if c == "'" and text[j] == "\\":
-                    raise ValueError("The query may not contain backslashes")
+                    raise UnusableQuery("The query may not contain backslashes")
                 if text[j] == c:
                     if j + 1 < n and text[j + 1] == c:
                         j += 2
@@ -74,7 +80,7 @@ def check_read_query(query_str: str, placeholders: int | None = None) -> str:
             depth, j = 1, i + 2
             while depth:
                 if j >= n:
-                    raise ValueError("The query has an unterminated comment")
+                    raise UnusableQuery("The query has an unterminated comment")
                 if text.startswith("/*", j):
                     depth, j = depth + 1, j + 2
                 elif text.startswith("*/", j):
@@ -84,9 +90,9 @@ def check_read_query(query_str: str, placeholders: int | None = None) -> str:
             code.append(" ")
             i = j
         elif c == "\\":
-            raise ValueError("The query may not contain backslashes")
+            raise UnusableQuery("The query may not contain backslashes")
         elif c == "$":
-            raise ValueError("The query may not contain $ outside quotes")
+            raise UnusableQuery("The query may not contain $ outside quotes")
         else:
             code.append(c)
             i += 1
@@ -94,13 +100,13 @@ def check_read_query(query_str: str, placeholders: int | None = None) -> str:
     if placeholders is not None and not (
         _placeholders(code_text) == _placeholders(text) == placeholders
     ):
-        raise ValueError("The query has a parameter inside a literal or comment")
+        raise UnusableQuery("The query has a parameter inside a literal or comment")
     statements = code_text.strip().rstrip(";").strip()
     if ";" in statements:
-        raise ValueError("The query may hold one statement only")
+        raise UnusableQuery("The query may hold one statement only")
     first = re.match(r"[\s(]*([A-Za-z]+)", statements)
     if first is None or first.group(1).upper() not in _READ_KEYWORDS:
-        raise ValueError(
+        raise UnusableQuery(
             "The query must be a read query (SELECT, WITH, VALUES or TABLE)"
         )
     return query_str
@@ -343,7 +349,7 @@ class PostgreSQLConnector(Connector):
         columns, rows = self.read(query_str, limit=1)
         # The column names become the keys of the property's value.
         if len(set(columns)) != len(columns):
-            raise ValueError(
+            raise UnusableQuery(
                 "The query returns several columns with the same name; "
                 "give them distinct names with AS"
             )
@@ -374,14 +380,14 @@ class PostgreSQLConnector(Connector):
             raise ConnectionError("PostgreSQL connection is not active.")
         check_read_query(query_str, None if params is None else len(params))
         if connection.get_parameter_status("standard_conforming_strings") != "on":
-            raise ValueError("standard_conforming_strings is off on the server")
+            raise UnusableQuery("standard_conforming_strings is off on the server")
 
         try:
             with connection.cursor() as cursor:
                 cursor.execute("BEGIN READ ONLY")
                 cursor.execute(query_str, params)
                 if cursor.description is None:
-                    raise ValueError("The query returns no rows: not a read query")
+                    raise UnusableQuery("The query returns no rows: not a read query")
                 columns = [column[0] for column in cursor.description]
                 if limit is None:
                     rows = cursor.fetchall()
@@ -501,7 +507,11 @@ class PostgreSQLConnector(Connector):
                         logger.debug(f"PostgreSQL node {self.uri} updating property")
                         self.notify()
                     except Exception as e:
-                        logger.error(f"Error updating property: {e}")
+                        log_error(
+                            "PostgreSQL connector %s: error updating its properties",
+                            e,
+                            self.uri,
+                        )
                 stop_event.wait(wait)
         finally:
             with self._connection_lock:
