@@ -28,8 +28,12 @@ def _timed_out(error: ReqExc) -> bool:
 
 
 class ClientAPI:
-    def __init__(self, api_uri: str):
+    def __init__(self, api_uri: str, http=None):
+        """``http``: what sends the requests, with ``requests``' functions
+        (``get``, ``post``, ...); ``requests`` itself by default. A user's
+        destination takes ``outbound.checked_requests`` (BE-69)."""
         self.api_uri = api_uri
+        self._http = http if http is not None else requests
 
     def _handle_request_exception(self, retry_number: int = 0):
         logger.info("API not available!")
@@ -79,7 +83,7 @@ class ClientAPI:
         """
 
         def get_once():
-            response = requests.get(
+            response = self._http.get(
                 self.api_uri + relative_path, timeout=timeout, **kwargs
             )
             if response.ok is False:
@@ -119,7 +123,7 @@ class ClientAPI:
         :raises requests.RequestException: the last attempt's error
         """
         return self._with_retries(
-            lambda: requests.get(self.api_uri + relative_path, timeout=300, **kwargs),
+            lambda: self._http.get(self.api_uri + relative_path, timeout=300, **kwargs),
             retries,
         )
 
@@ -131,7 +135,7 @@ class ClientAPI:
         :raises requests.RequestException: the last attempt's error
         """
         response = self._with_retries(
-            lambda: requests.get(self.api_uri + relative_path, timeout=30, **kwargs),
+            lambda: self._http.get(self.api_uri + relative_path, timeout=30, **kwargs),
             retries,
         )
         return response if response.ok is False else response.text
@@ -146,7 +150,7 @@ class ClientAPI:
         :raises requests.RequestException: the last attempt's error
         """
         response = self._with_retries(
-            lambda: requests.get(self.api_uri + relative_path, timeout=30, **kwargs),
+            lambda: self._http.get(self.api_uri + relative_path, timeout=30, **kwargs),
             retries,
         )
         return response if response.ok is False else int(response.text)
@@ -161,7 +165,7 @@ class ClientAPI:
         :raises requests.RequestException: the last attempt's error
         """
         response = self._with_retries(
-            lambda: requests.get(self.api_uri + relative_path, timeout=30, **kwargs),
+            lambda: self._http.get(self.api_uri + relative_path, timeout=30, **kwargs),
             retries,
         )
         return response if response.ok is False else float(response.text)
@@ -170,7 +174,7 @@ class ClientAPI:
         """Patch request. Returns the response object; raises the last
         attempt's ``requests.RequestException``."""
         return self._with_retries(
-            lambda: requests.patch(
+            lambda: self._http.patch(
                 self.api_uri + relative_path,
                 **{"timeout": DEFAULT_TIMEOUT, **kwargs},
             ),
@@ -198,7 +202,7 @@ class ClientAPI:
         Raises: the last attempt's ``requests.RequestException``
         """
         return self._with_retries(
-            lambda: requests.put(
+            lambda: self._http.put(
                 self.api_uri + relative_path,
                 data=data,
                 json=json,
@@ -231,7 +235,7 @@ class ClientAPI:
         Raises: the last attempt's ``requests.RequestException``
         """
         return self._with_retries(
-            lambda: requests.post(
+            lambda: self._http.post(
                 self.api_uri + relative_path,
                 data=data,
                 json=json,
@@ -254,7 +258,7 @@ class ClientAPI:
         Raises: the last attempt's ``requests.RequestException``
         """
         return self._with_retries(
-            lambda: requests.delete(
+            lambda: self._http.delete(
                 self.api_uri + relative_path,
                 **{"timeout": DEFAULT_TIMEOUT, **kwargs},
             ),

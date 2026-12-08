@@ -134,7 +134,9 @@ def test_a_failed_model_call_raises_and_keeps_the_stored_value(
             raise post
         return post()
 
-    monkeypatch.setattr(ai_model_invoker_module.requests, "post", fake_post)
+    monkeypatch.setattr(
+        ai_model_invoker_module.outbound.checked_requests, "post", fake_post
+    )
     prop = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
     invoker = _invoker(kg)
 
@@ -191,7 +193,9 @@ def test_the_log_has_no_endpoint_key(kg, monkeypatch, caplog):
         response.url = url
         return response
 
-    monkeypatch.setattr(ai_model_invoker_module.requests, "post", fake_post)
+    monkeypatch.setattr(
+        ai_model_invoker_module.outbound.checked_requests, "post", fake_post
+    )
     prop = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
 
     with caplog.at_level(logging.DEBUG, logger="sindit"):

@@ -19,6 +19,7 @@ from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import log_error, logger
+from sindit.util.outbound import DestinationRefused
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
 
@@ -556,6 +557,9 @@ def create_connector(
             token=token,
             configuration=node.configuration,
         )
+        # A destination the policy refuses builds nothing, as a missing
+        # secret does (BE-69).
+        connector.check_destination()
 
         """ if str(node.type).lower() == MQTTConnector.id.lower():
             connector = MQTTConnector(
@@ -679,8 +683,9 @@ def _update_connection(
     try:
         connector = create_connector(node, username=username, kg_connector=kg)
     except Exception as e:
-        if isinstance(e, UnresolvedSecret):
-            # Its text (LogSafe) names the secret path, never the secret.
+        if isinstance(e, (UnresolvedSecret, DestinationRefused)):
+            # Its text (LogSafe) names the secret path, never the secret,
+            # and no destination address.
             log_error("Connection %s not created", e, node.uri)
         else:
             log_error("Error updating connection node %s", e, node.uri)

@@ -1,6 +1,7 @@
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.util import outbound
 from sindit.util.log import log_error, logger, redact_url
 import boto3
 from botocore.config import Config
@@ -23,6 +24,19 @@ def parse_secure(value) -> bool | None:
     if isinstance(value, str) and value.strip().lower() in ("false", "0"):
         return False
     raise ValueError("secure must be true or false")
+
+
+def _guard_connections(client) -> None:
+    """Make a boto3 ``client`` connect only to allowed addresses of its
+    endpoint's host (BE-69). botocore's HTTP session makes urllib3 pools
+    from one dict of pool classes, also for its proxies; changed in place."""
+    endpoint = getattr(client, "_endpoint", None)
+    if endpoint is None:
+        return
+    session = endpoint.http_session
+    classes = session._pool_classes_by_scheme
+    classes.update(outbound.checked_pool_classes(classes))
+    session._manager.clear()
 
 
 class S3Connector(Connector):
@@ -166,6 +180,7 @@ class S3Connector(Connector):
         # A stopped connector can be started again: its URL refresh thread
         # must not see the previous stop (BE-43).
         self._stop_event.clear()
+        self.check_destination()
 
         self.client = boto3.client(
             "s3",
@@ -181,6 +196,7 @@ class S3Connector(Connector):
             # as MinIO behind a single hostname expects.
             config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
         )
+        _guard_connections(self.client)
         try:
             self.client.list_buckets()
             self._set_connection_status(True, **kwargs)
@@ -192,6 +208,9 @@ class S3Connector(Connector):
         except Exception as e:
             log_error("S3 connector %s: client not started", e, self.uri)
             self._set_connection_status(False, **kwargs)
+
+    def check_destination(self) -> None:
+        outbound.check_url(self.endpoint_url)
 
     def stop(self, **kwargs):
         """

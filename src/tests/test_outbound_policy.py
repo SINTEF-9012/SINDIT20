@@ -1,0 +1,690 @@
+"""Outbound destinations a user configures follow one policy (B5.3: BE-69,
+decision 7).
+
+Before, any active user could point an AI deployment's ``endpointUrl``, a
+dataspace's EDC ``endpoint`` or a connection's host at any address the
+backend reaches: GraphDB, the vault, a cloud metadata service. The AI
+endpoint's answer is stored and returned, and its POST followed redirects.
+Now a destination must be a public address unless OUTBOUND_ALLOWED_NETWORKS
+lists its network or its host name; a host is checked on every address it
+resolves to, and the client connects to a checked address. A refused
+destination answers 422 on the create routes and starts no runtime.
+
+Hosts are resolved by a stand-in (``outbound._getaddrinfo``), so no lookup
+leaves the machine; connections are recorded instead of made, except to a
+local HTTP server for the redirect tests.
+"""
+
+import importlib
+import ipaddress
+import json
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+import boto3
+import botocore.endpoint
+import pytest
+import requests
+import yaml
+from dotenv import dotenv_values
+from influxdb_client import InfluxDBClient
+
+from sindit.ai_inference.ai_model_invoker import AIModelInvoker
+from sindit.connectors import (
+    connector_influxdb,
+    connector_mqtt,
+    connector_postgresql,
+    connector_s3,
+)
+from sindit.dataspace.edc_client import EDCManagementClient
+from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
+from sindit.util import outbound
+from sindit.util.outbound import (
+    OUTBOUND_ALLOWED_NETWORKS,
+    DestinationRefused,
+    InvalidOutboundSetting,
+    OutboundPolicy,
+)
+
+from .test_dataspace_endpoints import _auth, _dataspace_body, api, fresh  # noqa: F401
+
+REAL_CHECK = outbound.checked_addresses
+REPO = Path(__file__).resolve().parents[2]
+ENV_DIR = REPO / "src" / "sindit" / "environment_and_configuration"
+EX = "http://example.org/test#"
+
+PRIVATE = "10.0.0.5"
+PUBLIC = "8.8.8.8"
+# Host names and what they resolve to.
+HOSTS = {
+    "internal.test": [PRIVATE],
+    "public.test": [PUBLIC],
+    "mixed.test": [PUBLIC, PRIVATE],
+    "metadata.test": ["169.254.169.254"],
+    "minio": ["172.18.0.3"],
+    "other-name.test": ["172.18.0.3"],
+    "local.test": ["127.0.0.1"],
+}
+
+
+def _resolve(host, port, *args, **kwargs):
+    try:
+        addresses = [str(ipaddress.ip_address(host))]
+    except ValueError:
+        if host not in HOSTS:
+            raise socket.gaierror(socket.EAI_NONAME, "unknown in this test")
+        addresses = HOSTS[host]
+    port = int(port) if port is not None else 0
+    infos = []
+    for address in addresses:
+        if ipaddress.ip_address(address).version == 6:
+            infos.append((socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, port)))
+        else:
+            infos.append((socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)))
+    return infos
+
+
+@pytest.fixture
+def policy(monkeypatch):
+    """The policy on (conftest turns it off for other tests), with the
+    stand-in resolver; ``allow(value)`` sets OUTBOUND_ALLOWED_NETWORKS."""
+    monkeypatch.setattr(outbound, "checked_addresses", REAL_CHECK)
+    monkeypatch.setattr(outbound, "_getaddrinfo", _resolve)
+    monkeypatch.setattr(outbound, "_policy", OutboundPolicy())
+    # Straight to the local test server, whatever proxy the shell sets.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+    def allow(value):
+        outbound.set_policy(OutboundPolicy.parse(value))
+
+    return allow
+
+
+class Recorded(OSError):
+    """Raised instead of connecting, after the address was recorded."""
+
+
+@pytest.fixture
+def connects(monkeypatch):
+    """The addresses urllib3-based clients connect to; none is made."""
+    made = []
+
+    def create_connection(address, *args, **kwargs):
+        made.append(address)
+        raise Recorded("not connecting in a test")
+
+    monkeypatch.setattr(
+        outbound.urllib3_connection, "create_connection", create_connection
+    )
+    return made
+
+
+# ------------------------------------------------------------ the setting
+
+
+def test_an_unset_or_empty_setting_allows_only_public_addresses():
+    for value in (None, "", " , "):
+        parsed = OutboundPolicy.parse(value)
+        assert parsed.networks == () and parsed.names == frozenset()
+
+
+def test_the_setting_takes_addresses_networks_and_host_names():
+    parsed = OutboundPolicy.parse(" 10.0.0.0/8, 192.168.1.5 ,fd00::/8, MinIO, edc.local.")
+    assert [str(n) for n in parsed.networks] == [
+        "10.0.0.0/8",
+        "192.168.1.5/32",
+        "fd00::/8",
+    ]
+    assert parsed.names == {"minio", "edc.local"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "*",
+        "10.0.0.0/8,*",
+        "0.0.0.0/0",
+        "::/0",
+        "10.0.0.1/8",
+        "*.example.org",
+        "not a host",
+        "-bad.example",
+        "a..b",
+        "http://minio:9000",
+        "minio:9000",
+        "10.0.0.0/33",
+    ],
+)
+def test_an_unusable_entry_stops_the_start(monkeypatch, value):
+    with pytest.raises(InvalidOutboundSetting) as raised:
+        OutboundPolicy.parse(value)
+    assert OUTBOUND_ALLOWED_NETWORKS in str(raised.value)
+    monkeypatch.setenv(OUTBOUND_ALLOWED_NETWORKS, value)
+    with pytest.raises(InvalidOutboundSetting):
+        outbound.configure_from_environment()
+
+
+def test_the_api_reads_the_setting_when_it_starts():
+    source = (REPO / "src" / "sindit" / "api" / "api.py").read_text()
+    assert "\nconfigure_from_environment()\n" in source
+
+
+def test_compose_and_env_files_pass_the_setting():
+    compose = yaml.safe_load((REPO / "docker-compose.yaml").read_text())
+    environment = compose["services"]["sindit"]["environment"]
+    assert environment[OUTBOUND_ALLOWED_NETWORKS] == "${OUTBOUND_ALLOWED_NETWORKS:-}"
+    for name in ("dev_environment_backend.env", "docker_environment_backend.env"):
+        values = dotenv_values(ENV_DIR / name)
+        if OUTBOUND_ALLOWED_NETWORKS in values:
+            OutboundPolicy.parse(values[OUTBOUND_ALLOWED_NETWORKS])
+    assert OUTBOUND_ALLOWED_NETWORKS in dotenv_values(
+        ENV_DIR / "dev_environment_backend.env"
+    )
+
+
+# ------------------------------------------------------------ addresses
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "::1",
+        "0.0.0.0",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.0.1",
+        "169.254.169.254",  # cloud metadata (link-local)
+        "100.100.100.200",  # cloud metadata (shared address space)
+        "fd00:ec2::254",  # cloud metadata (unique-local)
+        "fe80::1",
+        "224.0.0.1",
+        "::ffff:10.0.0.1",  # IPv4-mapped
+        "64:ff9b::a9fe:a9fe",  # NAT64 of 169.254.169.254
+        "2002:a9fe:a9fe::1",  # 6to4 of 169.254.169.254
+        "192.0.2.1",  # documentation
+    ],
+)
+def test_a_non_public_address_is_refused_by_default(policy, address):
+    with pytest.raises(DestinationRefused) as raised:
+        outbound.checked_addresses(address, 80)
+    assert address not in str(raised.value)
+
+
+@pytest.mark.parametrize("address", [PUBLIC, "2001:4860:4860::8888"])
+def test_a_public_address_is_allowed(policy, address):
+    assert outbound.checked_addresses(address, 80)[0][4][0] == address
+
+
+def test_a_name_is_checked_on_every_address_it_resolves_to(policy):
+    assert outbound.checked_addresses("public.test", 80)[0][4][0] == PUBLIC
+    for host in ("internal.test", "mixed.test", "metadata.test"):
+        with pytest.raises(DestinationRefused) as raised:
+            outbound.checked_addresses(host, 80)
+        assert host not in str(raised.value)
+        assert "10.0.0.5" not in str(raised.value)
+
+
+def test_a_listed_network_or_name_is_allowed(policy):
+    policy("10.0.0.0/8, minio")
+    assert outbound.checked_addresses("internal.test", 80)[0][4][0] == PRIVATE
+    assert outbound.checked_addresses("::ffff:10.0.0.9", 80)
+    assert outbound.checked_addresses("MinIO.", 80)[0][4][0] == "172.18.0.3"
+    # The same address under another name is not listed.
+    with pytest.raises(DestinationRefused):
+        outbound.checked_addresses("other-name.test", 80)
+    with pytest.raises(DestinationRefused):
+        outbound.checked_addresses("metadata.test", 80)
+
+
+@pytest.mark.parametrize(
+    "host", [None, "", "/var/run/postgresql", "a.test,b.test", "two words", "é.test"]
+)
+def test_what_is_no_host_is_refused(policy, host):
+    with pytest.raises(DestinationRefused):
+        outbound.checked_addresses(host, 80)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "ftp://public.test/x",
+        "gopher://public.test/",
+        "public.test/predict",
+        "http:///predict",
+        "http://public.test:99999/",
+    ],
+)
+def test_only_http_urls_with_a_host_are_allowed(policy, url):
+    with pytest.raises(DestinationRefused):
+        outbound.check_url(url)
+
+
+def test_a_name_that_does_not_resolve_is_left_to_the_connection(policy):
+    outbound.check_url("http://unknown.test/predict")
+    with pytest.raises(socket.gaierror):
+        outbound.checked_addresses("unknown.test", 80)
+
+
+# ------------------------------------------------------------ MQTT
+
+
+def _mqtt(host):
+    return connector_mqtt.MQTTConnector(host=host, port=1883, uri=EX + "mqtt")
+
+
+def test_mqtt_refuses_a_private_broker_by_default(policy, monkeypatch):
+    connector = _mqtt("internal.test")
+    connect = mock.Mock()
+    monkeypatch.setattr(connector.client, "connect", connect)
+
+    with pytest.raises(DestinationRefused):
+        connector.start()
+    connect.assert_not_called()
+
+
+def test_mqtt_connects_and_reconnects_to_checked_addresses_only(policy, monkeypatch):
+    made = []
+
+    def create_connection(address, *args, **kwargs):
+        made.append(address)
+        return mock.Mock()
+
+    monkeypatch.setattr(connector_mqtt.socket, "create_connection", create_connection)
+    client = _mqtt("internal.test").client
+    client._host, client._port = "internal.test", 1883
+
+    # paho opens every connection, a reconnect too, here.
+    with pytest.raises(DestinationRefused):
+        client._create_socket_connection()
+    assert made == []
+
+    policy("10.0.0.0/8")
+    client._create_socket_connection()
+    assert made == [(PRIVATE, 1883)]
+
+
+# ------------------------------------------------------------ InfluxDB
+
+
+def test_influxdb_refuses_a_private_server_by_default(policy, monkeypatch):
+    built = []
+    monkeypatch.setattr(
+        connector_influxdb, "InfluxDBClient", lambda **kw: built.append(kw)
+    )
+    connector = connector_influxdb.InfluxDBConnector(
+        host="internal.test", token="made-up-token", uri=EX + "influx"
+    )
+    with pytest.raises(DestinationRefused):
+        connector.start()
+    assert built == []
+
+
+def test_influxdb_connects_to_checked_addresses_only(policy, monkeypatch, connects):
+    """The client's own HTTP connections are checked when they are made: a
+    name that resolves to a private address by then is refused."""
+    client = InfluxDBClient(url="http://internal.test:8086", token="made-up-token")
+    connector_influxdb._guard_connections(client)
+    pool = client.api_client.rest_client.pool_manager
+
+    with pytest.raises(DestinationRefused):
+        pool.request("GET", "http://internal.test:8086/ping", retries=False)
+    assert connects == []
+
+    policy("internal.test")
+    with pytest.raises(Exception):
+        pool.request("GET", "http://internal.test:8086/ping", retries=False)
+    assert connects == [(PRIVATE, 8086)]
+    client.close()
+
+
+# ------------------------------------------------------------ PostgreSQL
+
+
+def _postgresql(host, monkeypatch, calls):
+    connection = mock.Mock(closed=False)
+
+    def connect(**kwargs):
+        calls.append(kwargs)
+        return connection
+
+    monkeypatch.setattr(connector_postgresql.psycopg2, "connect", connect)
+    return connector_postgresql.PostgreSQLConnector(
+        host=host, port=5432, dbname="plant", uri=EX + "postgresql"
+    )
+
+
+def test_postgresql_refuses_a_private_server_by_default(policy, monkeypatch):
+    calls = []
+    connector = _postgresql("internal.test", monkeypatch, calls)
+    with pytest.raises(DestinationRefused):
+        connector.start()
+    with pytest.raises(DestinationRefused):
+        connector._connect()
+    assert calls == []
+
+
+def test_postgresql_refuses_a_socket_path(policy, monkeypatch):
+    calls = []
+    policy("10.0.0.0/8, 127.0.0.0/8")
+    with pytest.raises(DestinationRefused):
+        _postgresql("/var/run/postgresql", monkeypatch, calls)._connect()
+    assert calls == []
+
+
+def test_postgresql_connects_to_the_checked_address(policy, monkeypatch):
+    calls = []
+    policy("10.0.0.0/8")
+    _postgresql("internal.test", monkeypatch, calls)._connect()
+    (call,) = calls
+    assert call["hostaddr"] == PRIVATE and call["host"] == "internal.test"
+
+
+# ------------------------------------------------------------ S3
+
+
+def _s3(host="internal.test"):
+    return connector_s3.S3Connector(
+        host=host,
+        port=9000,
+        access_key_id="made-up-id",
+        secret_access_key="made-up-key",
+        secure=False,
+        uri=EX + "s3",
+    )
+
+
+def test_s3_refuses_a_private_endpoint_by_default(policy, monkeypatch):
+    built = []
+    monkeypatch.setattr(connector_s3.boto3, "client", lambda *a, **kw: built.append(1))
+    with pytest.raises(DestinationRefused):
+        _s3().start(no_update_connection_status=True)
+    assert built == []
+
+
+def test_s3_connects_to_checked_addresses_only(policy, monkeypatch, connects):
+    """Checked again when botocore connects: a name that resolves to a
+    private address by then (after the start's check) is refused."""
+    answers = iter([[PUBLIC]])
+
+    def changing(host, port, *args, **kwargs):
+        if host == "rebinding.test":
+            addresses = next(answers, [PRIVATE])
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, int(port)))
+                for a in addresses
+            ]
+        return _resolve(host, port)
+
+    monkeypatch.setattr(outbound, "_getaddrinfo", changing)
+    # botocore retries a failed connection; not waiting for it here.
+    monkeypatch.setattr(botocore.endpoint.time, "sleep", lambda seconds: None)
+    connector = _s3("rebinding.test")
+    connector.start(no_update_connection_status=True)
+    assert connector.thread is None and connects == []
+
+    policy("internal.test")
+    connector = _s3()
+    connector.start(no_update_connection_status=True)
+    assert connects and connects[0] == (PRIVATE, 9000)
+
+
+def test_a_real_boto3_client_is_guarded():
+    client = boto3.client(
+        "s3",
+        endpoint_url="http://public.test:9000",
+        aws_access_key_id="made-up-id",
+        aws_secret_access_key="made-up-key",
+        region_name="us-east-1",
+    )
+    connector_s3._guard_connections(client)
+    session = client._endpoint.http_session
+    for pool in session._manager.pool_classes_by_scheme.values():
+        assert issubclass(pool.ConnectionCls, outbound._CheckedConnect)
+
+
+# ------------------------------------------------------------ HTTP: AI, EDC
+
+
+class _Server:
+    """A local HTTP server: ``answers`` maps a path to (status, headers,
+    body); ``paths`` lists the paths requested."""
+
+    def __init__(self, answers):
+        server = self
+        self.paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                server.paths.append(self.path)
+                status, headers, body = answers.get(self.path, (404, {}, b""))
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value.format(port=server.port))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def _invoker(url):
+    node = AIModelDeployment(uri=EX + "deployment", endpointUrl=url)
+    return AIModelInvoker(deployment_node=node, uri=EX + "deployment")
+
+
+def test_the_ai_endpoint_is_refused_by_default(policy, connects):
+    for url in ("http://internal.test/predict", "http://local.test:7200/repositories"):
+        with pytest.raises(DestinationRefused):
+            _invoker(url).invoke({"x": 1})
+        with pytest.raises(DestinationRefused):
+            _invoker(url).check_destination()
+    with pytest.raises(DestinationRefused):
+        _invoker("file:///etc/passwd").invoke({"x": 1})
+    assert connects == []
+
+
+def test_a_public_ai_endpoint_is_called(policy, connects):
+    with pytest.raises(requests.ConnectionError):
+        _invoker("http://public.test/predict").invoke({"x": 1})
+    assert connects == [(PUBLIC, 80)]
+
+
+def test_an_allowed_ai_endpoint_answers_and_its_redirect_is_not_followed(policy):
+    policy("local.test")
+    answers = {
+        "/predict": (200, {"Content-Type": "application/json"}, b'{"y": 2}'),
+        "/moved": (307, {"Location": "http://local.test:{port}/elsewhere"}, b""),
+        "/elsewhere": (200, {"Content-Type": "application/json"}, b'{"y": 3}'),
+    }
+    with _Server(answers) as server:
+        base = f"http://local.test:{server.port}"
+        assert _invoker(base + "/predict").invoke({"x": 1}) == {"y": 2}
+        with pytest.raises(requests.HTTPError):
+            _invoker(base + "/moved").invoke({"x": 1})
+    assert server.paths == ["/predict", "/moved"]
+
+
+def test_the_edc_endpoint_is_refused_by_default(policy, connects):
+    for endpoint in ("http://internal.test/management", "ftp://public.test/x"):
+        with pytest.raises(DestinationRefused):
+            EDCManagementClient(endpoint=endpoint)
+    assert connects == []
+
+
+def test_an_allowed_edc_does_not_lead_to_a_refused_destination(policy):
+    """A redirect is checked before it is followed, also from an allowed
+    EDC: here to the cloud metadata address."""
+    policy("local.test")
+    answers = {
+        "/management/v3/assets/a": (
+            302,
+            {"Location": "http://169.254.169.254/latest/meta-data"},
+            b"",
+        ),
+        "/management/v3/assets/b": (200, {"Content-Type": "application/json"}, b"{}"),
+    }
+    with _Server(answers) as server:
+        client = EDCManagementClient(
+            endpoint=f"http://local.test:{server.port}/management"
+        )
+        assert client._request("GET", "/v3/assets/b").status_code == 200
+        with pytest.raises(DestinationRefused):
+            client._request("GET", "/v3/assets/a")
+    assert server.paths == ["/management/v3/assets/b", "/management/v3/assets/a"]
+
+
+# ------------------------------------------------------------ routes
+
+
+def test_a_connection_to_a_private_host_is_not_saved(fresh, policy):
+    api = fresh
+    uri = EX + "private-connection"
+    for host in ("internal.test", "http://metadata.test:8086"):
+        response = api.client.post(
+            "/kg/connection",
+            json={"uri": uri, "type": "mqtt", "host": host, "port": 1883},
+            headers=_auth(api, "alice"),
+        )
+        assert response.status_code == 422, response.text
+        assert "internal.test" not in response.text
+        assert api.kg_service.dataset.query(
+            f"ASK {{ GRAPH ?g {{ <{uri}> ?p ?o }} }}"
+        ).askAnswer is False
+    assert not api.setup_connectors.connections
+
+
+def test_a_connection_to_a_listed_host_is_saved(fresh, policy, monkeypatch):
+    api = fresh
+    policy("10.0.0.0/8")
+    started = []
+    monkeypatch.setattr(
+        sys.modules["sindit.api.kg_endpoints"],
+        "update_connection_node",
+        lambda node, **kw: started.append(str(node.host)),
+    )
+    response = api.client.post(
+        "/kg/connection",
+        json={"uri": EX + "listed", "type": "mqtt", "host": "internal.test"},
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 200, response.text
+    assert started == ["internal.test"]
+
+
+def test_an_ai_deployment_with_a_private_endpoint_is_not_saved(fresh, policy):
+    api = fresh
+    name = "sindit.api.ai_deployment_endpoints"
+    saved = sys.modules.pop(name, None)
+    try:
+        importlib.import_module(name)  # its routes, on this test's app
+        uri = EX + "private-deployment"
+        response = api.client.post(
+            "/ai_deployment/deployment",
+            json={"uri": uri, "endpointUrl": "http://metadata.test/latest"},
+            headers=_auth(api, "alice"),
+        )
+    finally:
+        sys.modules.pop(name, None)
+        if saved is not None:
+            sys.modules[name] = saved
+    assert response.status_code == 422, response.text
+    assert "metadata.test" not in response.text
+    assert (
+        api.kg_service.dataset.query(f"ASK {{ GRAPH ?g {{ <{uri}> ?p ?o }} }}").askAnswer
+        is False
+    )
+
+
+def test_a_dataspace_with_a_private_edc_is_not_saved(fresh, policy):
+    api = fresh
+    uri = EX + "private-dataspace"
+    response = api.client.post(
+        "/dataspace/management",
+        json=_dataspace_body(uri, endpoint="http://internal.test/management"),
+        headers=_auth(api, "alice"),
+    )
+    assert response.status_code == 422, response.text
+    assert not api.registry
+
+
+def test_a_refused_edc_counts_as_settled_and_is_marked_inactive(fresh, policy):
+    """A stored dataspace whose EDC endpoint is refused (stored before the
+    policy, or by a host that resolves elsewhere now) does not start, is
+    stored inactive and is not tried again at startup, nor does it hold up
+    callbacks (BE-21)."""
+    api = fresh
+    from sindit.knowledge_graph.dataspace_model import DataspaceManagement
+
+    api.setup_dataspace._refused.clear()
+    uri = EX + "stored-dataspace"
+    kg = api.kg.for_graph(api.workspaces["alice"])
+    node = DataspaceManagement(
+        **_dataspace_body(uri, endpoint="http://internal.test/management"),
+        isActive=True,
+    )
+    kg.save_node(node)
+
+    assert api.setup_dataspace.start_missing_dataspaces("alice", kg) is True
+    assert not api.registry
+    assert not api.setup_dataspace.dataspace_ownership_unknown(uri)
+    assert kg.get_dataspace_node_by_uri(uri).isActive is False
+
+    policy("internal.test")
+    assert api.setup_dataspace.update_dataspace_node(
+        kg.get_dataspace_node_by_uri(uri), username="alice", kg_connector=kg
+    )
+
+
+def test_a_connection_whose_host_is_refused_is_not_built(fresh, policy):
+    """A stored connection (or one changed with POST /kg/node) is not built
+    when its host is refused: only its status is stored."""
+    api = fresh
+    from sindit.knowledge_graph.graph_model import Connection
+
+    kg = api.kg.for_graph(api.workspaces["alice"])
+    node = Connection(
+        uri=EX + "stored-connection", type="mqtt", host="metadata.test", port=1883
+    )
+    kg.save_node(node)
+    kg.set_connection_status(str(node.uri), True)
+
+    result = api.setup_connectors.update_connection_node(
+        node, username="alice", kg_connector=kg
+    )
+
+    assert result is None
+    assert not api.setup_connectors.connections
+    assert kg.load_node_by_uri(str(node.uri)).isConnected is False
+
+
+def test_refused_answers_name_no_address(policy):
+    try:
+        outbound.check_url("http://metadata.test/latest")
+    except DestinationRefused as e:
+        text = json.dumps(str(e))
+    assert "169.254" not in text and "metadata.test" not in text

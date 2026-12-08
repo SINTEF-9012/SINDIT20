@@ -27,7 +27,7 @@ from sindit.connectors.property_mqtt import MQTTProperty
 from sindit.connectors.property_s3 import S3Property
 from sindit.dataspace.edc_client import EDCManagementClient
 from sindit.knowledge_graph.graph_model import StreamingProperty
-from sindit.util import client_api
+from sindit.util import client_api, outbound
 from sindit.util.environment_and_configuration import get_environment_variable
 from sindit.util.log import error_summary, log_error, redact_url
 
@@ -193,28 +193,17 @@ def test_the_influxdb_host_is_logged_without_user_info(monkeypatch, caplog):
     assert "influx-secret" not in logged and "influx-user" not in logged
 
 
-@pytest.mark.parametrize(
-    "endpoint, shown",
-    [
-        (
-            "http://edc-user:edc-secret@edc.invalid/management?key=edc-key",
-            "http://edc.invalid/management",
-        ),
-        # Without a scheme, urlsplit sees no host: nothing of it is logged.
-        ("edc-user:edc-secret@edc.invalid/management?key=edc-key", "<not an HTTP URL>"),
-    ],
-)
-def test_the_edc_endpoint_and_request_error_are_not_logged(
-    monkeypatch, caplog, endpoint, shown
-):
+def test_the_edc_endpoint_and_request_error_are_not_logged(monkeypatch, caplog):
     """A health check of an EDC that cannot be reached logs the request and
     the error type, not the endpoint's user info or query, nor the text of
     the request error (which quotes the URL)."""
+    endpoint = "http://edc-user:edc-secret@edc.invalid/management?key=edc-key"
+    shown = "http://edc.invalid/management"
 
     def refused(url, **kwargs):
         raise requests.ConnectionError(f"cannot reach {url}")
 
-    monkeypatch.setattr(client_api.requests, "post", refused)
+    monkeypatch.setattr(outbound.checked_requests, "post", refused)
     monkeypatch.setattr(client_api.time, "sleep", lambda seconds: None)
     client = EDCManagementClient(endpoint=endpoint, auth_key="made-up-key")
 
@@ -226,6 +215,16 @@ def test_the_edc_endpoint_and_request_error_are_not_logged(
     assert shown in logged
     for secret in ("edc-secret", "edc-user", "edc-key", "made-up-key"):
         assert secret not in logged
+
+
+def test_an_edc_endpoint_without_scheme_is_refused_without_its_text():
+    """Without a scheme, the endpoint is no URL the backend calls (BE-69):
+    refused when the client is built, and the error names nothing of it."""
+    endpoint = "edc-user:edc-secret@edc.invalid/management?key=edc-key"
+    with pytest.raises(outbound.DestinationRefused) as raised:
+        EDCManagementClient(endpoint=endpoint, auth_key="made-up-key")
+    for part in ("edc-secret", "edc-user", "edc-key", "edc.invalid"):
+        assert part not in str(raised.value)
 
 
 def test_a_failed_get_logs_neither_its_arguments_nor_its_query(monkeypatch, caplog):

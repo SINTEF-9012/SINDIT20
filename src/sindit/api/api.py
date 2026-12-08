@@ -11,6 +11,7 @@ from sindit.util.environment_and_configuration import (
     get_configuration,
     get_environment_variable_bool,
 )
+from sindit.util.outbound import configure_from_environment
 
 description = """This is the API for the SINDIT project.
 It provides access to the knowledge graph and the data stored in it."""
@@ -107,3 +108,8 @@ install_error_handlers(app)
 # CORS_ALLOWED_ORIGINS; both default to none (BE-70). Added after the error
 # handlers, so error answers get CORS headers too.
 install_from_environment(app)
+
+# Where connections, AI deployments and dataspaces may connect: public
+# addresses and OUTBOUND_ALLOWED_NETWORKS (BE-69). A malformed value stops
+# the start.
+configure_from_environment()

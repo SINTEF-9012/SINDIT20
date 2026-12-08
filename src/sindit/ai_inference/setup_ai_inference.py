@@ -44,6 +44,7 @@ from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import log_error, logger
+from sindit.util.outbound import DestinationRefused
 
 # ---------------------------------------------------------------------------
 # Runtime registries
@@ -308,6 +309,20 @@ def _update_deployment_invoker_locked(
         uri=node_uri,
         kg_connector=kg,
     )
+    # An endpoint the outbound policy refuses gets no invoker either, as a
+    # missing key (BE-69).
+    try:
+        invoker.check_destination()
+    except DestinationRefused as exc:
+        log_error(
+            "update_deployment_invoker: no invoker for %s",
+            exc,
+            node_uri,
+            level=logging.WARNING,
+        )
+        unhooked += _tear_down_deployment(key, keep_properties=True)
+        _set_inactive(node_uri, kg)
+        return None
 
     # The old invoker stops; its property invokers are rebuilt for the new
     # one below (a late answer of the old endpoint is not stored).

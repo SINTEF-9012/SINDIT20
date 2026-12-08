@@ -49,6 +49,7 @@ from sindit.connectors.streaming_path import (
     InvalidStreamingPath,
     check_streaming_paths,
 )
+from sindit.util.outbound import check_configured
 
 from sindit.api.api import app
 
@@ -277,6 +278,8 @@ def create_connection(
     """
     _check_streaming_paths(node)
     try:
+        # A host the outbound policy refuses: 422, nothing saved (BE-69).
+        check_configured(node.host)
         result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Start connection asynchronously

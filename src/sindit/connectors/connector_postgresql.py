@@ -4,6 +4,7 @@ import threading
 import psycopg2
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.util import outbound
 from sindit.util.log import LogSafe, log_error, logger
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
 
@@ -261,16 +262,29 @@ class PostgreSQLConnector(Connector):
         # The status last stored by this connector (None: not known).
         self._stored_status = None
 
+    def check_destination(self) -> None:
+        outbound.check_host(self.host, self.port)
+
     def _connect(self):
         """A new connection to the server (``connect_timeout`` seconds at
-        most), in autocommit mode: ``read`` opens its own transactions."""
-        connection = psycopg2.connect(
-            host=self.host,
-            port=self.port,
-            dbname=self.dbname,
-            user=self.user,
-            password=self.password,
-            connect_timeout=self.connect_timeout,
+        most per address), in autocommit mode: ``read`` opens its own
+        transactions. Made to an allowed address of the host, looked up
+        once (``hostaddr``); ``host`` still names the server for TLS
+        (BE-69)."""
+
+        def connect(address, port):
+            return psycopg2.connect(
+                host=self.host,
+                hostaddr=address,
+                port=port,
+                dbname=self.dbname,
+                user=self.user,
+                password=self.password,
+                connect_timeout=self.connect_timeout,
+            )
+
+        connection = outbound.open_connection(
+            self.host, self.port, connect, errors=(psycopg2.OperationalError,)
         )
         connection.autocommit = True
         return connection
@@ -278,10 +292,12 @@ class PostgreSQLConnector(Connector):
     def start(self, **kwargs):
         """Connect to the PostgreSQL server and start polling. If the server
         cannot be reached, the connection is stored as not connected (only
-        its status) and the polling thread keeps trying (BE-51). Does
-        nothing while the connector runs (until ``stop``)."""
+        its status) and the polling thread keeps trying (BE-51); a
+        destination the policy refuses raises ``DestinationRefused`` (BE-69).
+        Does nothing while the connector runs (until ``stop``)."""
         if self._running():
             return
+        self.check_destination()
         stop_event = threading.Event()
         self._stored_status = None
         connection = self._try_connect("could not connect")
