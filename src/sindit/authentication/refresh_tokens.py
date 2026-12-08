@@ -198,19 +198,20 @@ class RefreshTokenStore:
         be stored; *token* is then not spent."""
         key = _hash(token)
         with self._lock:
-            # Until revocations are written, no refresh: a token revoked
-            # meanwhile could otherwise come back after a restart.
-            self._flush_revocations()
             entry = self._entries.get(key)
             if entry is not None and entry["spent"]:
                 # Checked before the expiry: a spent token is kept as long as
-                # its sign-in has a valid token.
+                # its sign-in has a valid token. Also before pending
+                # revocations are written, so that this one joins them.
                 logger.warning(
                     "A spent refresh token was used again; its sign-in is "
                     "ended (account ref %s)",
                     account_ref(entry["account"]),
                 )
                 self._refuse_and_end(entry["sign_in"])
+            # Until revocations are written, no refresh: a token revoked
+            # meanwhile could otherwise come back after a restart.
+            self._flush_revocations()
             if entry is None or entry["expires"] <= self._clock():
                 logger.info("Token refresh refused: unknown or expired token")
                 raise RefreshRefused()
