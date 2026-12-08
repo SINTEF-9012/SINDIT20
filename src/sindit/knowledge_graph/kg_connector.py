@@ -78,6 +78,14 @@ def _read_query(query_file: str) -> str:
         return f.read()
 
 
+def _class_values(uri_class_mapping: dict) -> str:
+    """The classes of ``uri_class_mapping`` for a ``VALUES`` list.
+    The list queries keep only nodes of these classes before OFFSET/LIMIT,
+    because nodes of other classes cannot be loaded and would leave a short
+    page while more nodes follow (BE-60)."""
+    return " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
+
+
 class NodeNotFound(ValueError):
     """The node to load is not stored in the workspace graph. A
     ``ValueError`` with the loader's earlier message, so callers that catch
@@ -482,6 +490,7 @@ class SINDITKGConnector:
         query = self._query(
             get_uris_by_class_uri_query_file,
             class_uri=sparql_iri(str(class_uri)),
+            class_uris=_class_values(uri_class_mapping),
             offset=sparql_int(skip),
             limit=sparql_int(limit),
         )
@@ -573,6 +582,7 @@ class SINDITKGConnector:
 
         query = self._query(
             advanced_search_query_file,
+            class_uris=_class_values(uri_class_mapping),
             FILTER_BY_TYPE=filter_by_type,
             TYPE_HIERARCHY_FILTER=type_hierarchy_filter,
             FILTER_BY_ATTRIBUTE=filter_by_attribute,
@@ -617,13 +627,13 @@ class SINDITKGConnector:
         strict: bool = False,
         after: str | None = None,
     ) -> list[str]:
-        """URIs of the nodes of all classes in ``uri_class_mapping``, ordered,
-        one page: OFFSET/LIMIT, or with ``after`` the first ``limit`` URIs
-        after it in string order (``skip`` is then ignored). With ``strict``,
+        """URIs of the nodes of the classes in ``uri_class_mapping`` (only
+        those, not of other classes extending them, BE-60), ordered, one
+        page: OFFSET/LIMIT, or with ``after`` the first ``limit`` URIs after
+        it in string order (``skip`` is then ignored). With ``strict``,
         an answer that is not a node list (such as an error page from
         GraphDB) raises ``ValueError`` instead of reading as no nodes."""
-        # Build class VALUES list
-        class_uris = " ".join(sparql_iri(str(uri)) for uri in uri_class_mapping)
+        class_uris = _class_values(uri_class_mapping)
 
         # Read and fill the multi-class query
         if after is None:

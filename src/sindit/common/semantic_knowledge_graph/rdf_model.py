@@ -137,6 +137,21 @@ _PYTHON_PARSERS = {
 }
 
 
+def mapped_class_uri(g: Graph, ind, uri_class_mapping: dict):
+    """The class to load ``ind`` with: one of its ``rdf:type`` classes in
+    ``g`` that ``uri_class_mapping`` maps; of several, the one whose model
+    extends the models of all the others, else the first stored. None if no
+    class is mapped. The list queries list a node with a mapped class, so it
+    loads whatever the order of its classes (BE-60)."""
+    candidates = [c for c in g.objects(ind, RDF.type) if c in uri_class_mapping]
+    for c in candidates:
+        if all(
+            issubclass(uri_class_mapping[c], uri_class_mapping[d]) for d in candidates
+        ):
+            return c
+    return candidates[0] if candidates else None
+
+
 class RDFModel(BaseModel):
     """RDF Model
     Limitations:
@@ -590,7 +605,7 @@ class RDFModel(BaseModel):
             individuals = [node_uri]
             # get class_uri from the graph
             if node_class is None:
-                class_uri = g.value(subject=node_uri, predicate=RDF.type)
+                class_uri = mapped_class_uri(g, node_uri, uri_class_mapping)
                 node_class = uri_class_mapping.get(class_uri)
 
         elif class_uri is not None:
@@ -645,7 +660,7 @@ class RDFModel(BaseModel):
 
         individuals = [ind for ind, _, _ in g.triples((None, RDF.type, None))]
         for ind in individuals:
-            class_uri = g.value(subject=ind, predicate=RDF.type)
+            class_uri = mapped_class_uri(g, ind, uri_class_mapping)
             node_class = uri_class_mapping.get(class_uri)
             if node_class is None:
                 continue
@@ -719,11 +734,8 @@ class RDFModel(BaseModel):
                 RDFModel._set_obj_att(ind_obj, att_name, return_individuals[str(value)])
             else:
                 new_node_uri = value
-                new_node_class_uri = g.value(subject=value, predicate=RDF.type)
-                if (
-                    new_node_class_uri is not None
-                    and new_node_class_uri in uri_class_mapping
-                ):
+                new_node_class_uri = mapped_class_uri(g, value, uri_class_mapping)
+                if new_node_class_uri is not None:
                     new_node_class = uri_class_mapping.get(new_node_class_uri)
                     new_node_class_uri = URIRef(new_node_class_uri)
                     return_individuals = RDFModel.deserialize(

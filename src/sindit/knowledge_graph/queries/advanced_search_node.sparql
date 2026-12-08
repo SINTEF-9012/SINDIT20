@@ -5,6 +5,11 @@ SELECT DISTINCT ?node
 WHERE {
   GRAPH [graph_uri] {
 
+    # only nodes with a class that can be loaded, so a page is cut after
+    # unloadable nodes are left out and only the last page is short (BE-60)
+    VALUES ?loadableType { [class_uris] }
+    ?node rdf:type ?loadableType .
+
     [FILTER_BY_TYPE]
 
     [FILTER_BY_ATTRIBUTE]
