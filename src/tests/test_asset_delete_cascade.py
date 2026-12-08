@@ -16,8 +16,12 @@ fixtures run the SPARQL on an in-memory rdflib dataset and replace the MQTT
 client.
 """
 
+
 import pytest
-from rdflib import URIRef
+from rdflib import RDF, RDFS, BNode, Literal, URIRef
+
+from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
+from sindit.knowledge_graph.graph_model import GRAPH_MODEL
 
 from .test_workspace_isolation import (  # noqa: F401
     CONNECTION,
@@ -40,6 +44,8 @@ OWN = EX + "pump-temperature"
 SHARED = EX + "line-pressure"
 MEMBER = EX + "pump-speed"
 RELATED = EX + "pump-flow"
+PREDICTION = EX + "pump-wear"
+OTHER_PREDICTION = EX + "valve-wear"
 
 
 @pytest.fixture
@@ -235,23 +241,22 @@ def test_each_deleted_property_is_unpublished_from_the_dataspaces_listing_it(
     dataspace = EX + "dataspace"
     read, unpublished = [], []
 
-    def listing(node_uri, *, kg_connector):
+    def listing(node_uris, *, kg_connector):
         assert kg_connector.get_graph_uri() == env.workspaces["alice"]
-        assert _stored(env, "alice", node_uri)
-        assert _stored(env, "alice", ASSET), "read before any delete"
-        read.append(node_uri)
-        return [dataspace]
+        assert all(_stored(env, "alice", uri) for uri in node_uris)
+        read.append(sorted(node_uris))
+        return {uri: [dataspace] for uri in node_uris}
 
     def unpublish(node_uri, dataspace_uris, *, workspace_uri):
         assert workspace_uri == env.workspaces["alice"]
         unpublished.append((node_uri, dataspace_uris))
 
-    monkeypatch.setattr(env.kg_endpoints, "dataspaces_listing_node", listing)
+    monkeypatch.setattr(env.kg_endpoints, "dataspaces_listing_nodes", listing)
     monkeypatch.setattr(env.kg_endpoints, "unpublish_node_from_dataspaces", unpublish)
 
     _delete(env, "alice", ASSET)
 
-    assert sorted(read) == sorted([ASSET, OWN])
+    assert read == [sorted([ASSET, OWN])]  # once, before any delete
     assert sorted(unpublished) == sorted([(ASSET, [dataspace]), (OWN, [dataspace])])
 
 
@@ -260,12 +265,10 @@ def test_a_failed_dataspace_read_deletes_nothing(cascade, monkeypatch):
     _mqtt_properties(env, "alice", OWN)
     _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
 
-    def listing(node_uri, *, kg_connector):
-        if node_uri == OWN:
-            raise RuntimeError("dataspace node unreadable")
-        return []
+    def listing(node_uris, *, kg_connector):
+        raise RuntimeError("dataspace node unreadable")
 
-    monkeypatch.setattr(env.kg_endpoints, "dataspaces_listing_node", listing)
+    monkeypatch.setattr(env.kg_endpoints, "dataspaces_listing_nodes", listing)
 
     response = env.client.delete(
         "/kg/node", params={"node_uri": ASSET}, headers=_auth(env, "alice")
@@ -277,36 +280,104 @@ def test_a_failed_dataspace_read_deletes_nothing(cascade, monkeypatch):
     assert _running(env, "alice", OWN) is not None
 
 
+@pytest.mark.parametrize("applied", [False, True], ids=["refused", "applied"])
 @pytest.mark.parametrize("failing", [MEMBER, COLLECTION, ASSET])
 def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
-    cascade, monkeypatch, failing
+    cascade, monkeypatch, failing, applied
 ):
-    """Whichever node's delete fails, the asset is still stored with what is
-    left of its own properties, and sending the delete again removes them."""
+    """Whichever node's graph delete fails, also after the graph applied it
+    (an answer lost), the asset is still stored with what is left of its own
+    properties, the failed node's runtime is stopped and its offer withdrawn,
+    and sending the delete again removes the rest."""
     env = cascade
     _mqtt_properties(env, "alice", OWN, MEMBER)
     _post(env, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER))
     _post(env, "alice", "/kg/asset", _asset(ASSET, COLLECTION, OWN))
     connector_class = type(_in_graph(env, "alice"))
     delete_node = connector_class.delete_node
+    unpublished = []
+    monkeypatch.setattr(
+        env.kg_endpoints,
+        "dataspaces_listing_nodes",
+        lambda uris, *, kg_connector: {uri: [EX + "dataspace"] for uri in uris},
+    )
+    monkeypatch.setattr(
+        env.kg_endpoints,
+        "unpublish_node_from_dataspaces",
+        lambda uri, dataspaces, *, workspace_uri: unpublished.append(uri),
+    )
 
     def failing_delete(self, node_uri):
-        if str(node_uri) == failing:
-            raise RuntimeError("graph unavailable")
-        return delete_node(self, node_uri)
+        if str(node_uri) != failing:
+            return delete_node(self, node_uri)
+        if applied:
+            delete_node(self, node_uri)
+        raise RuntimeError("graph unavailable")
 
     monkeypatch.setattr(connector_class, "delete_node", failing_delete)
     response = env.client.delete(
         "/kg/node", params={"node_uri": ASSET}, headers=_auth(env, "alice")
     )
     assert response.status_code == 500
-    assert _stored(env, "alice", ASSET)
-    assert _stored(env, "alice", failing)
+    assert _stored(env, "alice", failing) is not applied
+    assert failing in unpublished
+    if failing == MEMBER:
+        assert _running(env, "alice", MEMBER) is None
+    if failing != ASSET or not applied:
+        assert _stored(env, "alice", ASSET)
 
     monkeypatch.setattr(connector_class, "delete_node", delete_node)
-    _delete(env, "alice", ASSET)
+    if failing != ASSET or not applied:
+        _delete(env, "alice", ASSET)
 
     for uri in (ASSET, COLLECTION, MEMBER, OWN):
         assert not _stored(env, "alice", uri), uri
     assert _running(env, "alice", OWN) is None
     assert _running(env, "alice", MEMBER) is None
+
+
+def test_a_property_an_ai_inference_property_reads_survives(cascade):
+    """An AI inference property naming the property in its ``inputMapping``
+    (a JSON text, no link) refers to it; one the asset owns does not keep
+    it."""
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN, SHARED, PREDICTION))
+    kg = _in_graph(env, "alice")
+    for uri, reads in ((PREDICTION, OWN), (OTHER_PREDICTION, SHARED)):
+        kg.save_node(
+            AIInferenceProperty(
+                uri=uri, label="prediction", inputMapping={"x": reads}
+            )
+        )
+
+    _delete(env, "alice", ASSET)
+
+    assert not _stored(env, "alice", PREDICTION)
+    assert not _stored(env, "alice", OWN)
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
+
+
+def test_only_named_members_that_are_known_properties_go(cascade):
+    """A blank-node member and a member of no known class stay as they are,
+    and a literal naming a property is no link to it: the asset is deleted
+    and the property the literal names stays."""
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    blank, unknown = BNode(), URIRef(EX + "unknown-kind")
+    graph.add((URIRef(ASSET), GRAPH_MODEL.assetProperties, blank))
+    graph.add((blank, RDFS.label, Literal("inline")))
+    graph.add((URIRef(ASSET), GRAPH_MODEL.assetProperties, unknown))
+    graph.add((unknown, RDF.type, URIRef(EX + "SomethingElse")))
+    graph.add((URIRef(ASSET), GRAPH_MODEL.assetProperties, Literal(SHARED)))
+
+    _delete(env, "alice", ASSET)
+
+    assert not _stored(env, "alice", ASSET)
+    assert not _stored(env, "alice", OWN)
+    assert (unknown, None, None) in graph
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None

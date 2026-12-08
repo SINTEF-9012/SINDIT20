@@ -3,7 +3,7 @@
 Mirrors the shape of :mod:`sindit.connectors.setup_connectors` but only
 handles ``DataspaceManagement`` KG nodes. Publishing of individual SINDIT
 nodes is driven explicitly by the ``/dataspace/publish`` API and reconciled
-by ``/dataspace/sync``; only :func:`dataspaces_listing_node` and
+by ``/dataspace/sync``; only :func:`dataspaces_listing_nodes` and
 :func:`unpublish_node_from_dataspaces` are hooked into ``api/kg_endpoints.py``
 (on DELETE) to avoid leaving dangling EDC assets when their backing SINDIT
 node is removed.
@@ -750,17 +750,20 @@ def _start_dataspace_locked(
 # ----------------------------------------------------------------- KG hook API
 
 
-def dataspaces_listing_node(
-    node_uri: str, *, kg_connector: SINDITKGConnector
-) -> list[str]:
-    """URIs of the running dataspaces of ``kg_connector``'s workspace whose
-    published list (``dataspaceAssets``) contains ``node_uri``.
+def dataspaces_listing_nodes(
+    node_uris, *, kg_connector: SINDITKGConnector
+) -> dict[str, list[str]]:
+    """For each of ``node_uris``, the URIs of the running dataspaces of
+    ``kg_connector``'s workspace whose published list (``dataspaceAssets``)
+    contains it. Each dataspace is read once.
 
-    Read before the node is deleted: deleting it also removes it from those
-    lists. Only running dataspaces are read (none, usually, so nothing is
-    read); one that is no longer stored is left out. Any other read failure
-    raises, so the caller can leave the node in place and the lists intact.
+    Read before the nodes are deleted: deleting one also removes it from
+    those lists. Only running dataspaces are read (none, usually, so nothing
+    is read); one that is no longer stored is left out. Any other read
+    failure raises, so the caller can leave the nodes in place and the lists
+    intact.
     """
+    listing = {str(uri): [] for uri in node_uris}
     workspace_uri = kg_connector.get_graph_uri()
     with _lock:
         running = [
@@ -768,7 +771,6 @@ def dataspaces_listing_node(
             for key, c in dataspace_connectors.items()
             if key == _connector_key(workspace_uri, c.uri)
         ]
-    listing = []
     for dataspace_uri in running:
         try:
             node = kg_connector.get_dataspace_node_by_uri(dataspace_uri)
@@ -777,8 +779,8 @@ def dataspaces_listing_node(
         if not isinstance(node, DataspaceManagement):
             continue
         assets = getattr(node, "dataspaceAssets", None) or []
-        if str(node_uri) in {str(getattr(a, "uri", a)) for a in assets}:
-            listing.append(dataspace_uri)
+        for uri in {str(getattr(a, "uri", a)) for a in assets} & listing.keys():
+            listing[uri].append(dataspace_uri)
     return listing
 
 
@@ -787,7 +789,7 @@ def unpublish_node_from_dataspaces(
 ) -> None:
     """Best-effort unpublish of ``node_uri`` through the running connectors of
     ``dataspace_uris`` in ``workspace_uri`` only (BE-14), as listed by
-    :func:`dataspaces_listing_node` before the node was deleted."""
+    :func:`dataspaces_listing_nodes` before the node was deleted."""
     for dataspace_uri in dataspace_uris:
         with _lock:
             connector = dataspace_connectors.get(
