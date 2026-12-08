@@ -60,20 +60,37 @@ def _to_bool(value: Any) -> bool:
     raise ValueError("not a boolean")
 
 
+# Integers with more digits are not converted (they stay text): building
+# one from a short text such as "1e999999999" would take time and memory.
+_MAX_INT_DIGITS = 4000
+_INT_LIMIT = 10**_MAX_INT_DIGITS
+
+
 def _to_int(value: Any) -> int:
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, int):
-        return value
-    # Exact decimal arithmetic: no rounding through a binary float, and a
-    # fraction is refused, never truncated.
-    try:
-        number = Decimal(str(value).strip())
-    except InvalidOperation:
-        raise ValueError("not an integer")
-    if not number.is_finite() or number != number.to_integral_value():
-        raise ValueError("not an integer")
-    return int(number)
+        number = value
+    elif isinstance(value, float):
+        # The exact integer the float holds (1e23 is not 10**23).
+        if not value.is_integer():  # also inf and nan
+            raise ValueError("not an integer")
+        number = int(value)
+    else:
+        # Exact decimal arithmetic: no rounding through a binary float, and
+        # a fraction is refused, never truncated.
+        try:
+            decimal = Decimal(str(value).strip())
+        except InvalidOperation:
+            raise ValueError("not an integer")
+        if not decimal.is_finite() or decimal.adjusted() >= _MAX_INT_DIGITS:
+            raise ValueError("not an integer")
+        if decimal != decimal.to_integral_value():
+            raise ValueError("not an integer")
+        number = int(decimal)
+    if abs(number) >= _INT_LIMIT:
+        raise ValueError("too many digits")
+    return number
 
 
 def _to_int32(value: Any) -> int:

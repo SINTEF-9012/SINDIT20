@@ -97,6 +97,8 @@ class ValueProperty(Property):
         ("9007199254740993.0", XSD.integer, 9007199254740993),
         (Decimal("12.00"), XSD.integer, 12),
         (1, XSD.boolean, True),
+        # The integer a float holds, not its shortest text (round 2).
+        (1e23, XSD.integer, int(1e23)),
         ("2026-12-07T10:00:00", XSD.dateTime, datetime(2026, 12, 7, 10)),
     ],
 )
@@ -119,6 +121,9 @@ def test_values_convert_to_the_exact_data_type(value, data_type, expected):
         (None, XSD.boolean, "None"),
         (2, XSD.boolean, "2"),
         (2**40, XSD.int, str(2**40)),
+        # No huge integer is built from a short text (round 2).
+        ("1e999999999", XSD.integer, "1e999999999"),
+        (float("inf"), XSD.integer, "inf"),
         # A dateTimeStamp needs a time zone.
         ("2026-12-07T10:00:00", XSD.dateTimeStamp, "2026-12-07T10:00:00"),
         # Other types are not matched by a part of their URI.
