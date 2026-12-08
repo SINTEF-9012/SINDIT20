@@ -66,7 +66,8 @@ def _preflight(client, origin):
         headers={
             "Origin": origin,
             "Access-Control-Request-Method": "GET",
-            "Access-Control-Request-Headers": "authorization",
+            # X-Workspace: each tab's workspace (X-06, decision 12).
+            "Access-Control-Request-Headers": "authorization, x-workspace",
         },
     )
 
@@ -97,7 +98,24 @@ def test_a_listed_origin_gets_cors_allow_headers():
     assert simple.headers["access-control-allow-credentials"] == "true"
     assert preflight.status_code == 200
     assert preflight.headers["access-control-allow-origin"] == LISTED
-    assert "authorization" in preflight.headers["access-control-allow-headers"]
+    allowed = preflight.headers["access-control-allow-headers"].lower()
+    assert "authorization" in allowed
+    assert "x-workspace" in allowed
+
+
+def test_every_answer_varies_on_the_workspace_and_keeps_origin():
+    """The answer depends on X-Workspace (X-06), so caches must key on it; the
+    Vary entry CORS adds for a listed origin stays."""
+    client = _client(_app([LISTED], []))
+
+    with_origin = client.get("/peer", headers={"Origin": LISTED})
+    without = client.get("/peer")
+    failed = client.get("/fails", headers={"Origin": LISTED})
+
+    vary = [v.strip().lower() for v in with_origin.headers["vary"].split(",")]
+    assert "origin" in vary and "x-workspace" in vary
+    assert "x-workspace" in without.headers["vary"].lower()
+    assert "x-workspace" in failed.headers["vary"].lower()
 
 
 def test_no_origin_is_allowed_by_default(monkeypatch):
@@ -135,11 +153,13 @@ def test_the_proxy_headers_are_read_before_cors_and_cors_sees_error_answers():
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
     from sindit.api.errors import _ErrorAnswers
+    from sindit.api.network_access import VaryOnWorkspace
 
     app = _app([LISTED], [PROXY])
 
     assert [m.cls for m in app.user_middleware] == [
         ProxyHeadersMiddleware,
+        VaryOnWorkspace,
         CORSMiddleware,
         _ErrorAnswers,
     ]

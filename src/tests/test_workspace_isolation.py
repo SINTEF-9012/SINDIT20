@@ -48,6 +48,7 @@ import types
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -3680,3 +3681,330 @@ def test_a_collection_without_properties_is_created(fresh):
 
     assert response.status_code == 200, response.text
     assert isinstance(_node(api, "alice", NEW), PropertyCollection)
+
+
+# Workspace sent with each request (X-06, decision 12): each browser tab can
+# work in its own workspace, and a switch in one tab no longer retargets the
+# others. Before, the header was ignored and every request used the current
+# workspace.
+
+
+def _home(api, user):
+    """The name of ``user``'s current workspace (the one the fixture read)."""
+    return api.workspaces[user].rsplit("/", 1)[1]
+
+
+@pytest.fixture
+def two_workspaces(fresh):
+    """Alice has a second workspace, "Second", with a node at the same URI
+    as her current workspace's; her current workspace stays the first."""
+    api = fresh
+    for name in ("Second", _home(api, "alice")):
+        response = api.client.post(
+            "/ws/switch", params={"workspace_name": name}, headers=_auth(api, "alice")
+        )
+        assert response.status_code == 200, response.text
+        if name == "Second":
+            api.second = response.json()["uri"].strip()
+    _in_graph(api, "alice").save_node(AbstractAsset(uri=NODE, label="first node"))
+    api.kg.for_graph(api.second).save_node(AbstractAsset(uri=NODE, label="second node"))
+    return api
+
+
+def _as(api, user, workspace=None):
+    headers = _auth(api, user)
+    if workspace is not None:
+        headers["X-Workspace"] = workspace
+    return headers
+
+
+def _label(api, user, workspace=None):
+    response = api.client.get(
+        "/kg/node", params={"node_uri": NODE}, headers=_as(api, user, workspace)
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["label"]
+
+
+def _current(api, user):
+    response = api.client.get("/ws/get", headers=_auth(api, user))
+    assert response.status_code == 200, response.text
+    return response.json()["uri"].strip()
+
+
+def test_requests_with_different_headers_read_their_own_workspaces(two_workspaces):
+    api = two_workspaces
+
+    assert _label(api, "alice", "Second") == "second node"
+    assert _label(api, "alice", _home(api, "alice")) == "first node"
+    # A workspace URI of the caller works as well as its name.
+    assert _label(api, "alice", api.second) == "second node"
+    # The header selects the workspace of one request only.
+    assert _current(api, "alice") == api.workspaces["alice"]
+
+
+def test_requests_with_different_headers_write_their_own_workspaces(
+    two_workspaces,
+):
+    api = two_workspaces
+
+    for workspace in ("Second", _home(api, "alice")):
+        response = api.client.post(
+            "/kg/node",
+            json={"uri": NODE, "label": f"updated in {workspace}"},
+            headers=_as(api, "alice", workspace),
+        )
+        assert response.status_code == 200, response.text
+    response = api.client.post(
+        "/kg/asset",
+        json={"uri": NEW, "label": "new"},
+        headers=_as(api, "alice", "Second"),
+    )
+    assert response.status_code == 200, response.text
+
+    assert _label(api, "alice", "Second") == "updated in Second"
+    assert _label(api, "alice") == f"updated in {_home(api, 'alice')}"
+    graph = api.kg_service.dataset.graph(URIRef(api.second))
+    assert (URIRef(NEW), None, None) in graph
+    assert not _in_workspace(api, "alice", NEW)
+    assert _current(api, "alice") == api.workspaces["alice"]
+
+
+def test_a_write_takes_the_lock_of_the_workspace_its_header_names(two_workspaces):
+    """While a write holds the lock of Alice's current workspace, a write to
+    her other workspace goes ahead: the lock follows the header."""
+    from sindit.api import workspace_writes
+
+    api = two_workspaces
+    lock = workspace_writes.workspace_write_lock(api.workspaces["alice"])
+    asyncio.run(lock.acquire())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        write = pool.submit(
+            api.client.post,
+            "/kg/node",
+            json={"uri": NODE, "label": "written meanwhile"},
+            headers=_as(api, "alice", "Second"),
+        )
+        try:
+            response = write.result(timeout=MEET_TIMEOUT)
+        finally:
+            lock.release()
+
+    assert response.status_code == 200, response.text
+    assert _label(api, "alice", "Second") == "written meanwhile"
+
+
+def test_the_refresh_status_follows_the_header(two_workspaces):
+    api = two_workspaces
+    running = sys.modules["sindit.api.connection_endpoints"]._refreshes_running
+    running.add(("alice", api.second))
+
+    def status(workspace=None):
+        response = api.client.get(
+            "/connections/refresh/status", headers=_as(api, "alice", workspace)
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["status"]
+
+    assert status("Second") == "running"
+    assert status() == "idle"
+    assert status(_home(api, "alice")) == "idle"
+
+
+def test_an_answer_varies_on_the_workspace_header(two_workspaces):
+    api = two_workspaces
+
+    for workspace in (None, "Second"):
+        response = api.client.get(
+            "/kg/node", params={"node_uri": NODE}, headers=_as(api, "alice", workspace)
+        )
+        assert response.status_code == 200, response.text
+        assert "x-workspace" in response.headers["vary"].lower()
+
+
+@pytest.fixture
+def registry(api):
+    """Alice's stored workspaces, restored after the test."""
+    service = sys.modules["sindit.initialize_authentication"].workspaceService
+    saved = service.workspaces
+
+    def add(name, uri):
+        workspaces = dict(service.workspaces)
+        workspaces["alice"] = {
+            **workspaces["alice"],
+            name: {"name": name, "uri": uri, "is_default": False},
+        }
+        service._save_workspaces(workspaces)
+
+    yield add
+    service._save_workspaces(saved)
+
+
+def test_a_stored_uri_is_matched_before_a_name(two_workspaces, registry):
+    """A workspace stored with a relative URI (``plant/Hall``), as GET
+    /ws/list gives it, selects that workspace, not the workspace whose name
+    the URI gives as a name (``plant-Hall``)."""
+    api = two_workspaces
+    registry("Hall", "plant/Hall")
+    registry("plant-Hall", api.workspaces["alice"].rsplit("/", 1)[0] + "/plant-Hall")
+    hall = api.kg.for_graph("plant/Hall")
+    hall.save_node(AbstractAsset(uri=NODE, label="hall node"))
+    api.kg.for_graph(
+        api.workspaces["alice"].rsplit("/", 1)[0] + "/plant-Hall"
+    ).save_node(AbstractAsset(uri=NODE, label="plant-hall node"))
+
+    assert _label(api, "alice", "plant/Hall") == "hall node"
+    assert _label(api, "alice", hall.get_graph_uri()) == "hall node"
+    assert _label(api, "alice", "plant-Hall") == "plant-hall node"
+
+
+def test_a_stored_uri_with_percent_escapes_is_matched_as_sent(two_workspaces, registry):
+    """``GET /ws/list`` gives a stored URI as stored: one with an escape
+    (``Line%2F1``) selects that workspace, not the one its decoded text
+    names (``Line/1``)."""
+    api = two_workspaces
+    registry("Line-2F1", "plant/Line%2F1")
+    registry("Line-1", "plant/Line/1")
+    api.kg.for_graph("plant/Line%2F1").save_node(
+        AbstractAsset(uri=NODE, label="escaped node")
+    )
+    api.kg.for_graph("plant/Line/1").save_node(
+        AbstractAsset(uri=NODE, label="decoded node")
+    )
+
+    assert _label(api, "alice", "plant/Line%2F1") == "escaped node"
+    assert _label(api, "alice", "plant/Line/1") == "decoded node"
+
+
+def test_a_workspace_name_outside_latin_1_is_sent_percent_encoded(fresh, registry):
+    """Browsers send only Latin-1 in headers: a name /ws/switch accepts with
+    other characters is sent as percent-encoded UTF-8 (encodeURIComponent),
+    in its name or URI form. The value is decoded before anything else, so
+    it never selects the workspace its encoded text gives as a name."""
+    api = fresh
+    home = _home(api, "alice")
+    name = "\u5de5\u5834"  # "factory" in Japanese
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": name}, headers=_auth(api, "alice")
+    )
+    assert response.status_code == 200, response.text
+    uri = response.json()["uri"].strip()
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": home}, headers=_auth(api, "alice")
+    )
+    assert response.status_code == 200, response.text
+    # The name /ws/switch gives the encoded text ("%" becomes "-").
+    encoded_name = quote(name).replace("%", "-")
+    encoded_uri = api.workspaces["alice"].rsplit("/", 1)[0] + "/" + encoded_name
+    registry(encoded_name, encoded_uri)
+    api.kg.for_graph(uri).save_node(AbstractAsset(uri=NODE, label="factory node"))
+    api.kg.for_graph(encoded_uri).save_node(
+        AbstractAsset(uri=NODE, label="encoded-name node")
+    )
+    _in_graph(api, "alice").save_node(AbstractAsset(uri=NODE, label="first node"))
+
+    assert _label(api, "alice", quote(name)) == "factory node"
+    assert _label(api, "alice", quote(uri, safe="")) == "factory node"
+    assert _label(api, "alice", encoded_name) == "encoded-name node"
+    assert _label(api, "alice") == "first node"
+    # A value that is not percent-encoded UTF-8 names no workspace.
+    response = api.client.get(
+        "/kg/node", params={"node_uri": NODE}, headers=_as(api, "alice", "%FF")
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_ws_get_answers_the_workspace_of_the_header(two_workspaces):
+    api = two_workspaces
+
+    response = api.client.get("/ws/get", headers=_as(api, "alice", "Second"))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["uri"].strip() == api.second
+    assert response.json()["name"] == "Second"
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        # Its local part is also the name of one of Alice's workspaces: a URI
+        # is matched whole, never by its local part.
+        "bobs URI",
+        "bobs URI with a trailing slash",
+        "NoSuchWorkspace",
+        "",
+        " ",
+    ],
+)
+def test_a_header_naming_none_of_the_callers_workspaces_answers_403(
+    two_workspaces, workspace
+):
+    """Another account's workspace and an unknown one get the same answer,
+    so it does not tell whether another account has the workspace; nothing
+    is read or written."""
+    api = two_workspaces
+    bobs = api.workspaces["bob"]
+    workspace = {"bobs URI": bobs, "bobs URI with a trailing slash": bobs + "/"}.get(
+        workspace, workspace
+    )
+    _in_graph(api, "bob").save_node(AbstractAsset(uri=NODE, label="bob's node"))
+    answers = []
+
+    for method, path, kwargs in (
+        ("get", "/kg/node", {"params": {"node_uri": NODE}}),
+        ("post", "/kg/asset", {"json": {"uri": NEW, "label": "x"}}),
+        ("post", "/kg/node", {"json": {"uri": NODE, "label": "x"}}),
+        ("delete", "/kg/node", {"params": {"node_uri": NODE}}),
+        ("get", "/ws/get", {}),
+    ):
+        response = getattr(api.client, method)(
+            path, headers=_as(api, "alice", workspace), **kwargs
+        )
+        assert response.status_code == 403, (path, response.text)
+        answers.append(response.json())
+
+    assert all(answer == answers[0] for answer in answers)
+    assert "bob" not in json.dumps(answers[0])
+    for user in USERS:
+        assert not _in_workspace(api, user, NEW)
+    assert _node(api, "bob", NODE).label == "bob's node"
+    assert _node(api, "alice", NODE).label == "first node"
+    assert _current(api, "alice") == api.workspaces["alice"]
+
+
+def test_another_accounts_workspace_and_an_unknown_one_answer_alike(
+    two_workspaces,
+):
+    api = two_workspaces
+    bobs, unknown = api.workspaces["bob"], api.workspaces["bob"] + "-unknown"
+
+    answers = [
+        api.client.get("/kg/nodes", headers=_as(api, "alice", workspace))
+        for workspace in (bobs, unknown)
+    ]
+
+    assert [a.status_code for a in answers] == [403, 403]
+    assert answers[0].json() == answers[1].json()
+
+
+def test_without_the_header_the_current_workspace_is_used_and_switch_sets_it(
+    two_workspaces,
+):
+    api = two_workspaces
+    assert _label(api, "alice") == "first node"
+
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": "Second"}, headers=_auth(api, "alice")
+    )
+    assert response.status_code == 200, response.text
+    try:
+        assert _label(api, "alice") == "second node"
+        # A tab with its own workspace is not retargeted by the switch.
+        assert _label(api, "alice", _home(api, "alice")) == "first node"
+    finally:
+        response = api.client.post(
+            "/ws/switch",
+            params={"workspace_name": _home(api, "alice")},
+            headers=_auth(api, "alice"),
+        )
+        assert response.status_code == 200, response.text

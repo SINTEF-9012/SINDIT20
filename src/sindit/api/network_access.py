@@ -14,12 +14,15 @@ from urllib.parse import SplitResult, urlsplit
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import MutableHeaders
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from sindit.util.environment_and_configuration import get_environment_variable
 
 CORS_ALLOWED_ORIGINS = "CORS_ALLOWED_ORIGINS"
 TRUSTED_PROXIES = "TRUSTED_PROXIES"
+# The request header naming the workspace of a request (X-06, decision 12).
+WORKSPACE_HEADER = "X-Workspace"
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Lower-case labels of letters, digits, underscores and inner hyphens (a
@@ -124,6 +127,28 @@ def parse_trusted_proxies(value: str | None) -> list[str]:
     return proxies
 
 
+class VaryOnWorkspace:
+    """Adds ``X-Workspace`` to every answer's ``Vary`` header (keeping the
+    entries CORS adds, such as ``Origin``): the answer depends on the
+    workspace the request names, so a cache must not give one tab's answer
+    to a request for another workspace."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_varying(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).add_vary_header(WORKSPACE_HEADER)
+            await send(message)
+
+        await self.app(scope, receive, send_varying)
+
+
 def install_cors_and_proxies(
     app: FastAPI, origins: list[str], proxies: list[str]
 ) -> None:
@@ -132,7 +157,8 @@ def install_cors_and_proxies(
 
     Only a listed origin gets CORS allow headers; a preflight from another
     origin is refused (400). ``X-Forwarded-For`` and ``X-Forwarded-Proto``
-    are read only on connections from a listed proxy; with none, never."""
+    are read only on connections from a listed proxy; with none, never.
+    Every answer varies on ``X-Workspace`` (``VaryOnWorkspace``)."""
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
@@ -140,6 +166,8 @@ def install_cors_and_proxies(
         allow_methods=["GET", "POST", "DELETE", "PUT"],
         allow_headers=["*"],
     )
+    # Outside CORS, so it adds to the Vary header CORS sets.
+    app.add_middleware(VaryOnWorkspace)
     # Added last, so it runs first: also a preflight CORS answers itself is
     # logged with the client's address.
     if proxies:
