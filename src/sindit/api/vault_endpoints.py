@@ -1,5 +1,5 @@
 import requests
-from fastapi import Body, HTTPException, Depends, Query
+from fastapi import Body, HTTPException, Depends
 from pydantic import BaseModel
 from sindit.common.vault.vault import InvalidSecretPath, VaultFileError
 from sindit.initialize_vault import vault_service
@@ -49,36 +49,21 @@ class StoreSecretRequest(BaseModel):
 )
 def store_secret(
     payload: StoreSecretRequest | None = Body(None),
-    secret_path: str
-    | None = Query(
-        None, deprecated=True, description="Deprecated: send in the JSON body"
-    ),
-    secret_value: str
-    | None = Query(
-        None, deprecated=True, description="Deprecated: send in the JSON body"
-    ),
     current_user: User = Depends(get_current_active_user),
 ) -> dict:
     """
     Store a secret in the vault.
 
-    Send ``{"secret_path": ..., "secret_value": ...}`` as the JSON body. Passing them
-    as query parameters still works for older clients but is deprecated: URLs end up
-    in access logs and proxies, which exposes the secret.
+    Send ``{"secret_path": ..., "secret_value": ...}`` as the JSON body. The
+    query-parameter form is removed (BE-71): URLs end up in access logs and
+    proxies, which exposed the secret. Query parameters are ignored.
     """
-    if payload is not None:
-        secret_path, secret_value = payload.secret_path, payload.secret_value
-    elif secret_path is not None and secret_value is not None:
-        # The path is not logged: it is the caller's text.
-        logger.warning(
-            "A secret was sent as URL query parameters (deprecated); "
-            "send it in the JSON body instead"
-        )
-    else:
+    if payload is None:
         raise HTTPException(
             status_code=422,
             detail="secret_path and secret_value are required in the JSON body",
         )
+    secret_path, secret_value = payload.secret_path, payload.secret_value
     try:
         result = vault_service.get_vault(current_user.username).storeSecret(
             secret_path, secret_value

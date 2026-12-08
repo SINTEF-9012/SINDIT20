@@ -530,6 +530,36 @@ def test_store_route_stores_under_the_users_prefix(routes):
     assert routes.kv.data["alice/new/secret"] == "v"
 
 
+def test_store_route_no_longer_takes_the_secret_in_the_query_string(routes):
+    # BE-71, decision 9: the deprecated query-parameter form is gone, so a
+    # secret sent in the URL (which access logs record) is never stored.
+    response = routes.client.post(
+        "/vault/secret", params={"secret_path": "new/secret", "secret_value": "v"}
+    )
+    assert response.status_code == 422
+    assert routes.kv.calls == []
+    assert "alice/new/secret" not in routes.kv.data
+
+
+def test_store_route_ignores_query_parameters_next_to_a_body(routes):
+    response = routes.client.post(
+        "/vault/secret",
+        params={"secret_path": "from/query", "secret_value": "q"},
+        json={"secret_path": "from/body", "secret_value": "b"},
+    )
+    assert response.status_code == 200
+    assert routes.kv.data["alice/from/body"] == "b"
+    assert "alice/from/query" not in routes.kv.data
+
+
+def test_store_route_documents_no_query_parameters(routes):
+    operation = routes.client.get("/openapi.json").json()["paths"]["/vault/secret"]
+    assert "parameters" not in operation["post"] or not [
+        p for p in operation["post"]["parameters"] if p["in"] == "query"
+    ]
+    assert "requestBody" in operation["post"]
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -609,18 +639,12 @@ def test_resolve_user_secret_rejects_path_and_sends_nothing(routes, path):
     assert routes.vault.resolve_user_secret("alice", "conn/pass") == "alice-conn"
 
 
-@pytest.mark.parametrize("form", ["body", "query"])
-def test_store_route_never_logs_the_path(routes, caplog, form):
+def test_store_route_never_logs_the_path(routes, caplog):
     path = "../bob\nforged log line"
     with caplog.at_level(logging.DEBUG, logger="sindit"):
-        if form == "body":
-            response = routes.client.post(
-                "/vault/secret", json={"secret_path": path, "secret_value": "v"}
-            )
-        else:
-            response = routes.client.post(
-                "/vault/secret", params={"secret_path": path, "secret_value": "v"}
-            )
+        response = routes.client.post(
+            "/vault/secret", json={"secret_path": path, "secret_value": "v"}
+        )
     assert response.status_code == 400
     assert routes.kv.calls == []
     messages = [r.getMessage() for r in caplog.records if r.name == "sindit"]
