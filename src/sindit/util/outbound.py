@@ -51,6 +51,7 @@ from sindit.util.log import LogSafe
 OUTBOUND_ALLOWED_NETWORKS = "OUTBOUND_ALLOWED_NETWORKS"
 
 HTTP_SCHEMES = ("http", "https")
+_DEFAULT_PORT = {"http": 80, "https": 443}
 
 # Lower-case labels of letters, digits, underscores and inner hyphens, with
 # an optional final dot (a non-ASCII name in its punycode form).
@@ -154,7 +155,15 @@ def _listed(address, networks) -> bool:
 
 
 def _globally_routable(address) -> bool:
-    if not address.is_global or address.is_multicast:
+    # ``is_global`` alone lets IPv6 site-local (fec0::/10) and some reserved
+    # ranges through, depending on the Python version.
+    if (
+        not address.is_global
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_private
+        or getattr(address, "is_site_local", False)
+    ):
         return False
     return all(_globally_routable(ip) for ip in _embedded_ipv4(address))
 
@@ -270,14 +279,17 @@ def check_url(url, schemes=HTTP_SCHEMES) -> None:
     check_host(host, port)
 
 
-def check_configured(value, url: bool = False) -> None:
+def check_configured(value, url: bool = False, bare: bool = False) -> None:
     """For a save route: refuse a configured host (or http(s) URL, as a
-    connection's ``host`` can be) or, with ``url``, an endpoint URL, before
-    it is stored. An empty value is left to the runtime."""
+    connection's ``host`` can be; with ``bare`` a host only) or, with
+    ``url``, an endpoint URL, before it is stored. An empty value is left
+    to the runtime."""
     if not str(value or "").strip():
         return
     if url:
         check_url(value)
+    elif bare:
+        check_host(host_name(value))
     else:
         check_host(host_of(value))
 
@@ -380,14 +392,36 @@ class _CheckedAdapter(HTTPAdapter):
         guard_pool_manager(self.poolmanager)
 
     def proxy_manager_for(self, proxy, **proxy_kwargs):
-        return guard_pool_manager(super().proxy_manager_for(proxy, **proxy_kwargs))
+        # A proxy resolves the destination itself, past the policy.
+        raise DestinationRefused("User destinations are not reached through a proxy")
+
+
+def _origin(url) -> tuple:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    return scheme, (parts.hostname or "").lower(), parts.port or _DEFAULT_PORT[scheme]
+
+
+def _same_origin(url, target) -> bool:
+    """Whether ``target`` is on the origin of ``url``, or on its https
+    upgrade (same host, default ports)."""
+    scheme, host, port = _origin(url)
+    new_scheme, new_host, new_port = _origin(target)
+    if new_host != host:
+        return False
+    if (new_scheme, new_port) == (scheme, port):
+        return True
+    return (scheme, port, new_scheme, new_port) == ("http", 80, "https", 443)
 
 
 class CheckedSession(requests.Session):
     """A ``requests`` session for user-configured destinations: only http
-    and https; the URL and every redirect's target are checked before they
-    are requested (also through a proxy), and every connection when it is
-    made."""
+    and https, connected directly (environment proxies are not used: a
+    proxy would resolve the destination itself); the URL is checked before
+    it is requested and every connection when it is made. A redirect is
+    followed only on the same origin (or its https upgrade), so headers such
+    as an API key and a re-sent body reach no other server, and only to an
+    allowed destination."""
 
     def __init__(self):
         super().__init__()
@@ -399,10 +433,26 @@ class CheckedSession(requests.Session):
         check_url(url)
         return super().request(method, url, *args, **kwargs)
 
+    def merge_environment_settings(self, url, proxies, stream, verify, cert):
+        settings = super().merge_environment_settings(
+            url, proxies, stream, verify, cert
+        )
+        settings["proxies"] = {}
+        return settings
+
+    def rebuild_proxies(self, prepared_request, proxies):
+        prepared_request.headers.pop("Proxy-Authorization", None)
+        return {}
+
     def get_redirect_target(self, resp):
         target = super().get_redirect_target(resp)
         if target:
-            check_url(urljoin(resp.url, target))
+            url = urljoin(resp.url, target)
+            check_url(url)
+            if not _same_origin(resp.url, url):
+                raise DestinationRefused(
+                    "A redirect to another host or port is not followed"
+                )
         return target
 
 

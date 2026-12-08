@@ -279,7 +279,7 @@ def create_connection(
     _check_streaming_paths(node)
     try:
         # A host the outbound policy refuses: 422, nothing saved (BE-69).
-        check_configured(node.host)
+        check_configured(node.host, bare=str(node.type).lower() in _BARE_HOSTS)
         result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Start connection asynchronously
@@ -377,6 +377,10 @@ def create_database_property(
         raise node_exists_error(e)
     except Exception as e:
         raise api_error(e, "saving node")
+
+
+# Connection types whose host is a host name or address, never a URL.
+_BARE_HOSTS = frozenset({"mqtt", "postgresql"})
 
 
 def _check_streaming_paths(node) -> None:
@@ -638,6 +642,12 @@ def update_node(
     """
     _check_streaming_paths(node)
     try:
+        # A destination the outbound policy refuses: 422, nothing changed
+        # (BE-69). Running AI invokers and dataspace connectors are not
+        # rebuilt by this route, so their new endpoint is checked here.
+        check_configured(node.get("host"))
+        check_configured(node.get("endpointUrl"), url=True)
+        check_configured(node.get("endpoint"), url=True)
         changed = set()
         result = workspace.kg.update_node(
             node,

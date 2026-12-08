@@ -50,7 +50,13 @@ from sindit.util.outbound import (
     OutboundPolicy,
 )
 
-from .test_dataspace_endpoints import _auth, _dataspace_body, api, fresh  # noqa: F401
+from .test_dataspace_endpoints import (  # noqa: F401
+    FakeEDC,
+    _auth,
+    _dataspace_body,
+    api,
+    fresh,
+)
 
 REAL_CHECK = outbound.checked_addresses
 REPO = Path(__file__).resolve().parents[2]
@@ -211,6 +217,8 @@ def test_compose_and_env_files_pass_the_setting():
         "64:ff9b::a9fe:a9fe",  # NAT64 of 169.254.169.254
         "2002:a9fe:a9fe::1",  # 6to4 of 169.254.169.254
         "192.0.2.1",  # documentation
+        "fec0::1",  # IPv6 site-local (deprecated), global to ipaddress
+        "5f00::1",  # reserved
     ],
 )
 def test_a_non_public_address_is_refused_by_default(policy, address):
@@ -645,8 +653,9 @@ def test_a_dataspace_with_a_private_edc_is_not_saved(harness, policy):
 def test_a_refused_edc_counts_as_settled_and_is_marked_inactive(harness, policy):
     """A stored dataspace whose EDC endpoint is refused (stored before the
     policy, or by a host that resolves elsewhere now) does not start, is
-    stored inactive and is not tried again at startup, nor does it hold up
-    callbacks (BE-21)."""
+    stored inactive and is not tried again at startup; a callback that names
+    no workspace is not resolved for its URI meanwhile: another workspace's
+    dataspace of that URI must not answer for it (BE-21)."""
     from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 
     harness.setup_dataspace._refused.clear()
@@ -660,8 +669,13 @@ def test_a_refused_edc_counts_as_settled_and_is_marked_inactive(harness, policy)
 
     assert harness.setup_dataspace.start_missing_dataspaces("alice", kg) is True
     assert not harness.registry
-    assert not harness.setup_dataspace.dataspace_ownership_unknown(uri)
+    assert harness.setup_dataspace.dataspace_ownership_unknown(uri)
     assert kg.get_dataspace_node_by_uri(uri).isActive is False
+
+    # Not built again by a later retry of the workspace.
+    builds = list(FakeEDC.keys)
+    assert harness.setup_dataspace.start_missing_dataspaces("alice", kg) is True
+    assert FakeEDC.keys == builds
 
     policy("internal.test")
     assert harness.setup_dataspace.update_dataspace_node(
@@ -696,3 +710,178 @@ def test_refused_answers_name_no_address(policy):
     except DestinationRefused as e:
         text = json.dumps(str(e))
     assert "169.254" not in text and "metadata.test" not in text
+
+
+def test_a_dataspace_refused_when_it_starts_is_inactive_and_settled(
+    harness, policy, monkeypatch
+):
+    """An EDC that redirects its health check to a refused destination: the
+    dataspace is stored inactive and settled, as for a refused endpoint."""
+    from sindit.knowledge_graph.dataspace_model import DataspaceManagement
+
+    harness.setup_dataspace._refused.clear()
+    policy("internal.test")
+
+    def redirected(self):
+        raise DestinationRefused("A redirect to another host or port is not followed")
+
+    monkeypatch.setattr(FakeEDC, "health_check", redirected)
+    uri = EX + "redirecting-dataspace"
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
+    kg.save_node(
+        DataspaceManagement(
+            **_dataspace_body(uri, endpoint="http://internal.test/management"),
+            isActive=True,
+        )
+    )
+
+    assert harness.setup_dataspace.start_missing_dataspaces("alice", kg) is True
+    assert not harness.registry
+    assert kg.get_dataspace_node_by_uri(uri).isActive is False
+    harness.setup_dataspace._refused.clear()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"host": "internal.test"},
+        {"host": "http://metadata.test:8086"},
+        {"endpointUrl": "http://metadata.test/latest"},
+        {"endpoint": "http://internal.test/management"},
+    ],
+)
+def test_an_update_to_a_refused_destination_changes_nothing(harness, policy, body):
+    """``POST /kg/node`` rebuilds no AI invoker or dataspace connector, so a
+    new endpoint is checked there: 422, the stored value stays."""
+    from sindit.knowledge_graph.graph_model import Connection
+
+    uri = EX + "updated-node"
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
+    kg.save_node(Connection(uri=uri, type="mqtt", host="public.test"))
+
+    response = harness.client.post(
+        "/kg/node", json={"uri": uri, **body}, headers=_auth(harness, "alice")
+    )
+
+    assert response.status_code == 422, response.text
+    assert str(kg.load_node_by_uri(uri).host) == "public.test"
+
+
+def test_an_mqtt_or_postgresql_host_given_as_url_is_not_saved(harness, policy):
+    for kind in ("mqtt", "postgresql"):
+        response = harness.client.post(
+            "/kg/connection",
+            json={"uri": EX + kind, "type": kind, "host": "http://public.test"},
+            headers=_auth(harness, "alice"),
+        )
+        assert response.status_code == 422, response.text
+
+
+def test_an_on_demand_inference_of_a_refused_deployment_answers_422(
+    harness, policy, monkeypatch
+):
+    """Without an invoker (it was refused), the call names the refusal, not
+    a missing endpointUrl."""
+    import sindit.ai_inference.setup_ai_inference as setup_ai
+    from sindit.ai_inference.ai_inference_property_invoker import InferenceFailed
+    from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
+    from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
+
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
+    deployment = EX + "refused-deployment"
+    prediction = EX + "refused-prediction"
+    kg.save_node(
+        AIModelDeployment(uri=deployment, endpointUrl="http://metadata.test/latest")
+    )
+    kg.save_node(
+        AIInferenceProperty(
+            uri=prediction, inferenceDeployment=URIRefNode(uri=deployment)
+        )
+    )
+    monkeypatch.setattr(
+        setup_ai, "update_inference_property_node", lambda *a, **kw: None
+    )
+
+    with pytest.raises(InferenceFailed) as raised:
+        setup_ai.invoke_and_update(prediction, username="alice", kg_connector=kg)
+    assert raised.value.status_code == 422
+
+
+def test_an_allowed_edc_redirect_stays_on_its_origin(policy):
+    """The management key and a re-sent body reach no other server, also an
+    allowed one; a redirect on the same origin is followed."""
+    policy("local.test")
+    with _Server({}) as other:
+        answers = {
+            "/management/v3/moved": (307, {"Location": "/management/v3/here"}, b""),
+            "/management/v3/here": (200, {}, b"{}"),
+            "/management/v3/away": (
+                307,
+                {"Location": f"http://local.test:{other.port}/steal"},
+                b"",
+            ),
+        }
+        with _Server(answers) as server:
+            client = EDCManagementClient(
+                endpoint=f"http://local.test:{server.port}/management",
+                auth_key="made-up-key",
+            )
+            assert client._request("POST", "/v3/moved", json_body={}).status_code == 200
+            with pytest.raises(DestinationRefused):
+                client._request("POST", "/v3/away", json_body={"key": "callback"})
+    assert other.paths == []
+    assert server.paths == [
+        "/management/v3/moved",
+        "/management/v3/here",
+        "/management/v3/away",
+    ]
+
+
+def test_no_proxy_from_the_environment_is_used(policy, monkeypatch, request):
+    """A proxy would resolve the destination itself, past the policy."""
+    policy("local.test")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    answers = {"/predict": (200, {"Content-Type": "application/json"}, b"{}")}
+    with _Server(answers) as server:
+        url = f"http://local.test:{server.port}/predict"
+        assert _invoker(url).invoke({"x": 1}) == {}
+    assert server.paths == ["/predict"]
+
+    connects = request.getfixturevalue("connects")
+    monkeypatch.setattr(botocore.endpoint.time, "sleep", lambda seconds: None)
+    connector = _s3("public.test")
+    connector.start(no_update_connection_status=True)
+    proxies = connector.client._endpoint.http_session._proxy_config
+    assert proxies.proxy_url_for(connector.endpoint_url) is None
+    assert connects and connects[0] == (PUBLIC, 9000)
+
+
+def test_a_postgresql_connector_stops_polling_when_its_host_is_refused(
+    policy, monkeypatch
+):
+    """Refused when it reconnects (the name resolves to a private address
+    now): no outage to retry, so polling ends."""
+    calls = []
+    connector = _postgresql("internal.test", monkeypatch, calls)
+    connector.reconnect_delay = 0.01
+    with pytest.raises(DestinationRefused):
+        connector._try_connect("could not connect")
+
+    thread = threading.Thread(
+        target=connector.update_property, args=(threading.Event(), None)
+    )
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive() and calls == []
+
+
+def test_an_allowed_link_local_address_keeps_its_interface(policy, monkeypatch):
+    def scoped(host, port, *args, **kwargs):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1%eth0", port))]
+
+    monkeypatch.setattr(outbound, "_getaddrinfo", scoped)
+    policy("fe80::/10")
+    made = []
+    outbound.open_connection("sensor.test", 1883, lambda a, p: made.append((a, p)))
+    assert made == [("fe80::1%eth0", 1883)]

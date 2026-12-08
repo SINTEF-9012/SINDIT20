@@ -418,9 +418,13 @@ class PostgreSQLConnector(Connector):
     def _try_connect(self, failure: str):
         """A new connection, or None if the server cannot be reached (logged
         with the kind of error only: the driver's message can name the
-        database account and hosts)."""
+        database account and hosts). A destination the outbound policy
+        refuses (its name resolves elsewhere now) is no outage to retry: it
+        raises ``DestinationRefused`` (BE-69)."""
         try:
             return self._connect()
+        except outbound.DestinationRefused:
+            raise
         except Exception as e:
             logger.error(
                 f"Connector {self.uri} {failure} to PostgreSQL " f"({type(e).__name__})"
@@ -503,7 +507,13 @@ class PostgreSQLConnector(Connector):
                     connection = None
                     self._report(stop_event, False)
                 if connection is None and not tried:
-                    connection = self._try_connect("could not reconnect")
+                    try:
+                        connection = self._try_connect("could not reconnect")
+                    except outbound.DestinationRefused as e:
+                        # Polling ends; a refresh or save builds it again.
+                        log_error("Connector %s stopped polling", e, self.uri)
+                        self._report(stop_event, False)
+                        break
                     if connection is not None:
                         logger.info(f"Connector {self.uri} reconnected to PostgreSQL")
                         self._publish(stop_event, connection)

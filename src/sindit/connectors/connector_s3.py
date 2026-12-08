@@ -29,7 +29,7 @@ def parse_secure(value) -> bool | None:
 def _guard_connections(client) -> None:
     """Make a boto3 ``client`` connect only to allowed addresses of its
     endpoint's host (BE-69). botocore's HTTP session makes urllib3 pools
-    from one dict of pool classes, also for its proxies; changed in place."""
+    from one dict of pool classes; changed in place."""
     endpoint = getattr(client, "_endpoint", None)
     if endpoint is None:
         return
@@ -194,7 +194,13 @@ class S3Connector(Connector):
             # Content-Type: browser uploads that send one fail with
             # SignatureDoesNotMatch. Path-style keeps the bucket in the path,
             # as MinIO behind a single hostname expects.
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+            # No proxy from the environment: it would resolve the endpoint
+            # itself, past the outbound policy (BE-69).
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                proxies={},
+            ),
         )
         _guard_connections(self.client)
         try:

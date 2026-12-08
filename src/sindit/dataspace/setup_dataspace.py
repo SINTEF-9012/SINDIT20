@@ -45,7 +45,8 @@ _incomplete: set[str] = set()
 # Registry keys of dataspaces whose EDC endpoint the outbound policy refused
 # (BE-69): they do not run and count as settled, so neither the startup
 # retries nor the requests' loading try them again (a save or a workspace
-# switch does).
+# switch does); a callback that names no workspace is not resolved for
+# their URI (``_ownership_unknown``).
 _refused: set[str] = set()
 
 # Workspaces whose dataspace list could not be read the last time, and per
@@ -91,9 +92,13 @@ def dataspace_ownership_unknown(dataspace_uri: str) -> bool:
 
 
 def _ownership_unknown(dataspace_uri: str) -> bool:
-    """:func:`dataspace_ownership_unknown`; call with ``_lock`` held."""
-    return bool(_unlisted_workspaces) or any(
-        dataspace_uri in uris for uris in _not_started.values()
+    """:func:`dataspace_ownership_unknown`; call with ``_lock`` held. A
+    dataspace refused by the outbound policy does not run either, though it
+    is not tried again (BE-69)."""
+    return (
+        bool(_unlisted_workspaces)
+        or any(dataspace_uri in uris for uris in _not_started.values())
+        or any(key.endswith(f"::{dataspace_uri}") for key in _refused)
     )
 
 
@@ -348,6 +353,13 @@ def _update_dataspace_locked(
 
     try:
         connector.start()
+    except DestinationRefused as e:
+        # Its EDC redirected to a refused destination: settled, as above.
+        log_error("Dataspace %s not started", e, node_uri)
+        with _lock:
+            _refused.add(key)
+        _mark_inactive(node_uri, kg_connector)
+        return None
     except Exception as e:  # noqa: BLE001
         log_error("Failed to start dataspace connector %s", e, key)
         return None
@@ -713,6 +725,9 @@ def _start_dataspace_locked(
     with _lock:
         existing = dataspace_connectors.get(key)
         incomplete = key in _incomplete
+        refused = key in _refused
+    if refused and not replace:
+        return True  # settled until it is saved again (BE-69)
     if existing is None or replace:
         connector = update_dataspace_node(
             node, replace=replace, username=username, kg_connector=kg_connector

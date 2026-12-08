@@ -44,7 +44,7 @@ from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import log_error, logger
-from sindit.util.outbound import DestinationRefused
+from sindit.util.outbound import DestinationRefused, check_url
 
 # ---------------------------------------------------------------------------
 # Runtime registries
@@ -541,6 +541,22 @@ def _attached_to_named(prop_invoker, deployment_uri, kg) -> bool:
     return named is not None and prop_invoker.connector is named
 
 
+def _raise_if_refused(deployment_uri, kg: SINDITKGConnector) -> None:
+    """``InferenceFailed`` (422, as for a refusal during a call) if the
+    deployment's endpoint is one the outbound policy refuses, the reason it
+    has no invoker (BE-69)."""
+    deployment = _load_optional(kg, deployment_uri) if deployment_uri else None
+    endpoint_url = getattr(deployment, "endpointUrl", None)
+    if not endpoint_url:
+        return
+    try:
+        check_url(str(endpoint_url))
+    except DestinationRefused:
+        raise InferenceFailed(
+            "The model endpoint is not an allowed destination", 422
+        ) from None
+
+
 def invoke_and_update(
     property_uri: str,
     username: str | None = None,
@@ -569,7 +585,9 @@ def invoke_and_update(
     prop_invoker = update_inference_property_node(
         node, replace=False, username=username, kg_connector=kg
     )
+    deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
     if prop_invoker is None:
+        _raise_if_refused(deployment_uri, kg)
         raise InferenceFailed(
             f"Could not create a property invoker for {property_uri}. "
             "Ensure the referenced AIModelDeployment has an endpointUrl.",
@@ -579,12 +597,12 @@ def invoke_and_update(
     # The deployment invoker of this workspace that the property names now:
     # a property invoker still attached to another one is rebuilt first, so
     # the inputs never go to a model the property no longer uses.
-    deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
     if not _attached_to_named(prop_invoker, deployment_uri, kg):
         prop_invoker = update_inference_property_node(
             node, replace=True, username=username, kg_connector=kg
         )
     if prop_invoker is None or not _attached_to_named(prop_invoker, deployment_uri, kg):
+        _raise_if_refused(deployment_uri, kg)
         raise InferenceFailed(
             f"No active AIModelInvoker for deployment {deployment_uri}", 400
         )

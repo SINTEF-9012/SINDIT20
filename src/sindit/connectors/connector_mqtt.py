@@ -19,13 +19,11 @@ from sindit.util import outbound
 
 class _CheckedConnect:
     """For a paho client: connect (and reconnect) only to an allowed address
-    of the broker's host, without looking it up again (BE-69). Through a
-    proxy (paho's own setting), paho connects to the proxy; the broker's
-    host is checked by ``MQTTConnector.start``."""
+    of the broker's host, without looking it up again, and directly: never
+    through a proxy (paho's ``mqtt_proxy`` from the environment), which
+    would resolve the host itself (BE-69)."""
 
     def _create_socket_connection(self) -> socket.socket:
-        if self._get_proxy():
-            return super()._create_socket_connection()
         source = (self._bind_address, self._bind_port)
 
         def connect(address, port):
