@@ -1,9 +1,10 @@
+import logging
 import threading
 
 from influxdb_client import InfluxDBClient
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 from sindit.connectors.connector_factory import ObjectBuilder
 from sindit.connectors.connector_factory import connector_factory
@@ -130,7 +131,12 @@ class InfluxDBConnector(Connector):
             try:
                 client.close()
             except Exception as e:
-                logger.debug(f"Connector {self.uri} could not close its client: {e}")
+                log_error(
+                    "Connector %s could not close its client",
+                    e,
+                    self.uri,
+                    level=logging.DEBUG,
+                )
         if not kwargs.get("no_update_connection_status"):
             self.update_connection_status(False)
 
@@ -371,7 +377,9 @@ class InfluxDBConnector(Connector):
                 logger.debug(f"InfluxDB node {self.uri} updating property")
                 self.notify()
             except Exception as e:
-                logger.error(f"Error updating property: {e}")
+                log_error(
+                    "InfluxDB connector %s: error updating its properties", e, self.uri
+                )
             stop_event.wait(self.update_interval)
 
 

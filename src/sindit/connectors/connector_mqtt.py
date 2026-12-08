@@ -1,11 +1,12 @@
 import itertools
+import logging
 import threading
 from concurrent.futures import Future, InvalidStateError
 
 import paho.mqtt.client as mqtt
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector_factory import ObjectBuilder
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.datetime_util import (
     get_current_local_time,
@@ -115,9 +116,9 @@ class MQTTConnector(Connector):
             try:
                 self.client.loop_forever()
                 return  # disconnected by stop()
-            except Exception:
-                logger.exception(
-                    f"Connector {self.uri}: MQTT network loop failed, reconnecting"
+            except Exception as e:
+                log_error(
+                    "Connector %s: MQTT network loop failed, reconnecting", e, self.uri
                 )
             if not self._reconnect():
                 return
@@ -132,8 +133,11 @@ class MQTTConnector(Connector):
                     self.client.reconnect()
                     return True
                 except Exception as e:
-                    logger.warning(
-                        f"Connector {self.uri}: reconnecting failed ({e}), retrying"
+                    log_error(
+                        "Connector %s: reconnecting failed, retrying",
+                        e,
+                        self.uri,
+                        level=logging.WARNING,
                     )
         return False
 
@@ -184,9 +188,9 @@ class MQTTConnector(Connector):
             # does not keep the properties from subscribing.
             try:
                 self.update_connection_status(True)
-            except Exception:
-                logger.exception(
-                    f"Connector {self.uri}: failed to store the connection status"
+            except Exception as e:
+                log_error(
+                    "Connector %s: failed to store the connection status", e, self.uri
                 )
 
             # Subscribe to the topic again after reconnection
@@ -196,16 +200,18 @@ class MQTTConnector(Connector):
                     for property in self._observers.values():
                         try:
                             self.subscribe(property.topic)
-                        except Exception:
-                            logger.exception(
-                                f"Connector {self.uri}: failed to subscribe "
-                                f"property {property.uri}"
+                        except Exception as e:
+                            log_error(
+                                "Connector %s: failed to subscribe property %s",
+                                e,
+                                self.uri,
+                                property.uri,
                             )
             finally:
                 self.observers_lock.release()
-        except Exception:
+        except Exception as e:
             # An exception would end paho's network loop (BE-54).
-            logger.exception(f"Connector {self.uri}: failed to handle the CONNACK")
+            log_error("Connector %s: failed to handle the CONNACK", e, self.uri)
         finally:
             self._end_handshake()
 
@@ -224,9 +230,9 @@ class MQTTConnector(Connector):
         try:
             # Update the knowledge graph with the new value
             self.update_connection_status(False)
-        except Exception:
+        except Exception as e:
             # An exception would end paho's network loop (BE-54).
-            logger.exception(f"Connector {self.uri}: failed to handle a disconnect")
+            log_error("Connector %s: failed to handle a disconnect", e, self.uri)
         finally:
             self._end_handshake()
 
@@ -246,7 +252,13 @@ class MQTTConnector(Connector):
                         f"UTF-8 text on topic {topic}"
                     )
                 return
-            logger.debug(f"Received message on topic {topic}: {payload}")
+            # The payload may be personal data or a secret: only its size.
+            logger.debug(
+                "Connector %s: message of %d bytes on topic %s",
+                self.uri,
+                len(msg.payload),
+                topic,
+            )
             payload = _number(payload)
 
             local_timestamp = get_current_local_time()
@@ -259,8 +271,8 @@ class MQTTConnector(Connector):
 
             # update the values of the properties whose filter matches the topic
             self.notify(topic=topic)
-        except Exception:
-            logger.exception(f"Connector {self.uri}: failed to handle a message")
+        except Exception as e:
+            log_error("Connector %s: failed to handle a message", e, self.uri)
 
     def subscribe(self, topic=None):
         """Subscribe to a topic."""
@@ -285,8 +297,8 @@ class MQTTConnector(Connector):
                 return
             try:
                 self.client.unsubscribe(topic)
-            except Exception:
-                logger.exception(f"Connector {self.uri}: failed to unsubscribe")
+            except Exception as e:
+                log_error("Connector %s: failed to unsubscribe", e, self.uri)
 
     def get_messages(self):
         """Get the stored messages.

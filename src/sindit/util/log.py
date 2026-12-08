@@ -1,6 +1,114 @@
+"""The backend's logger, and how errors and URLs are logged (BE-31, BE-32).
+
+An exception's text can quote a value (a presigned S3 URL, an MQTT payload),
+a query, a connection string or a model endpoint's key: the log has the
+exception types, the status an S3 or HTTP error carries and where they were
+raised (frames at DEBUG), never the texts, except of an exception marked
+``LogSafe``. URLs are logged without user info, query and fragment
+(``redact_url``).
+"""
+
 import logging
+import traceback
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 FORMAT = "%(asctime)s %(levelname)s: [%(filename)s - %(funcName)s] %(message)s"
 logging.basicConfig(format=FORMAT)
 logger = logging.getLogger("sindit")
 logger.setLevel(logging.DEBUG)
+
+
+class LogSafe:
+    """Marks an exception class whose texts are made for the log: they say
+    what is wrong and quote no value, query, URL or secret. ``error_summary``
+    quotes them."""
+
+
+# Causes followed at most (a loop of causes ends there too).
+_MAX_CAUSES = 8
+
+
+def error_causes(error: BaseException):
+    """``error`` and the exceptions it was raised from or while handling,
+    outermost first; not past ``raise ... from None``."""
+    for _ in range(_MAX_CAUSES):
+        if error is None:
+            return
+        yield error
+        if error.__cause__ is not None:
+            error = error.__cause__
+        elif error.__suppress_context__:
+            return
+        else:
+            error = error.__context__
+
+
+def _status(error: BaseException) -> str:
+    """The code and HTTP status of an S3 (botocore) error, the HTTP status
+    of a ``requests`` error with a response, the SQLSTATE of a PostgreSQL
+    (psycopg2) error; else nothing."""
+    pgcode = getattr(error, "pgcode", None)
+    if isinstance(pgcode, str):
+        return f" (SQLSTATE {pgcode})"
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        error_info = response.get("Error")
+        metadata = response.get("ResponseMetadata")
+        code = error_info.get("Code") if isinstance(error_info, dict) else None
+        status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
+        return f" (code {code}, HTTP status {status})"
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        return f" (HTTP status {status})"
+    return ""
+
+
+def _described(error: BaseException) -> str:
+    if isinstance(error, LogSafe):
+        return f"{type(error).__name__}({str(error)!r})"
+    return type(error).__name__ + _status(error)
+
+
+def error_summary(error: BaseException) -> str:
+    """What the log says about ``error``: the types of its chain (with the
+    status of an S3, HTTP or PostgreSQL error) and where the innermost one
+    was raised, not their texts (only those of ``LogSafe`` exceptions)."""
+    chain = list(error_causes(error))
+    summary = " <- ".join(_described(e) for e in chain)
+    frames = traceback.extract_tb(chain[-1].__traceback__)
+    if frames:
+        last = frames[-1]
+        summary += f" at {Path(last.filename).name}:{last.lineno} in {last.name}"
+    return summary
+
+
+def error_frames(error: BaseException) -> str:
+    """The traceback frames of ``error``'s chain (file, line, function and
+    source line), each under its exception's type, without the texts."""
+    parts = []
+    for cause in error_causes(error):
+        frames = traceback.format_list(traceback.extract_tb(cause.__traceback__))
+        parts.append(type(cause).__name__ + ":\n" + "".join(frames))
+    return "".join(parts)
+
+
+def log_error(
+    message: str, error: BaseException, *args, level: int = logging.ERROR
+) -> None:
+    """Log ``message % args`` at ``level`` followed by ``error_summary``,
+    and at DEBUG ``error_frames``. ``message`` is a fixed text: values go
+    into ``args`` (a URI can hold ``%``)."""
+    logger.log(level, message + ": %s", *args, error_summary(error), stacklevel=2)
+    logger.debug(message + ", where:\n%s", *args, error_frames(error), stacklevel=2)
+
+
+def redact_url(url) -> str:
+    """``url`` without user info, query and fragment, which can hold a key
+    or a signature (a presigned URL's)."""
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return "<not a URL>"
+    host = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))

@@ -1,5 +1,5 @@
 from sindit.knowledge_graph.graph_model import TimeseriesProperty
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.connectors.connector import Connector, Property
 from sindit.connectors.connector_influxdb import InfluxDBConnector
@@ -69,7 +69,7 @@ class InfluxDBProperty(Property):
                         )
                 except Exception as e:
                     self.timestamp = get_current_local_time()
-                    logger.error(f"Error converting timestamp to datetime: {e}")
+                    log_error("Property %s: timestamp not converted", e, self.uri)
 
                 self.value = None
                 if self.field is not None:

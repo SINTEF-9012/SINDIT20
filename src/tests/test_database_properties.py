@@ -232,7 +232,9 @@ def test_a_query_without_rows_leaves_the_value():
     [
         (FakeDatabase(columns=None), "not a read query"),
         (FakeDatabase(columns=("id", "id"), rows=((1, 2),)), "same name"),
-        (FakeDatabase(failure=RuntimeError("syntax error")), "syntax error"),
+        # A database error's text can quote the query or a value (B4.2,
+        # BE-31): only its type is logged.
+        (FakeDatabase(failure=RuntimeError("syntax error")), "RuntimeError"),
     ],
 )
 def test_a_refused_or_failing_query_resets_the_session(db, message, caplog):
@@ -245,6 +247,7 @@ def test_a_refused_or_failing_query_resets_the_session(db, message, caplog):
 
     assert value is None
     assert message in caplog.text
+    assert "syntax error" not in caplog.text
     assert db.executed[:1] == BEFORE
     assert db.executed[-2:] == AFTER
 
@@ -600,9 +603,16 @@ def test_a_failing_background_build_is_logged_at_error(database, caplog, monkeyp
     with caplog.at_level(logging.DEBUG, logger="sindit"):
         _post_query_property(api)
 
-    (record,) = [r for r in caplog.records if "the build failed" in r.getMessage()]
-    assert record.levelno == logging.ERROR
+    (record,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert PROPERTY in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+    # The error's text is not logged (B4.2, BE-31); the frames at DEBUG
+    # show this test's source line, which holds it.
+    assert all(
+        "the build failed" not in r.getMessage()
+        for r in caplog.records
+        if r.levelno > logging.DEBUG
+    )
 
 
 def test_polled_values_are_not_logged(database, caplog):

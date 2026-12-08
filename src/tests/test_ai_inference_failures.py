@@ -16,6 +16,7 @@ in test_background_writes.py); the model endpoint is replaced (``invoke`` or
 tested over HTTP in test_workspace_isolation.py.
 """
 
+import logging
 import threading
 import types
 from pathlib import Path
@@ -149,6 +150,31 @@ def test_a_failed_model_call_raises_and_keeps_the_stored_value(
 
     # A poll (no ``raise_errors``) only logs it, as before.
     prop.update_value(invoker, node=node)
+
+
+def test_the_log_has_no_endpoint_key(kg, monkeypatch, caplog):
+    """B4.2 (BE-31): a key in the endpoint URL's query is neither in the
+    request's DEBUG line nor in the logged error, whose text quotes the
+    URL."""
+    keyed = ENDPOINT + "?code=endpoint-key"
+    kg.save_node(AIModelDeployment(uri=DEPLOYMENT, endpointUrl=keyed))
+    node = _prediction(kg, inputMapping={})
+
+    def fake_post(url, **kwargs):
+        response = _answer(500)
+        response.url = url
+        return response
+
+    monkeypatch.setattr(ai_model_invoker_module.requests, "post", fake_post)
+    prop = AIInferencePropertyInvoker(uri=PREDICTION, kg_connector=kg)
+
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        with pytest.raises(InferenceFailed):
+            prop.update_value(_invoker(kg), node=node, raise_errors=True)
+
+    assert f"POST {ENDPOINT}" in caplog.text
+    assert "invoke failed: HTTPError (HTTP status 500)" in caplog.text
+    assert "endpoint-key" not in caplog.text
 
 
 @pytest.mark.parametrize(

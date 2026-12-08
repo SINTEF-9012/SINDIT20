@@ -36,6 +36,7 @@ changing the observer or lifecycle machinery.
 """
 
 import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -45,7 +46,7 @@ import requests
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger, redact_url
 
 # Polls of one deployment's properties that run at the same time: a slow
 # model call of one property does not hold up the others (BE-41).
@@ -165,7 +166,7 @@ class AIModelInvoker(Connector):
             try:
                 wait = self._poll_due()
             except Exception as exc:
-                logger.error("AIModelInvoker %s: poll error: %s", self.uri, exc)
+                log_error("AIModelInvoker %s: poll error", exc, self.uri)
                 wait = self.update_interval
             if self._stop_event.is_set():
                 break
@@ -225,11 +226,8 @@ class AIModelInvoker(Connector):
             logger.debug("AIModelInvoker %s: notifying %s", self.uri, observer.uri)
             observer.update_value(self)
         except Exception as exc:
-            logger.error(
-                "AIModelInvoker %s: failed to notify %s: %s",
-                self.uri,
-                observer.uri,
-                exc,
+            log_error(
+                "AIModelInvoker %s: failed to notify %s", exc, self.uri, observer.uri
             )
         finally:
             interval = getattr(observer, "update_interval", None)
@@ -278,7 +276,8 @@ class AIModelInvoker(Connector):
 
         payload = self._build_payload(endpoint_type, input_data)
 
-        logger.debug("AIModelInvoker %s: POST %s", self.uri, endpoint_url)
+        # Without a query: it can hold the endpoint's key (BE-31).
+        logger.debug("AIModelInvoker %s: POST %s", self.uri, redact_url(endpoint_url))
         response = requests.post(
             endpoint_url,
             headers=headers,
@@ -388,9 +387,10 @@ class AIModelInvoker(Connector):
                 is_active,
             )
         except Exception as exc:
-            logger.warning(
-                "AIModelInvoker %s: could not persist isActive=%s: %s",
+            log_error(
+                "AIModelInvoker %s: could not persist isActive=%s",
+                exc,
                 self.uri,
                 is_active,
-                exc,
+                level=logging.WARNING,
             )

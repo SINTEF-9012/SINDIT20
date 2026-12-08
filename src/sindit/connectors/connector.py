@@ -4,7 +4,7 @@ from datetime import datetime
 import json
 import threading
 from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel, URIRefNode
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 
 
@@ -101,7 +101,7 @@ class Connector:
                     try:
                         observer.update_value(self, **kwargs)
                     except Exception as e:
-                        logger.error(f"Failed to notify observer {observer.uri}: {e}")
+                        log_error("Failed to notify observer %s", e, observer.uri)
 
         finally:
             self.observers_lock.release()
@@ -186,7 +186,7 @@ class Property(ABC):
             try:
                 node = self.kg_connector.load_node_by_uri(uri)
             except Exception as e:
-                logger.error(f"Failed to load node {uri}: {e}")
+                log_error("Failed to load node %s", e, uri)
                 if raise_errors:
                     raise
             if node is None and raise_errors:
@@ -235,7 +235,7 @@ class Property(ABC):
                         f"Property {uri} saved to KG with value type: {type(value)}"
                     )
                 except Exception as e:
-                    logger.error(f"Failed to save node {uri} to KG: {e}")
+                    log_error("Failed to save node %s to KG", e, uri)
                     if raise_errors:
                         raise
 

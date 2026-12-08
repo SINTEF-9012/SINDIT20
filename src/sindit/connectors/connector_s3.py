@@ -1,7 +1,7 @@
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -190,7 +190,7 @@ class S3Connector(Connector):
             self.thread.daemon = True
             self.thread.start()
         except Exception as e:
-            logger.error(f"error starting s3 connector client: {e}")
+            log_error("S3 connector %s: client not started", e, self.uri)
             self._set_connection_status(False, **kwargs)
 
     def stop(self, **kwargs):
@@ -345,7 +345,7 @@ class S3Connector(Connector):
                     ExpiresIn=expiration,
                 )
         except ClientError as e:
-            logger.error(e)
+            log_error("S3 connector %s: no upload URL", e, self.uri)
             return None
 
         return response
@@ -359,7 +359,7 @@ class S3Connector(Connector):
                 logger.debug(f"S3 Connector node {self.uri} updating property")
                 self.notify()
             except Exception as e:
-                logger.error(f"Error updating property: {e}")
+                log_error("S3 connector %s: error updating its properties", e, self.uri)
             self._stop_event.wait(self.expiration)
 
 

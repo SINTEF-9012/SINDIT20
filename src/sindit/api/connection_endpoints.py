@@ -8,7 +8,7 @@ from sindit.connectors.setup_connectors import (
 from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
 
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 from sindit.api.api import app
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
@@ -63,7 +63,7 @@ def _refresh_task(key: tuple[str, str], name: str, refresh):
             logger.info(f"Starting {name}")
             await run_in_threadpool(_collecting, queued, refresh)
         except Exception as e:
-            logger.error(f"Error in {name}: {e}")
+            log_error("Error in %s", e, name)
         finally:
             when_all_ended(queued, ended)
 
