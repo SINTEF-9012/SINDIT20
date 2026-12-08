@@ -52,11 +52,11 @@ class _ReadyProbe:
 
     It is sent with ``requests`` like every GraphDB request (same proxies,
     CA bundle and Basic auth from the environment), through a session of
-    its own whose adapter registers the socket of each connection it opens.
-    ``cancel`` shuts that socket down, which wakes a blocked read of the
-    headers or the body; the probe keeps its own reference, so it works
-    also after ``http.client`` has dropped the connection's (an answer with
-    ``Connection: close``)."""
+    its own whose adapter registers each socket it opens once connected.
+    ``cancel`` shuts that socket down, which wakes a blocked read of a
+    proxy's ``CONNECT`` answer, the TLS handshake, the headers or the body.
+    The probe keeps its own reference, so this works also after
+    ``http.client`` has dropped the connection's (``Connection: close``)."""
 
     def __init__(self, url: str, username: str, password: str, deadline: float):
         self.deadline = deadline
@@ -128,32 +128,43 @@ class _ReadyProbe:
 
 
 class _RegisteringAdapter(HTTPAdapter):
-    """An adapter (no retries) that passes the socket of every connection
-    its pools open to ``register`` (for ``_ReadyProbe.cancel``)."""
+    """An adapter (no retries) that passes every socket its connections
+    open to ``register`` (for ``_ReadyProbe.cancel``) as soon as it is
+    connected, before a proxy tunnel (``CONNECT``) or TLS handshake reads
+    from it."""
 
     def __init__(self, register):
         super().__init__(max_retries=0)
         self._register = register
 
+    # requests >= 2.32.2 asks this one; older versions ``get_connection``.
     def get_connection_with_tls_context(self, *args, **kwargs):
-        pool = super().get_connection_with_tls_context(*args, **kwargs)
-        if not getattr(pool, "_registers_sockets", False):
-            new_conn = pool._new_conn
-            register = self._register
+        return self._registering(
+            super().get_connection_with_tls_context(*args, **kwargs)
+        )
 
-            def registering_conn():
-                conn = new_conn()
-                connect = conn.connect
+    def get_connection(self, *args, **kwargs):
+        return self._registering(super().get_connection(*args, **kwargs))
 
-                def connect_and_register():
-                    connect()
-                    register(conn.sock)
+    def _registering(self, pool):
+        if getattr(pool, "_registers_sockets", False):
+            return pool
+        new_conn, register = pool._new_conn, self._register
 
-                conn.connect = connect_and_register
-                return conn
+        def registering_conn():
+            conn = new_conn()
+            new_sock = conn._new_conn  # urllib3: connect() opens it first
 
-            pool._new_conn = registering_conn
-            pool._registers_sockets = True
+            def new_sock_and_register():
+                sock = new_sock()
+                register(sock)
+                return sock
+
+            conn._new_conn = new_sock_and_register
+            return conn
+
+        pool._new_conn = registering_conn
+        pool._registers_sockets = True
         return pool
 
 

@@ -39,6 +39,9 @@ from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
     GraphDBQueryError,
     GraphDBUnavailableError,
 )
+from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+    _RegisteringAdapter,
+)
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util import client_api
 
@@ -536,6 +539,48 @@ def test_readiness_goes_through_the_proxy_from_the_environment(monkeypatch):
     assert proxy.requests[0].startswith(
         b"POST http://graphdb.invalid:7200/repositories/sindit HTTP/1.1\r\n"
     )
+
+
+def test_readiness_ends_while_a_proxy_trickles_its_tunnel_answer(monkeypatch):
+    """HTTPS through a proxy: the proxy's answer to ``CONNECT`` is read
+    while connecting; a trickled one ends at the deadline too."""
+    proxy = StandInGraphDB(
+        _trickle(b"HTTP/1.1 200 Connection established\r\nX-Slow: ", b"a")
+    )
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(name, f"http://{proxy.host}:{proxy.port}")
+    service = GraphDBPersistenceService("https://graphdb.invalid", "7200", "sindit")
+    try:
+        started = time.monotonic()
+        assert service.is_ready(timeout=0.5) is False
+        assert time.monotonic() - started < 0.8
+        assert _no_probe_left()
+    finally:
+        proxy.close()
+    assert proxy.requests[0].startswith(b"CONNECT graphdb.invalid:7200 HTTP/")
+
+
+@pytest.mark.parametrize("hook", ["get_connection", "get_connection_with_tls_context"])
+def test_the_probe_adapter_registers_sockets_with_either_requests_hook(hook):
+    """requests before 2.32.2 asks ``get_connection``, later versions
+    ``get_connection_with_tls_context``; both pools register their
+    sockets."""
+    graphdb = StandInGraphDB(_http("200 OK", TRUE))
+    registered = []
+    adapter = _RegisteringAdapter(registered.append)
+    url = f"http://{graphdb.host}:{graphdb.port}/repositories/sindit"
+    try:
+        if hook == "get_connection":
+            pool = adapter.get_connection(url)
+        else:
+            request = requests.Request("POST", url).prepare()
+            pool = adapter.get_connection_with_tls_context(request, True)
+        assert pool.urlopen("POST", "/repositories/sindit").status == 200
+    finally:
+        graphdb.close()
+    assert len(registered) == 1 and isinstance(registered[0], socket.socket)
 
 
 def _healthy(connection, stop):
