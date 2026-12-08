@@ -13,11 +13,11 @@ work on AI deployment nodes as well; the routes here add a typed,
 deployment-centric surface for the most common operations.
 """
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 
 from sindit.ai_inference.setup_ai_inference import update_deployment_invoker
 from sindit.api.api import app
-from sindit.api.errors import api_error
+from sindit.api.errors import NOT_FOUND, api_error
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
@@ -85,9 +85,13 @@ def get_ai_deployment(
     single request.
     """
     try:
-        return workspace.kg.load_node_by_uri(node_uri, depth=depth)
+        node = workspace.kg.load_node_by_uri(node_uri, depth=depth)
     except Exception as e:
         raise api_error(e, f"getting AI deployment node {node_uri}")
+    if not isinstance(node, AIModelDeployment):
+        # Another class would fail the response model with a 500 (BE-32).
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
+    return node
 
 
 @app.get(

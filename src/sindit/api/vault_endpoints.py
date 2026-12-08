@@ -1,3 +1,4 @@
+import requests
 from fastapi import Body, HTTPException, Depends, Query
 from pydantic import BaseModel
 from sindit.common.vault.vault import InvalidSecretPath, VaultFileError
@@ -83,6 +84,9 @@ def store_secret(
             secret_path, secret_value
         )
         return {"result": result}
+    except requests.RequestException as e:
+        # HashiCorp Vault not reachable (an OSError too): 503 (BE-32).
+        raise api_error(e, "storing a secret")
     except (VaultFileError, OSError) as e:
         raise _storage_error("storing a secret", e)
     except InvalidSecretPath as e:
@@ -92,7 +96,7 @@ def store_secret(
     except Exception as e:
         # Neither the path (the caller's text) nor the value is logged.
         # Only the error type: backend errors can quote the path (BE-32).
-        raise api_error(e, "storing a secret", log_text=False)
+        raise api_error(e, "storing a secret")
 
 
 @app.get(
@@ -130,7 +134,14 @@ def list_secret_paths(
                 current_user.username
             ).listSecretPaths()
         }
+    except requests.RequestException as e:
+        raise api_error(e, "listing secret paths")
     except (VaultFileError, OSError) as e:
         raise _storage_error("listing secret paths", e)
+    except InvalidSecretPath as e:
+        # The owner name is checked on reads too; the message describes its
+        # form, not the name.
+        logger.error("Error listing secret paths (%s)", type(e).__name__)
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise api_error(e, "listing secret paths", log_text=False)
+        raise api_error(e, "listing secret paths")

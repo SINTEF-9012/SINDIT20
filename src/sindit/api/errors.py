@@ -1,10 +1,11 @@
 """Error answers of the API (BE-32).
 
 A route that fails answers with the status of what went wrong and a fixed
-message; the exception (its text can quote GraphDB, a connection string or a
-stored value) goes to the log only. ``api_error`` builds the answer for an
+message. The exception's text can quote GraphDB, a connection string or a
+value the caller sent: the log has the exception types and where it was
+raised, the text and traceback only at DEBUG. ``api_error`` builds the answer for an
 exception a route caught; ``install_error_handlers`` gives the same answers
-for the known exceptions a route or dependency does not catch.
+for the exceptions a route or dependency does not catch.
 
 =================================  ======  ===================================
 Exception (or its cause)           Status  Detail
@@ -28,10 +29,12 @@ wrapper still answers 503, not 500.
 """
 
 import logging
+import traceback
+from pathlib import Path
 
 import requests
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.exception_handlers import http_exception_handler
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 
 from sindit.api.create_only import node_exists_error
 from sindit.common.semantic_knowledge_graph.rdf_model import UnknownNodeClass
@@ -106,36 +109,76 @@ def _detail(cause: BaseException, status: int, detail):
     return cause.errors  # InvalidNode
 
 
-def api_error(
-    error: BaseException, action: str, log_text: bool = True
-) -> HTTPException:
+def _summary(error: BaseException) -> str:
+    """What the log says about ``error``: the types of its chain and where
+    the innermost one was raised, not their texts (they can quote values a
+    caller sent, a password in a connection string say)."""
+    chain = list(_causes(error))
+    summary = " <- ".join(type(e).__name__ for e in chain)
+    frames = traceback.extract_tb(chain[-1].__traceback__)
+    if frames:
+        last = frames[-1]
+        summary += f" at {Path(last.filename).name}:{last.lineno} in {last.name}"
+    return summary
+
+
+def api_error(error: BaseException, action: str) -> HTTPException:
     """The answer to a request whose ``action`` (for the log, e.g. "loading
     a node") raised ``error``. An ``HTTPException`` is returned as it is.
-    With ``log_text`` false only the error's type is logged (its text may
-    quote what the caller sent, a secret path say)."""
+
+    The log has the action, the status and the exception types (where the
+    innermost was raised); the exception texts and traceback only at DEBUG.
+    """
     if isinstance(error, HTTPException):
         return error
     found = _mapped(error)
     if found is None:
-        if log_text:
-            logger.error("Error %s", action, exc_info=error)
-        else:
-            logger.error("Error %s (%s)", action, type(error).__name__)
-        return HTTPException(status_code=500, detail=INTERNAL_ERROR)
-    cause, status, detail, level = found
-    text = error if log_text else type(error).__name__
-    logger.log(level, "Error %s (%d): %s", action, status, text)
-    return HTTPException(status_code=status, detail=_detail(cause, status, detail))
+        status, detail, level = 500, INTERNAL_ERROR, logging.ERROR
+    else:
+        cause, status, detail, level = found
+        detail = _detail(cause, status, detail)
+    logger.log(level, "Error %s (%d): %s", action, status, _summary(error))
+    logger.debug("Error %s", action, exc_info=error)
+    return HTTPException(status_code=status, detail=detail)
+
+
+class _ErrorAnswers:
+    """ASGI middleware: an exception no route or dependency caught is
+    answered as ``api_error`` does (JSON ``detail``), not with a plain text
+    500 or re-raised with its text into the server log. An error after the
+    answer started (a stream) is left to the server."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def sending(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, sending)
+        except Exception as error:
+            if started:
+                raise
+            answer = api_error(error, f"in {scope['method']} {scope['path']}")
+            response = JSONResponse(
+                {"detail": answer.detail},
+                status_code=answer.status_code,
+                headers=answer.headers,
+            )
+            await response(scope, receive, send)
 
 
 def install_error_handlers(app: FastAPI) -> None:
-    """Answer the exceptions of ``_MAPPED`` that no route caught as
-    ``api_error`` does, for every route and dependency."""
-
-    async def handler(request: Request, error: Exception):
-        return await http_exception_handler(
-            request, api_error(error, f"in {request.method} {request.url.path}")
-        )
-
-    for kind, *_ in _MAPPED:
-        app.add_exception_handler(kind, handler)
+    """Answer every exception no route caught as ``api_error`` does, for
+    every route and dependency. Call before adding the other middleware, so
+    they (CORS) see these answers too."""
+    app.add_middleware(_ErrorAnswers)

@@ -96,13 +96,40 @@ def test_errors_map_to_a_status_without_their_text(error, status, detail, wrap):
         assert answer.detail == detail
 
 
-def test_an_unknown_error_goes_to_the_log(caplog):
-    with caplog.at_level(logging.ERROR, logger="sindit"):
-        answer = api_error(RuntimeError(INTERNAL), "loading a node")
+def _logged(caplog, level):
+    """The records at ``level`` and above, formatted with their tracebacks."""
+    handler = logging.Handler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    return "\n".join(handler.format(r) for r in caplog.records if r.levelno >= level)
 
-    assert answer.detail == INTERNAL_ERROR
-    assert any("loading a node" in r.getMessage() for r in caplog.records)
-    assert any(INTERNAL in str(r.exc_info[1]) for r in caplog.records if r.exc_info)
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError(INTERNAL), _wrapped(GraphDBQueryError(INTERNAL))]
+)
+def test_the_log_names_the_error_but_not_its_text(caplog, error):
+    """Review of !41: the log had the exception text (or traceback), which
+    can quote what the caller sent. Now the action, status and types; the
+    text only at DEBUG."""
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        api_error(error, "loading a node")
+
+    logged = _logged(caplog, logging.INFO)
+    assert "loading a node" in logged
+    assert type(error).__name__ in logged
+    assert "hunter2" not in logged
+    assert "hunter2" in _logged(caplog, logging.DEBUG)
+
+
+def test_invalid_values_are_not_quoted(seeded, caplog):
+    with caplog.at_level(logging.INFO, logger="sindit"):
+        response = seeded.client.post(
+            "/kg/node",
+            json={"uri": NODE, "assetProperties": INTERNAL},
+            headers=_auth(seeded, "alice"),
+        )
+
+    assert response.status_code == 422, response.text
+    assert "hunter2" not in response.text + _logged(caplog, logging.INFO)
 
 
 def test_a_cause_suppressed_with_from_none_is_not_followed():
@@ -218,7 +245,7 @@ def test_an_unexpected_error_is_500_without_text(seeded, monkeypatch, caplog):
 
     assert response.status_code == 500
     assert response.json() == {"detail": INTERNAL_ERROR}
-    assert any(r.exc_info and r.exc_info[1] is not None for r in caplog.records)
+    assert "RuntimeError" in _logged(caplog, logging.ERROR)
 
 
 def test_replacing_a_node_of_another_class_is_409(seeded):
@@ -258,6 +285,39 @@ def test_an_invalid_update_is_422_naming_the_field(seeded):
     assert "assetProperties" in response.text
 
 
+def test_an_update_without_a_uri_string_is_422(seeded):
+    """``"uri": null`` reached RDFLib and answered 500 (review of !41)."""
+    for uri in (None, 5, "not a uri>"):
+        response = seeded.client.post(
+            "/kg/node", json={"uri": uri, "label": "x"}, headers=_auth(seeded, "alice")
+        )
+
+        assert response.status_code == 422, response.text
+
+
+def test_an_invalid_relationship_body_is_422(seeded):
+    """Its validation error was an unexpected 500 (review of !41)."""
+    response = seeded.client.post(
+        "/kg/relationship",
+        json={
+            "uri": EX + "relationship",
+            "relationshipSource": INTERNAL,
+            "relationshipTarget": {"uri": NODE},
+        },
+        headers=_auth(seeded, "alice"),
+    )
+
+    assert response.status_code == 422, response.text
+    assert "hunter2" not in response.text
+
+
+def test_an_ai_deployment_lookup_of_another_node_is_404(seeded):
+    """The asset failed the response model: 500 (review of !41)."""
+    response = _get(seeded, "/ai_deployment/deployment", node_uri=NODE)
+
+    assert response.status_code == 404, response.text
+
+
 def test_invoking_a_node_that_is_no_inference_property_is_404(seeded):
     response = seeded.client.post(
         "/ai_inference/invoke",
@@ -287,6 +347,21 @@ def test_a_refused_graphdb_update_raises_without_its_body(monkeypatch):
 
     assert "hunter2" not in str(raised.value)
     assert "HTTP 500" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "result", [False, None, types.SimpleNamespace(ok=False, content=b"x")]
+)
+def test_a_delete_the_service_did_not_apply_is_an_error(result):
+    """A persistence service that reports a failed update instead of raising
+    (review of !41): the delete is not taken for done."""
+    service = types.SimpleNamespace(graph_update=lambda query: result)
+    kg = SINDITKGConnector(service).for_graph(EX + "workspace")
+
+    with pytest.raises(GraphDBQueryError):
+        kg.delete_node(NODE)
+    with pytest.raises(GraphDBQueryError):
+        kg.delete_relationship(NODE, [EX + "Relationship"])
 
 
 def test_an_unanswered_graphdb_update_raises(monkeypatch):
@@ -370,11 +445,41 @@ def test_refused_credentials_are_a_generic_401(error, call, caplog):
 
 
 @pytest.mark.parametrize("answer", [{}, None, {"email": "x"}])
-def test_a_token_without_user_information_is_401(answer):
+def test_an_accepted_token_without_a_username_is_503(answer):
+    """Keycloak accepted the token; its answer lacks the username: the
+    server's configuration, not a reason to log out (review of !41)."""
     with pytest.raises(HTTPException) as raised:
         _keycloak(answer=answer).verify_token("a-token")
 
+    assert raised.value.status_code == 503
+
+
+@pytest.mark.parametrize("oauth_error", ["invalid_client", "unauthorized_client"])
+@pytest.mark.parametrize("code", [400, 401])
+def test_a_refused_backend_client_is_503(oauth_error, code):
+    """Keycloak refused the backend's client credentials, not the user's."""
+    error = KeycloakPostError(
+        INTERNAL,
+        response_code=code,
+        response_body=('{"error": "%s"}' % oauth_error).encode(),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        _keycloak(error).create_access_token("alice", "secret")
+
+    assert raised.value.status_code == 503
+
+
+def test_a_wrong_password_is_401():
+    error = KeycloakAuthenticationError(
+        INTERNAL, response_code=401, response_body=b'{"error": "invalid_grant"}'
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        _keycloak(error).create_access_token("alice", "wrong")
+
     assert raised.value.status_code == 401
+    assert raised.value.detail == "Incorrect username or password"
 
 
 def test_a_valid_token_gives_the_user():
@@ -397,12 +502,22 @@ def test_a_route_answers_503_while_keycloak_is_down(fresh, monkeypatch):
     assert "hunter2" not in response.text + login.text
 
 
-def test_the_error_handlers_map_errors_no_route_caught(fresh, monkeypatch):
-    """A dependency that raises a known error answers with its status."""
+@pytest.mark.parametrize(
+    "error, status, detail",
+    [
+        (GraphDBQueryError(INTERNAL), 503, KG_UNAVAILABLE),
+        (_wrapped(GraphDBQueryError(INTERNAL)), 503, KG_UNAVAILABLE),
+        (OSError(INTERNAL), 500, INTERNAL_ERROR),
+    ],
+)
+def test_errors_no_route_caught_answer_json(fresh, monkeypatch, error, status, detail):
+    """A dependency that raises answers with the error's status and a JSON
+    ``detail``, also for an unknown error (it was a plain-text 500, review
+    of !41)."""
     auth_endpoints = sys.modules["sindit.api.authentication_endpoints"]
 
     def down(*args, **kwargs):
-        raise GraphDBQueryError(INTERNAL)
+        raise error
 
     monkeypatch.setattr(
         auth_endpoints,
@@ -412,5 +527,5 @@ def test_the_error_handlers_map_errors_no_route_caught(fresh, monkeypatch):
 
     response = fresh.client.get("/kg/nodes", headers=_auth(fresh, "alice"))
 
-    assert response.status_code == 503
-    assert response.json() == {"detail": KG_UNAVAILABLE}
+    assert response.status_code == status
+    assert response.json() == {"detail": detail}

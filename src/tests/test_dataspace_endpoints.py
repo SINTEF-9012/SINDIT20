@@ -1000,6 +1000,37 @@ def test_a_failed_dataspace_read_deletes_nothing(published, monkeypatch):
     assert PUBLISHED in {str(getattr(a, "uri", a)) for a in listed}
 
 
+def test_a_failed_read_of_the_stored_dataspace_saves_nothing(published, monkeypatch):
+    """BE-32 (review of !41): a replace whose read of the stored dataspace
+    failed took it for a new one, saved it and cleared its published list.
+    Now the read's error is the answer (504) and nothing is saved."""
+    from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+        GraphDBTimeoutError,
+    )
+
+    api = published
+
+    def timeout(*args, **kwargs):
+        raise GraphDBTimeoutError("internal graphdb detail")
+
+    monkeypatch.setattr(SINDITKGConnector, "get_dataspace_node_by_uri", timeout)
+    response = api.client.post(
+        "/dataspace/management",
+        params={"overwrite": "true"},
+        json=_dataspace_body(api.dataspace_uri, label="changed"),
+        headers=_auth(api, "alice"),
+    )
+    monkeypatch.undo()
+
+    assert response.status_code == 504, response.text
+    assert "internal graphdb detail" not in response.text
+    stored = _in_graph(api, api.workspaces["alice"]).get_dataspace_node_by_uri(
+        api.dataspace_uri
+    )
+    assert str(stored.label) != "changed"
+    assert PUBLISHED in {str(getattr(a, "uri", a)) for a in stored.dataspaceAssets}
+
+
 # ------------------------------------------------------------------- BE-15
 
 

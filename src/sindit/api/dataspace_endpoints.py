@@ -14,7 +14,10 @@ from sindit.api.authentication_endpoints import (
 )
 from sindit.api.create_only import Overwrite, node_exists_error
 from sindit.api.workspace_writes import one_write_per_workspace
-from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
+from sindit.common.semantic_knowledge_graph.rdf_model import (
+    UnknownNodeClass,
+    URIRefNode,
+)
 from sindit.dataspace.connector_dataspace import _extract_node_uris
 from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
@@ -243,7 +246,10 @@ def create_dataspace_management(
             if payload.uri:
                 try:
                     existing = workspace.kg.get_dataspace_node_by_uri(str(payload.uri))
-                except Exception:
+                except (NodeNotFound, UnknownNodeClass):
+                    # None stored, or a node of another class (the save
+                    # refuses it). A failed read raises: saving then would
+                    # clear the published list (BE-32).
                     existing = None
             if isinstance(existing, DataspaceManagement):
                 payload.isActive = existing.isActive

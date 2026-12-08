@@ -556,6 +556,36 @@ def test_vault_storage_errors_are_server_errors_without_detail(
         assert response.json() == {"detail": "Vault storage error"}
 
 
+@pytest.mark.parametrize(
+    "error", [requests.ConnectionError("vault.internal:8200"), requests.Timeout()]
+)
+def test_an_unreachable_hashicorp_vault_is_503(routes, monkeypatch, error):
+    """A transport error is an ``OSError`` too: it answered as a storage
+    error, 500 (B4.1, review of !41). Now 503 without detail."""
+
+    def unreachable(username):
+        raise error
+
+    monkeypatch.setattr(routes.vault.vault_service, "get_vault", unreachable)
+    stored = routes.client.post(
+        "/vault/secret", json={"secret_path": "new/secret", "secret_value": "v"}
+    )
+    listed = routes.client.get("/vault/path")
+    for response in (stored, listed):
+        assert response.status_code == 503
+        assert "vault.internal" not in response.text
+
+
+def test_the_list_route_rejects_an_invalid_owner_with_400(routes, monkeypatch):
+    def invalid(username):
+        raise vault_module.InvalidSecretPath("The vault owner name contains '/'")
+
+    monkeypatch.setattr(routes.vault.vault_service, "get_vault", invalid)
+    response = routes.client.get("/vault/path")
+
+    assert response.status_code == 400
+
+
 def test_list_route_returns_only_the_users_paths(routes):
     response = routes.client.get("/vault/path")
     assert response.status_code == 200

@@ -1,6 +1,9 @@
 from io import StringIO
 
 import pandas as pd
+from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+    GraphDBQueryError,
+)
 from sindit.common.semantic_knowledge_graph.rdf_model import MapTo, RDFModel
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
     SemanticKGPersistenceService,
@@ -700,13 +703,21 @@ class SINDITKGConnector:
 
         return nodes
 
+    def _update(self, query: str) -> bool:
+        """Run ``query``; True once applied. An update the service did not
+        apply raises ``GraphDBQueryError`` (the service raises it itself, or
+        returns a falsy result or one with ``ok`` false)."""
+        result = self.__kg_service.graph_update(query)
+        if not result or not getattr(result, "ok", True):
+            raise GraphDBQueryError("The knowledge graph did not apply the update")
+        return True
+
     def delete_node(self, node_uri: str) -> bool:
         """Delete a node from the knowledge graph."""
         query = self._query(delete_node_query_file, node_uri=sparql_iri(node_uri))
-        # graph_update raises GraphDBQueryError when GraphDB fails (BE-32;
-        # adding its bytes body to this text raised TypeError before).
-        self.__kg_service.graph_update(query)
-        return True
+        # A failure raises, never adding GraphDB's bytes body to a text
+        # (that raised TypeError before, BE-32).
+        return self._update(query)
 
     def delete_relationship(self, uri: str, class_uris) -> bool:
         """Delete the relationship ``uri`` (its triples and the triples that
@@ -717,8 +728,7 @@ class SINDITKGConnector:
             node_uri=sparql_iri(uri),
             class_uris=" ".join(sparql_iri(str(c)) for c in sorted(class_uris)),
         )
-        self.__kg_service.graph_update(query)  # raises when GraphDB fails
-        return True
+        return self._update(query)
 
     def update_node(
         self,
@@ -761,6 +771,10 @@ class SINDITKGConnector:
         """
         if "uri" not in node_dict:
             raise InvalidNode("Node uri is required")
+        if not isinstance(node_dict["uri"], str):
+            raise InvalidNode("Node uri must be a string")
+        # Checked before it becomes an RDF term or goes into a query.
+        sparql_iri(node_dict["uri"])
 
         # Work on a shallow copy so we don't mutate the caller's dict
         node_dict = dict(node_dict)
@@ -821,9 +835,9 @@ class SINDITKGConnector:
         except ValidationError as e:
             # The fields and why, not the values sent (BE-32).
             raise InvalidNode(
-                f"Invalid values for the node {node_uri}: {e}",
+                f"Invalid values for the node {node_uri}",
                 e.errors(include_url=False, include_input=False, include_context=False),
-            ) from e
+            ) from None
         try:
             g_full = node.g()
         except Exception as e:

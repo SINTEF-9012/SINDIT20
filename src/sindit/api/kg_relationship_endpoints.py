@@ -1,6 +1,6 @@
 from typing import List
 from fastapi import Body, HTTPException, Depends
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from rdflib import URIRef
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.api.authentication_endpoints import (
@@ -48,6 +48,15 @@ def create_relationship(
     """
     try:
         relationship = _relationship_adapter.validate_python(data)
+    except ValidationError as e:
+        # The body's fields and why, not the values sent (BE-32).
+        raise HTTPException(
+            status_code=422,
+            detail=e.errors(
+                include_url=False, include_input=False, include_context=False
+            ),
+        ) from None
+    try:
         result = workspace.kg.save_node(relationship)
         return {"result": result}
     except Exception as e:
