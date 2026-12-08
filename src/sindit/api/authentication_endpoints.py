@@ -134,6 +134,11 @@ async def refresh_token_of_body(request: Request) -> str:
     token = body.get("refresh_token") if isinstance(body, dict) else None
     if not isinstance(token, str) or len(token) > MAX_REFRESH_TOKEN_LENGTH:
         raise HTTPException(status_code=422, detail=INVALID_REFRESH_BODY)
+    try:
+        # JSON escapes can give unpaired surrogates, which no token has.
+        token.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=422, detail=INVALID_REFRESH_BODY)
     return token
 
 

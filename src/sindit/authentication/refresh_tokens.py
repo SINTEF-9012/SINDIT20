@@ -118,17 +118,26 @@ class RefreshTokenStore:
         return {key: entry for key, entry in stored.items() if _valid_entry(entry)}
 
     def _save(self, entries: dict[str, dict], revoking: bool = False) -> None:
-        """Write *entries* (:func:`_kept`), then make them the store. If the
-        write fails, :class:`RefreshStoreError` is raised and neither
+        """Write *entries* (:func:`_kept`), then make them the store.
+
+        If the write fails, :class:`RefreshStoreError` is raised and neither
         changes, unless *revoking*: a revocation holds in this process at
-        once, and is written with the next write that succeeds. Call with the
-        lock held."""
+        once, stays pending until a write is flushed to disk, and raises
+        :class:`RefreshStoreError` until then (also when the file has it but
+        may not be flushed). Call with the lock held."""
         entries = _kept(entries, self._clock())
         try:
             write_private_file(self.path, json.dumps(entries).encode("utf-8"))
         except NotDurableError:
-            # The file has the new content, maybe not yet flushed to disk.
+            # The file has the new content, maybe not yet flushed to disk: a
+            # crash could bring back tokens revoked meanwhile.
             logger.warning("The refresh-token file may not be flushed to disk")
+            self._entries = entries
+            if revoking:
+                self._unsaved_revocation = True
+            if self._unsaved_revocation:
+                raise RefreshStoreError() from None
+            return
         except OSError as exc:
             logger.error(
                 "Could not write the refresh-token file %s (%s)",
@@ -142,6 +151,12 @@ class RefreshTokenStore:
         # The file now holds every revocation made in memory before.
         self._entries = entries
         self._unsaved_revocation = False
+
+    def _flush_revocations(self) -> None:
+        """Write revocations that are pending; :class:`RefreshStoreError` if
+        that fails. Call with the lock held."""
+        if self._unsaved_revocation:
+            self._save(dict(self._entries), revoking=True)
 
     def _new_entry(self, username: str, sign_in: str, ends: float):
         token = secrets.token_urlsafe(32)
@@ -179,10 +194,13 @@ class RefreshTokenStore:
         Raises :class:`RefreshRefused` if the token is unknown or expired, or
         it was spent already, or its account may no longer sign in
         (``may_sign_in`` false); the last two end the sign-in. Raises
-        :class:`RefreshStoreError` if the new token cannot be stored; *token*
-        is then not spent."""
+        :class:`RefreshStoreError` if the new token, or a revocation, cannot
+        be stored; *token* is then not spent."""
         key = _hash(token)
         with self._lock:
+            # Until revocations are written, no refresh: a token revoked
+            # meanwhile could otherwise come back after a restart.
+            self._flush_revocations()
             entry = self._entries.get(key)
             if entry is not None and entry["spent"]:
                 # Checked before the expiry: a spent token is kept as long as
@@ -220,17 +238,15 @@ class RefreshTokenStore:
             entry = self._entries.get(_hash(token))
             if entry is not None:
                 self._end_sign_in(entry["sign_in"])
-            elif self._unsaved_revocation:
-                self._save(dict(self._entries), revoking=True)
+            else:
+                self._flush_revocations()
 
     def _refuse_and_end(self, sign_in: str) -> None:
-        """End *sign_in* and raise :class:`RefreshRefused`, also if the file
-        cannot be written (the revocation holds in this process and is
-        written with the next write). Call with the lock held."""
-        try:
-            self._end_sign_in(sign_in)
-        except RefreshStoreError:
-            pass
+        """End *sign_in* and raise :class:`RefreshRefused`; if that cannot be
+        written, :class:`RefreshStoreError` (503): the sign-in has ended in
+        this process, and each later refresh or logout writes it again
+        until it is stored. Call with the lock held."""
+        self._end_sign_in(sign_in)
         raise RefreshRefused()
 
     def _end_sign_in(self, sign_in: str) -> None:

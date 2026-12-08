@@ -28,6 +28,7 @@ from sindit.authentication.in_memory import InMemoryAuthService
 from sindit.authentication.keycloak import KeycloakAuthService
 from sindit.authentication.refresh_tokens import REFRESH_TOKEN_IDLE, SIGN_IN_MAX
 from sindit.common.vault.vault import FsVault
+from sindit.util.private_file import NotDurableError
 
 # The in-memory API of test_workspace_isolation.py (module-scoped there too).
 api = isolation.api
@@ -238,9 +239,9 @@ def test_a_logout_that_cannot_be_written_is_503_until_it_is(service):
         _unwritable(mp)
 
         assert _status(service.logout, token.refresh_token) == 503
-        # It holds in this process at once, and a retry answers 503 while
-        # the file still has the token.
-        assert _status(service.refresh_access_token, token.refresh_token) == 401
+        # It holds in this process at once; a retry, and any refresh, answer
+        # 503 while the file still has the token.
+        assert _status(service.refresh_access_token, token.refresh_token) == 503
         assert _status(service.logout, token.refresh_token) == 503
 
     service.logout(token.refresh_token)
@@ -248,18 +249,66 @@ def test_a_logout_that_cannot_be_written_is_503_until_it_is(service):
     assert _status(_restart(service).refresh_access_token, token.refresh_token) == 401
 
 
-def test_a_reuse_that_cannot_be_written_is_written_with_the_next_write(service):
+def test_a_reuse_that_cannot_be_written_is_503_until_it_is(service):
     first = _login(service)
     second = service.refresh_access_token(first.refresh_token)
     with pytest.MonkeyPatch.context() as mp:
         _unwritable(mp)
 
-        assert _status(service.refresh_access_token, first.refresh_token) == 401
-        assert _status(service.refresh_access_token, second.refresh_token) == 401
+        # Ended in this process at once, but not stored: 503, and a retry
+        # tries the write again.
+        assert _status(service.refresh_access_token, first.refresh_token) == 503
+        assert _status(service.refresh_access_token, first.refresh_token) == 503
+        assert _status(service.refresh_access_token, second.refresh_token) == 503
 
-    _login(service)
-
+    assert _status(service.refresh_access_token, first.refresh_token) == 401
+    assert _status(service.refresh_access_token, second.refresh_token) == 401
     assert _status(_restart(service).refresh_access_token, second.refresh_token) == 401
+
+
+def _not_flushed(mp):
+    real = store_module.write_private_file
+
+    def written_not_flushed(path, data):
+        real(path, data)
+        raise NotDurableError(5, "folder not flushed")
+
+    mp.setattr(store_module, "write_private_file", written_not_flushed)
+
+
+def test_a_logout_not_flushed_to_disk_is_503_until_it_is(service):
+    token = _login(service)
+    with pytest.MonkeyPatch.context() as mp:
+        _not_flushed(mp)
+
+        assert _status(service.logout, token.refresh_token) == 503
+        assert _status(service.logout, token.refresh_token) == 503
+        assert _status(service.refresh_access_token, token.refresh_token) == 503
+
+    service.logout(token.refresh_token)
+
+    assert _status(service.refresh_access_token, token.refresh_token) == 401
+
+
+def test_a_reuse_not_flushed_to_disk_is_503_until_it_is(service):
+    first = _login(service)
+    second = service.refresh_access_token(first.refresh_token)
+    with pytest.MonkeyPatch.context() as mp:
+        _not_flushed(mp)
+
+        assert _status(service.refresh_access_token, first.refresh_token) == 503
+        assert _status(service.refresh_access_token, first.refresh_token) == 503
+
+    assert _status(service.refresh_access_token, first.refresh_token) == 401
+    assert _status(service.refresh_access_token, second.refresh_token) == 401
+
+
+def test_a_refresh_not_flushed_to_disk_still_works(service):
+    token = _login(service)
+    with pytest.MonkeyPatch.context() as mp:
+        _not_flushed(mp)
+
+        assert service.refresh_access_token(token.refresh_token).refresh_token
 
 
 def test_reuse_of_a_spent_token_past_its_own_expiry_ends_the_sign_in(service):
@@ -388,6 +437,17 @@ def test_a_malformed_body_is_422_without_echoing_it(fresh, body, path):
 
     assert response.status_code == 422
     assert token not in response.text
+
+
+@pytest.mark.parametrize("path", ["/token/refresh", "/token/logout"])
+def test_a_token_with_an_unpaired_surrogate_is_422(fresh, path):
+    response = fresh.client.post(
+        path,
+        content=b'{"refresh_token": "abc\\ud800def"}',
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
 
 
 def test_token_answers_are_not_cached(fresh):
