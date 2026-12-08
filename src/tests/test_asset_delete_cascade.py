@@ -346,9 +346,7 @@ def test_a_property_an_ai_inference_property_reads_survives(cascade):
     kg = _in_graph(env, "alice")
     for uri, reads in ((PREDICTION, OWN), (OTHER_PREDICTION, SHARED)):
         kg.save_node(
-            AIInferenceProperty(
-                uri=uri, label="prediction", inputMapping={"x": reads}
-            )
+            AIInferenceProperty(uri=uri, label="prediction", inputMapping={"x": reads})
         )
 
     _delete(env, "alice", ASSET)
