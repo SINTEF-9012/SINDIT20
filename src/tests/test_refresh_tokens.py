@@ -279,7 +279,9 @@ def test_a_reuse_during_another_sign_ins_pending_revocation_is_revoked(service):
 
     # After recovery, B's successor is refused without retrying the replay.
     assert _status(service.refresh_access_token, b_second.refresh_token) == 401
-    assert _status(_restart(service).refresh_access_token, b_second.refresh_token) == 401
+    assert (
+        _status(_restart(service).refresh_access_token, b_second.refresh_token) == 401
+    )
 
 
 def _not_flushed(mp):
