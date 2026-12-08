@@ -554,7 +554,8 @@ def test_a_slow_probe_is_waited_for_up_to_the_timeout_and_never_doubled():
         assert service.is_ready(timeout=0.3) is False
         assert time.monotonic() - started < 0.1  # not waited for again
 
-        assert _probe_in_flight(service).result(timeout=5) is True  # the straggler
+        straggler = _probe_in_flight(service)
+        assert straggler.wait(5) and straggler.answer is True
         assert len(graphdb.requests) == 1
 
         assert service.is_ready(timeout=2) is True
@@ -573,9 +574,34 @@ def test_a_straggling_probe_ends_with_the_graphdb_request_timeout():
     try:
         assert service.is_ready(timeout=0.1) is False
         first = _probe_in_flight(service)
-        assert first.result(timeout=2) is False  # ended by the request timeout
+        assert first.wait(2) and first.answer is False  # ended by the timeout
         assert service.is_ready(timeout=0.1) is False
         assert _probe_in_flight(service) is not first  # a new probe started
+    finally:
+        graphdb.close()
+
+
+def test_a_trickled_answer_ends_the_probe_after_the_graphdb_timeout():
+    """A body sent a byte now and then is read for GRAPHDB_TIMEOUT at most
+    from the probe's start; the probe thread is a daemon (the process does
+    not wait for it at exit)."""
+
+    def trickle(connection, stop):
+        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+        while not stop.wait(0.05):
+            connection.sendall(b" ")
+
+    graphdb = StandInGraphDB(trickle)
+    service = GraphDBPersistenceService(
+        graphdb.host, str(graphdb.port), "sindit", timeout=0.5
+    )
+    try:
+        started = time.monotonic()
+        assert service.is_ready(timeout=0.1) is False
+        probe = _probe_in_flight(service)
+        assert probe.wait(2) and probe.answer is False
+        assert time.monotonic() - started < 1.0
+        assert all(t.daemon for t in threading.enumerate() if t.name == "graphdb-ready")
     finally:
         graphdb.close()
 

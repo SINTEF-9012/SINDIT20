@@ -2,8 +2,6 @@ import json
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeout
 
 import requests
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
@@ -45,6 +43,31 @@ PERMANENT_STATUSES = (401, 403, 404)
 # it reads (an ``ASK`` result is a few dozen bytes) (BE-77).
 READY_TIMEOUT = 5.0
 READY_MAX_BODY = 4096
+
+
+class _ReadyProbe:
+    """One readiness probe running ``ask`` in a daemon thread (the process
+    never waits for it at exit)."""
+
+    def __init__(self, ask):
+        self.answer = False
+        self._done = threading.Event()
+        threading.Thread(
+            target=self._run, args=(ask,), name="graphdb-ready", daemon=True
+        ).start()
+
+    def _run(self, ask) -> None:
+        try:
+            self.answer = ask()
+        finally:
+            self._done.set()
+
+    def done(self) -> bool:
+        return self._done.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        """Whether the probe ended within ``timeout`` seconds."""
+        return self._done.wait(timeout)
 
 
 class GraphDBPersistenceService(SemanticKGPersistenceService):
@@ -89,10 +112,7 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
         # (run_sindit.py), so importing the API needs no GraphDB (BE-76).
 
         self.__client_api = ClientAPI(self.__sparql_endpoint)
-        # The readiness probe: its thread, and the probe in flight (BE-77).
-        self.__ready_probes = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="graphdb-ready"
-        )
+        # The readiness probe in flight, if any (BE-77).
         self.__ready_lock = threading.Lock()
         self.__ready_probe = None
 
@@ -158,15 +178,14 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
             probe = self.__ready_probe
             if probe is not None and not probe.done():
                 return False
-            probe = self.__ready_probe = self.__ready_probes.submit(self._ask_true)
-        try:
-            return probe.result(timeout=timeout) is True
-        except FutureTimeout:
-            return False
+            probe = self.__ready_probe = _ReadyProbe(self._ask_true)
+        return probe.wait(timeout) and probe.answer is True
 
     def _ask_true(self) -> bool:
         """The readiness probe: one ``ASK {}``, no retries, the answer read
-        up to ``READY_MAX_BODY`` bytes. Any failure is False."""
+        up to ``READY_MAX_BODY`` bytes and for at most ``GRAPHDB_TIMEOUT``
+        seconds from the start. Any failure is False."""
+        started = time.monotonic()
         try:
             with requests.post(
                 self.__sparql_endpoint,
@@ -183,10 +202,14 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
                 if response.status_code != 200:
                     return False
                 body = bytearray()
-                for chunk in response.iter_content(1024):
+                # A byte at a time: a larger read waits until it is full.
+                for chunk in response.iter_content(1):
                     body += chunk
-                    if len(body) > READY_MAX_BODY:
-                        return False
+                    if (
+                        len(body) > READY_MAX_BODY
+                        or time.monotonic() - started > self.__timeout
+                    ):
+                        return False  # too long, or trickled past the timeout
             answer = json.loads(bytes(body))
         except Exception:  # noqa: BLE001 - any failure (RecursionError too)
             return False
