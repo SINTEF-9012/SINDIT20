@@ -119,6 +119,31 @@ def test_ci_test_jobs_install_from_the_lock():
         assert not [c for c in commands if _unlocked_install(c)], name
 
 
+# --- One pinned uv version (decision 29) ---------------------------------------
+
+
+def _uv_pins(commands):
+    return [
+        m[1]
+        for c in commands
+        for m in [re.search(r"\bpip install\b.*\buv(\S*)", c)]
+        if m
+    ]
+
+
+def test_uv_is_pinned_to_one_version_in_docker_and_ci():
+    runs = [i[4:] for i in _dockerfile_instructions() if i.startswith("RUN ")]
+    docker = _uv_pins([c.strip() for r in runs for c in r.split("&&")])
+    ci = _ci()
+    ci_pins = _uv_pins(_commands(_job(ci, "pytest"))) + _uv_pins(
+        _commands(_job(ci, "coverage"))
+    )
+    pins = docker + ci_pins
+    assert docker and ci_pins
+    assert all(re.fullmatch(r"==\d+(\.\d+)*", pin) for pin in pins), pins
+    assert len(set(pins)) == 1, pins
+
+
 # --- Tag pipelines run the tests before the images are built -----------------
 
 

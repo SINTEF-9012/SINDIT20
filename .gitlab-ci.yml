@@ -12,12 +12,13 @@ variables:
 
 # Install the versions pinned in uv.lock (with the test extra) into .venv, with
 # the image's Python; --locked fails the job when uv.lock does not match
-# pyproject.toml.
+# pyproject.toml. uv is pinned (decision 29), to the same version as in the
+# Dockerfile; change both together.
 .locked-install:
   variables:
     UV_PYTHON_DOWNLOADS: never
   before_script:
-    - pip install uv
+    - pip install uv==0.11.23
     - uv sync --locked --extra test
 
 .base-rules:

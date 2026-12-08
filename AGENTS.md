@@ -306,7 +306,7 @@ Query templates in `knowledge_graph/queries/`:
 Placeholders are filled with `fill_template()` from `knowledge_graph/sparql_values.py`, and every value goes through `sparql_iri()` (validated absolute IRI) or `sparql_literal()` (escaped string), never through plain string formatting. Advanced search takes an `operator` from a fixed set, not a SPARQL condition.
 
 ## CI/CD Pipeline (GitLab)
-CI and the Docker image install the versions in `uv.lock` (`uv sync --locked`, which fails when the lock does not match `pyproject.toml`; run `uv lock` after changing either). Tag pipelines run `pytest` before the image builds (BE-67).
+CI and the Docker image install the versions in `uv.lock` (`uv sync --locked`, which fails when the lock does not match `pyproject.toml`; run `uv lock` after changing either). uv itself is pinned to one version in the `Dockerfile` and in `.locked-install` in `.gitlab-ci.yml` (decision 29); upgrade both together. Tag pipelines run `pytest` before the image builds (BE-67).
 
 Stages:
 1. `test` - pytest, coverage

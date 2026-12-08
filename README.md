@@ -100,7 +100,7 @@ First, install the dependency versions pinned in `uv.lock` (the Docker image and
 ```bash
 uv sync --locked
 ```
-After changing the dependencies or the version in `pyproject.toml`, run `uv lock` and commit `uv.lock` with it.
+After changing the dependencies or the version in `pyproject.toml`, run `uv lock` and commit `uv.lock` with it. The Docker image and CI also pin uv itself (`pip install uv==<version>` in the `Dockerfile` and in the `.locked-install` template of `.gitlab-ci.yml`); upgrade it in both places in one change.
 
 To start the FastAPI server with those dependencies, run from the repository root:
 ```bash

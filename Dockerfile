@@ -4,10 +4,11 @@ FROM python:3.11-slim AS build
 # Set the working directory in the container
 WORKDIR /app
 
-# Install system dependencies and uv via pip
+# Install system dependencies and uv via pip. uv is pinned (decision 29), to the
+# same version as in .gitlab-ci.yml (.locked-install); change both together.
 RUN apt-get update \
     && apt-get -y install libpq-dev gcc \
-    && pip install --no-cache-dir uv \
+    && pip install --no-cache-dir uv==0.11.23 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy only dependency files first (for better caching)
