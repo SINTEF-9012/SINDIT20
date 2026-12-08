@@ -27,6 +27,12 @@ else:
     )
     logger.info("Running in Docker, using environment variables from Dockerfile")
 
+if __name__ == "__main__":
+    # Before the API modules are imported, as when importing connected:
+    # waits for GraphDB, stops on a permanent configuration error (BE-76).
+    from sindit.initialize_kg_connectors import connect_at_startup
+
+    connect_at_startup()
 
 import uvicorn  # noqa: E402
 

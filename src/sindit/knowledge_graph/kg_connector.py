@@ -143,6 +143,11 @@ class SINDITKGConnector:
         # None for the root; set once by ``for_graph``.
         self.__graph_uri = None
 
+    def is_ready(self) -> bool:
+        """Whether the knowledge graph answers a trivial query now (the
+        readiness check, BE-77)."""
+        return bool(self.__kg_service.is_ready())
+
     def _graph(self) -> URIRef:
         if self.__graph_uri is None:
             raise NoWorkspaceGraph(

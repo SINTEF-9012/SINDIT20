@@ -35,11 +35,31 @@ class ClientAPI:
         logger.info("API not available!")
         logger.info("Tried to connect to %s", redact_url(self.api_uri))
 
-        # sleep_time = 1 * (2**retry_number)
         sleep_time = min(60, 1 * (2**retry_number))
 
         logger.info(f"Retrying in {sleep_time} seconds...")
         time.sleep(sleep_time)
+
+    def _with_retries(self, send, retries: int, retry_timeouts: bool = True):
+        """Call ``send`` (one request) until it returns, at most ``retries``
+        times again after the first attempt (negative: without limit),
+        sleeping between attempts only. After the last attempt the request
+        error is raised, never ``None`` returned (BE-26). With
+        ``retry_timeouts`` False a timeout raises ``requests.Timeout`` at
+        once."""
+        attempt = 0
+        while True:
+            try:
+                return send()
+            except ReqExc as e:
+                if not retry_timeouts and _timed_out(e):
+                    if isinstance(e, requests.Timeout):
+                        raise
+                    raise requests.ReadTimeout(*e.args, request=e.request) from e
+                if 0 <= retries <= attempt:
+                    raise
+                self._handle_request_exception(attempt)
+                attempt += 1
 
     def get_json(
         self,
@@ -54,39 +74,40 @@ class ClientAPI:
         :param relative_path:
         :param retries: how often to retry if the call failed.
             Negative numbers mean (about) unlimited.
-        :return: the response json as dict
+        :return: the response json as dict, or the response if it is not ok
+        :raises requests.RequestException: the last attempt's error
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                response = requests.get(
-                    self.api_uri + relative_path, timeout=timeout, **kwargs
-                )
 
-                if response.ok is False:
-                    return response
+        def get_once():
+            response = requests.get(
+                self.api_uri + relative_path, timeout=timeout, **kwargs
+            )
+            if response.ok is False:
+                return response
 
-                resp_dict = response.json()
+            # Inside the retries, as before: a body that is not JSON raises
+            # requests' JSONDecodeError (a RequestException) and is retried.
+            resp_dict = response.json()
 
-                if result_class is not None:
-                    resp_dict = result_class.from_json(str(resp_dict))
+            if result_class is not None:
+                return result_class.from_json(str(resp_dict))
+            if isinstance(resp_dict, str):
+                # Sometimes, the json is still represented as string
+                # instead of dict
+                return json.loads(resp_dict)
+            return resp_dict
 
-                elif isinstance(resp_dict, str):
-                    # Sometimes, the json is still represented as string
-                    # instead of dict
-                    resp_dict = json.loads(resp_dict)
-
-                return resp_dict
-            except ReqExc as e:
-                # Not the arguments (headers can hold a key), nor the
-                # URL's query or the error's text, which quotes it (BE-31).
-                log_error(
-                    "Failed to execute GET %s",
-                    e,
-                    redact_url(self.api_uri + relative_path),
-                )
-                if i < retries:
-                    self._handle_request_exception(i)
+        try:
+            return self._with_retries(get_once, retries)
+        except ReqExc as e:
+            # Not the arguments (headers can hold a key), nor the
+            # URL's query or the error's text, which quotes it (BE-31).
+            log_error(
+                "Failed to execute GET %s",
+                e,
+                redact_url(self.api_uri + relative_path),
+            )
+            raise
 
     def get_raw(self, relative_path: str, retries: int = -1, **kwargs):
         """
@@ -95,33 +116,25 @@ class ClientAPI:
         :param retries: how often to retry if the call failed.
             Negative numbers mean (about) unlimited.
         :return: Complete response object
+        :raises requests.RequestException: the last attempt's error
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                return requests.get(self.api_uri + relative_path, timeout=300, **kwargs)
-            except ReqExc:
-                self._handle_request_exception(i)
+        return self._with_retries(
+            lambda: requests.get(self.api_uri + relative_path, timeout=300, **kwargs),
+            retries,
+        )
 
     def get_str(self, relative_path: str, retries: int = -1, **kwargs):
         """
         Get request to the specified api endpoint
         :param relative_path:
-        :return: the response as string
+        :return: the response as string, or the response if it is not ok
+        :raises requests.RequestException: the last attempt's error
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                response = requests.get(
-                    self.api_uri + relative_path, timeout=30, **kwargs
-                )
-                if response.ok is False:
-                    return response
-                else:
-                    return response.text
-
-            except ReqExc:
-                self._handle_request_exception(i)
+        response = self._with_retries(
+            lambda: requests.get(self.api_uri + relative_path, timeout=30, **kwargs),
+            retries,
+        )
+        return response if response.ok is False else response.text
 
     def get_int(self, relative_path: str, retries: int = -1, **kwargs):
         """
@@ -129,21 +142,14 @@ class ClientAPI:
         :param relative_path:
         :param retries: how often to retry if the call failed.
             Negative numbers mean (about) unlimited.
-        :return: the response as int number
+        :return: the response as int number, or the response if it is not ok
+        :raises requests.RequestException: the last attempt's error
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                response = requests.get(
-                    self.api_uri + relative_path, timeout=30, **kwargs
-                )
-                if response.ok is False:
-                    return response
-                else:
-                    return int(response.text)
-
-            except ReqExc:
-                self._handle_request_exception(i)
+        response = self._with_retries(
+            lambda: requests.get(self.api_uri + relative_path, timeout=30, **kwargs),
+            retries,
+        )
+        return response if response.ok is False else int(response.text)
 
     def get_float(self, relative_path: str, retries: int = -1, **kwargs):
         """
@@ -151,31 +157,25 @@ class ClientAPI:
         :param relative_path:
         :param retries: how often to retry if the call failed.
             Negative numbers mean (about) unlimited.
-        :return: the response as float number
+        :return: the response as float number, or the response if it is not ok
+        :raises requests.RequestException: the last attempt's error
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                response = requests.get(
-                    self.api_uri + relative_path, timeout=30, **kwargs
-                )
-                if response.ok is False:
-                    return response
-                else:
-                    return float(response.text)
-            except ReqExc:
-                self._handle_request_exception(i)
+        response = self._with_retries(
+            lambda: requests.get(self.api_uri + relative_path, timeout=30, **kwargs),
+            retries,
+        )
+        return response if response.ok is False else float(response.text)
 
     def patch(self, relative_path: str, retries: int = -1, **kwargs):
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                return requests.patch(
-                    self.api_uri + relative_path,
-                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
-                )
-            except ReqExc:
-                self._handle_request_exception(i)
+        """Patch request. Returns the response object; raises the last
+        attempt's ``requests.RequestException``."""
+        return self._with_retries(
+            lambda: requests.patch(
+                self.api_uri + relative_path,
+                **{"timeout": DEFAULT_TIMEOUT, **kwargs},
+            ),
+            retries,
+        )
 
     def put(
         self,
@@ -195,18 +195,17 @@ class ClientAPI:
             json (Dict, optional): _description_. Defaults to None.
 
         Returns: Complete response object
+        Raises: the last attempt's ``requests.RequestException``
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                return requests.put(
-                    self.api_uri + relative_path,
-                    data=data,
-                    json=json,
-                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
-                )
-            except ReqExc:
-                self._handle_request_exception(i)
+        return self._with_retries(
+            lambda: requests.put(
+                self.api_uri + relative_path,
+                data=data,
+                json=json,
+                **{"timeout": DEFAULT_TIMEOUT, **kwargs},
+            ),
+            retries,
+        )
 
     def post(
         self,
@@ -229,27 +228,18 @@ class ClientAPI:
             json (Dict, optional): _description_. Defaults to None.
 
         Returns: Complete response object
+        Raises: the last attempt's ``requests.RequestException``
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                response = requests.post(
-                    self.api_uri + relative_path,
-                    data=data,
-                    json=json,
-                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
-                )
-                # text = response.text
-                # print(response.status_code)
-                # if text[0] == '"' and text[-1] == '"':
-                #    text = text[1:-1]S
-                return response
-            except ReqExc as e:
-                if not retry_timeouts and _timed_out(e):
-                    if isinstance(e, requests.Timeout):
-                        raise
-                    raise requests.ReadTimeout(*e.args, request=e.request) from e
-                self._handle_request_exception(i)
+        return self._with_retries(
+            lambda: requests.post(
+                self.api_uri + relative_path,
+                data=data,
+                json=json,
+                **{"timeout": DEFAULT_TIMEOUT, **kwargs},
+            ),
+            retries,
+            retry_timeouts=retry_timeouts,
+        )
 
     def delete(self, relative_path: str, retries: int = -1, **kwargs):
         """Delete request. Returns the response body text
@@ -261,17 +251,12 @@ class ClientAPI:
 
 
         Returns: Complete response object
+        Raises: the last attempt's ``requests.RequestException``
         """
-        range_limit = retries + 1 if retries >= 0 else 9 * 10**23
-        for i in range(range_limit):
-            try:
-                response = requests.delete(
-                    self.api_uri + relative_path,
-                    **{"timeout": DEFAULT_TIMEOUT, **kwargs},
-                )
-                # text = response.text
-                # if text[0] == '"' and text[-1] == '"':
-                #    text = text[1:-1]
-                return response
-            except ReqExc:
-                self._handle_request_exception(i)
+        return self._with_retries(
+            lambda: requests.delete(
+                self.api_uri + relative_path,
+                **{"timeout": DEFAULT_TIMEOUT, **kwargs},
+            ),
+            retries,
+        )

@@ -1598,7 +1598,6 @@ def test_graphdb_http_errors_are_not_empty_answers(monkeypatch):
         GraphDBQueryError,
     )
 
-    monkeypatch.setattr(GraphDBPersistenceService, "_connect", lambda self: None)
     service = GraphDBPersistenceService("graphdb.invalid", "7200", "sindit")
     error = requests.Response()
     error.status_code = 503

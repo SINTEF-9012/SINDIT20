@@ -339,7 +339,6 @@ def test_invoking_a_node_that_is_no_inference_property_is_404(seeded):
 def test_a_refused_graphdb_update_raises_without_its_body(monkeypatch):
     """GraphDB's error body is bytes: the delete's message (``str + bytes``)
     raised TypeError instead of an error the API can answer."""
-    monkeypatch.setattr(GraphDBPersistenceService, "_connect", lambda self: None)
     service = GraphDBPersistenceService("localhost", "7200", "sindit")
     answer = requests.Response()
     answer.status_code = 500
@@ -370,7 +369,6 @@ def test_a_delete_the_service_did_not_apply_is_an_error(result):
 
 
 def test_an_unanswered_graphdb_update_raises(monkeypatch):
-    monkeypatch.setattr(GraphDBPersistenceService, "_connect", lambda self: None)
     service = GraphDBPersistenceService("localhost", "7200", "sindit")
     monkeypatch.setattr(service, "_post", lambda *args, **kwargs: None)
 
