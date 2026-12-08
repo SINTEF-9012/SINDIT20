@@ -128,6 +128,23 @@ def test_an_error_answer_still_gets_cors_headers_for_a_listed_origin():
     assert "access-control-allow-origin" not in unlisted.headers
 
 
+def test_the_proxy_headers_are_read_before_cors_and_cors_sees_error_answers():
+    """Outermost first: the client's address is known also for a preflight
+    CORS answers itself, and error answers pass through CORS."""
+    from starlette.middleware.cors import CORSMiddleware
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    from sindit.api.errors import _ErrorAnswers
+
+    app = _app([LISTED], [PROXY])
+
+    assert [m.cls for m in app.user_middleware] == [
+        ProxyHeadersMiddleware,
+        CORSMiddleware,
+        _ErrorAnswers,
+    ]
+
+
 def test_origins_are_read_from_the_environment(monkeypatch):
     monkeypatch.setenv(CORS_ALLOWED_ORIGINS, f" {LISTED}/ , http://localhost:5173")
     monkeypatch.delenv(TRUSTED_PROXIES, raising=False)
@@ -158,6 +175,8 @@ def test_origins_are_read_from_the_environment(monkeypatch):
         ("http://localhost:5173", ["http://localhost:5173"]),
         ("https://[::1]:8443", ["https://[::1]:8443"]),
         (f"{LISTED},{LISTED}/", [LISTED]),
+        ("https://[2001:0DB8:0:0::1]", ["https://[2001:db8::1]"]),
+        ("https://xn--bcher-kva.example", ["https://xn--bcher-kva.example"]),
     ],
 )
 def test_allowed_origins_are_written_as_a_browser_sends_them(value, origins):
@@ -178,6 +197,11 @@ def test_allowed_origins_are_written_as_a_browser_sends_them(value, origins):
         "https://frontend.example:port",
         "https://",
         "https://front end.example",
+        "https://[v1.frontend.example]",
+        "https://[fe80::1%25eth0]",
+        "https://[::1",
+        "https://bücher.example",
+        "https://frontend.example.",
     ],
 )
 def test_an_entry_that_is_not_an_origin_stops_the_start(entry):
