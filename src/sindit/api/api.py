@@ -90,6 +90,14 @@ app = fastapi.FastAPI(
     version=api_version,
     openapi_tags=tags_metadata,
     license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
+    # FastAPI's built-in OpenTelemetry stays off, as before the upgrade (BE-67).
+    telemetry={
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+        "auto_configure": False,
+    },
 )
 
 # Known errors a route does not catch answer with their status and a fixed

@@ -140,8 +140,9 @@ def _stop_startup_loading() -> None:
     _startup.stop.set()
 
 
-app.add_event_handler("startup", _start_dataspaces_at_startup)
-app.add_event_handler("shutdown", _stop_startup_loading)
+# Starlette 1.x has no app-level event handlers; FastAPI keeps them on its router.
+app.router.add_event_handler("startup", _start_dataspaces_at_startup)
+app.router.add_event_handler("shutdown", _stop_startup_loading)
 
 
 class DataspacePublishRequest(BaseModel):
