@@ -153,14 +153,12 @@ coverage:
     - uv run --no-sync coverage run -m pytest -m "not slow and not gitlab_exempt"
     - uv run --no-sync coverage report
     - uv run --no-sync coverage xml -o coverage.xml
-    - uv run --no-sync coverage-badge -o coverage.svg
   coverage: '/^TOTAL.*\s+(\d+\%)$/'
   artifacts:
     name: ${CI_PROJECT_NAME}-${CI_JOB_NAME}-${CI_COMMIT_REF_NAME}-${CI_COMMIT_SHORT_SHA}
     expire_in: 1 week
     paths:
       - coverage.xml
-      - coverage.svg
     reports:
       coverage_report:
         coverage_format: cobertura
