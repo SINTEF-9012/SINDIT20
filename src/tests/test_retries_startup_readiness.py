@@ -358,28 +358,116 @@ def test_readiness_is_503_while_graphdb_does_not_answer(api, monkeypatch):
     assert client.get("/health/ready").status_code == 204
 
 
+TRUE = b'{"head": {}, "boolean": true}'
+
+
+def _http(status: str, body: bytes, content_type=b"application/sparql-results+json"):
+    return (
+        b"HTTP/1.1 "
+        + status.encode()
+        + b"\r\nContent-Type: "
+        + content_type
+        + b"\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+        + body
+    )
+
+
+class StandInGraphDB:
+    """A local server that answers each connection with the next of
+    ``answers``: bytes to send (then close), or a callable that gets the
+    connection and a stop event. Records the requests."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.requests = []
+        self.stop = threading.Event()
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(8)
+        self.host, self.port = self.server.getsockname()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while not self.stop.is_set():
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return  # closed
+            with connection:
+                self.requests.append(self._read_request(connection))
+                answer = (
+                    self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+                )
+                try:
+                    if callable(answer):
+                        answer(connection, self.stop)
+                    else:
+                        connection.sendall(answer)
+                except OSError:
+                    pass  # the probe closed the connection
+
+    @staticmethod
+    def _read_request(connection) -> bytes:
+        """The request's head and its ``Content-Length`` body."""
+        request = b""
+        while b"\r\n\r\n" not in request:
+            data = connection.recv(65536)
+            if not data:
+                return request
+            request += data
+        head = request.split(b"\r\n\r\n", 1)[0].lower()
+        length = 0
+        for line in head.split(b"\r\n"):
+            if line.startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1])
+        while len(request.split(b"\r\n\r\n", 1)[1]) < length:
+            data = connection.recv(65536)
+            if not data:
+                break
+            request += data
+        return request
+
+    def close(self):
+        self.stop.set()
+        self.server.close()
+
+
+def _probes():
+    return [t for t in threading.enumerate() if t.name == "graphdb-ready"]
+
+
+def _no_probe_left():
+    for probe in _probes():
+        probe.join(timeout=0.3)
+    return _probes() == []
+
+
+def _silent(connection, stop):
+    stop.wait(10)
+
+
 @pytest.mark.parametrize(
     "answer, ready",
     [
-        (requests.ConnectionError("refused"), False),
-        (requests.ReadTimeout("slow"), False),
-        (_answer(500), False),
-        (_answer(401), False),
-        (_answer(200, b"<html><body>Log in</body></html>"), False),
-        (_answer(204), False),
-        (_answer(200, b'{"head": {}, "boolean": false}'), False),
-        (_answer(200, b"[true]"), False),
-        (_answer(200, b'{"boolean": true' + b" " * 5000 + b"}"), False),
-        (_answer(200, b"[" * 4000), False),
-        (_answer(200, b'{"head": {}, "boolean": true}'), True),
+        (_silent, False),
+        (_http("500 Internal Server Error", b""), False),
+        (_http("401 Unauthorized", b""), False),
+        (_http("200 OK", b"<html><body>Log in</body></html>", b"text/html"), False),
+        (_http("204 No Content", b""), False),
+        (_http("302 Found", b""), False),
+        (_http("200 OK", b'{"head": {}, "boolean": false}'), False),
+        (_http("200 OK", b"[true]"), False),
+        (_http("200 OK", b'{"boolean": true' + b" " * 5000 + b"}"), False),
+        (_http("200 OK", b"[" * 4000), False),
+        (_http("200 OK", TRUE), True),
     ],
     ids=[
-        "refused",
-        "timeout",
+        "no-answer",
         "http-500",
         "http-401",
         "html-page",
         "empty-204",
+        "redirect",
         "false",
         "not-an-object",
         "too-long",
@@ -387,94 +475,76 @@ def test_readiness_is_503_while_graphdb_does_not_answer(api, monkeypatch):
         "answered",
     ],
 )
-def test_graphdb_is_ready_when_it_answers_a_trivial_query(monkeypatch, answer, ready):
-    sent = []
+def test_graphdb_is_ready_when_it_answers_a_trivial_query(answer, ready):
+    graphdb = StandInGraphDB(answer)
+    service = GraphDBPersistenceService(
+        graphdb.host, str(graphdb.port), "sindit", "reader", "made-up"
+    )
+    try:
+        started = time.monotonic()
+        assert SINDITKGConnector(service).is_ready() is ready
+        assert time.monotonic() - started < READY_TIMEOUT + 0.5
+    finally:
+        graphdb.close()
 
-    def post(url, **kwargs):
-        sent.append((url, kwargs))
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    module = sys.modules[GraphDBPersistenceService.__module__]
-    monkeypatch.setattr(module.requests, "post", post)
-    service = GraphDBPersistenceService("graphdb.invalid", "7200", "sindit")
-
-    assert SINDITKGConnector(service).is_ready() is ready
-    assert len(sent) == 1  # one attempt, no retries
-    url, kwargs = sent[0]
-    assert url == "http://graphdb.invalid:7200/repositories/sindit"
-    assert kwargs["data"] == {"query": "ASK {}"}
-    assert kwargs["timeout"] <= READY_TIMEOUT
-    assert kwargs["stream"] is True
+    assert len(graphdb.requests) == 1  # one attempt, no retries
+    request = graphdb.requests[0]
+    assert request.startswith(b"POST /repositories/sindit HTTP/1.1\r\n")
+    assert b"query=ASK+%7B%7D" in request
+    assert b"Authorization: Basic cmVhZGVyOm1hZGUtdXA=" in request
+    assert _no_probe_left()
 
 
-TRUE = b'{"head": {}, "boolean": true}'
+def test_an_unreachable_graphdb_is_not_ready():
+    unused = socket.socket()
+    unused.bind(("127.0.0.1", 0))
+    port = unused.getsockname()[1]
+    unused.close()
+    service = GraphDBPersistenceService("127.0.0.1", str(port), "sindit")
+    assert service.is_ready(timeout=0.5) is False
 
 
-@pytest.mark.parametrize("chunked", [False, True], ids=["content-length", "chunked"])
-def test_readiness_ends_at_its_deadline_while_graphdb_trickles(chunked):
-    """A GraphDB (or proxy) that sends a byte now and then, never finishing,
-    does not hold the readiness check past its deadline, and its probe stops
-    reading soon after; the next check, answered normally, is ready."""
-    server = socket.socket()
-    server.bind(("127.0.0.1", 0))
-    server.listen(4)
-    stop = threading.Event()
+def _healthy(connection, stop):
+    connection.sendall(_http("200 OK", TRUE))
 
-    def serve():
-        first = True
-        while not stop.is_set():
-            try:
-                connection, _ = server.accept()
-            except OSError:
-                return  # closed
-            with connection:
-                connection.recv(65536)
-                if not first:
-                    connection.sendall(
-                        b"HTTP/1.1 200 OK\r\n"
-                        b"Content-Type: application/sparql-results+json\r\n"
-                        b"Content-Length: %d\r\n\r\n%s" % (len(TRUE), TRUE)
-                    )
-                    continue
-                first = False
-                framing = (
-                    b"Transfer-Encoding: chunked"
-                    if chunked
-                    else b"Content-Length: 100000"
-                )
-                connection.sendall(
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/sparql-results+json\r\n"
-                    + framing
-                    + b"\r\n\r\n"
-                )
-                try:
-                    while not stop.wait(0.05):
-                        connection.sendall(b"1\r\n \r\n" if chunked else b" ")
-                except OSError:
-                    pass  # the probe closed the connection
 
-    def probes():
-        return [t for t in threading.enumerate() if t.name == "graphdb-ready"]
+def _trickle(head: bytes, each: bytes):
+    def answer(connection, stop):
+        connection.sendall(head)
+        while not stop.wait(0.05):
+            connection.sendall(each)
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    host, port = server.getsockname()
-    service = GraphDBPersistenceService(host, str(port), "sindit")
+    return answer
+
+
+TRICKLES = {
+    "header": _trickle(b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a"),
+    "content-length": _trickle(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", b" "
+    ),
+    "chunked": _trickle(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"1\r\n \r\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("trickle", TRICKLES.values(), ids=TRICKLES.keys())
+def test_readiness_ends_at_its_deadline_while_graphdb_trickles(trickle):
+    """A GraphDB (or proxy) that sends a byte now and then, in the headers
+    or the body, never finishing, does not hold the readiness check past its
+    deadline; its probe ends at the deadline too, and the next check,
+    answered normally, is ready."""
+    graphdb = StandInGraphDB(trickle, _healthy)
+    service = GraphDBPersistenceService(graphdb.host, str(graphdb.port), "sindit")
     try:
         started = time.monotonic()
         assert service.is_ready(timeout=0.5) is False
         assert time.monotonic() - started < 0.8
-        for probe in probes():
-            probe.join(timeout=0.5)  # stops reading at the deadline
-        assert probes() == []
+        assert _no_probe_left()
 
         assert service.is_ready(timeout=2) is True
     finally:
-        stop.set()
-        server.close()
+        graphdb.close()
 
 
 # ------------------------------------------------------------------ BE-78

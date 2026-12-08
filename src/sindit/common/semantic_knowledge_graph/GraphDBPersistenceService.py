@@ -1,7 +1,11 @@
+import base64
+import http.client
 import json
 import logging
+import socket
 import threading
 import time
+from urllib.parse import urlencode, urlsplit
 
 import requests
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
@@ -43,6 +47,81 @@ PERMANENT_STATUSES = (401, 403, 404)
 # it reads (an ``ASK`` result is a few dozen bytes) (BE-77).
 READY_TIMEOUT = 5.0
 READY_MAX_BODY = 4096
+
+
+class _ReadyProbe:
+    """One readiness request (``ASK {}``) that ``cancel`` ends at any point:
+    it shuts the socket down, which wakes a blocked read. Uses
+    ``http.client`` (not ``requests``) for access to the socket; proxies
+    from the environment are not used."""
+
+    def __init__(self, url: str, username: str, password: str, deadline: float):
+        parts = urlsplit(url)
+        self.deadline = deadline
+        self.answer = None
+        self._https = parts.scheme == "https"
+        self._host, self._port = parts.hostname, parts.port
+        self._path = parts.path or "/"
+        credentials = f"{username}:{password}".encode()
+        self._authorization = "Basic " + base64.b64encode(credentials).decode()
+        self._lock = threading.Lock()
+        self._connection = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            connection = self._connection
+        sock = getattr(connection, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already closed
+
+    def run(self) -> None:
+        try:
+            self.answer = self._ask()
+        except Exception:  # noqa: BLE001 - any failure (RecursionError too)
+            self.answer = False
+
+    def _ask(self) -> bool:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        kind = (
+            http.client.HTTPSConnection if self._https else http.client.HTTPConnection
+        )
+        connection = kind(self._host, self._port, timeout=remaining)
+        with self._lock:
+            if self._cancelled:
+                return False
+            self._connection = connection
+        try:
+            connection.connect()
+            with self._lock:
+                if self._cancelled:  # while connecting: no socket to shut then
+                    return False
+            connection.request(
+                "POST",
+                self._path,
+                body=urlencode({"query": "ASK {}"}),
+                headers={
+                    "Accept": "application/sparql-results+json",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Authorization": self._authorization,
+                },
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            body = response.read(READY_MAX_BODY + 1)
+            if len(body) > READY_MAX_BODY or time.monotonic() > self.deadline:
+                return False
+            answer = json.loads(body)
+            return isinstance(answer, dict) and answer.get("boolean") is True
+        finally:
+            connection.close()
 
 
 class GraphDBPersistenceService(SemanticKGPersistenceService):
@@ -142,53 +221,23 @@ class GraphDBPersistenceService(SemanticKGPersistenceService):
         JSON result ``true``, in one attempt, within ``timeout`` seconds (at
         most the configured timeout) from the call (BE-77).
 
-        Each check runs in its own probe thread, so the caller's wait ends
-        at the deadline whatever GraphDB sends, and a probe still reading
-        never delays a later check. The probe reads the answer a byte at a
-        time and stops at the deadline: it ends at most one read timeout
-        (``timeout``) after it, also when GraphDB trickles bytes."""
+        Each check runs in its own probe thread; at the deadline the caller
+        stops waiting and shuts the probe's socket down, which ends a probe
+        still connecting or reading (headers or body) at once, however
+        GraphDB or a proxy trickles its answer. Name resolution is bounded
+        by the resolver only."""
         timeout = min(timeout, self.__timeout)
-        deadline = time.monotonic() + timeout
-        answer = []
-        probe = threading.Thread(
-            target=lambda: answer.append(self._ask_true(deadline)),
-            name="graphdb-ready",
-            daemon=True,
+        probe = _ReadyProbe(
+            self.__sparql_endpoint,
+            self.__username,
+            self.__password,
+            deadline=time.monotonic() + timeout,
         )
-        probe.start()
-        probe.join(max(0.0, deadline - time.monotonic()))
-        return answer == [True]
-
-    def _ask_true(self, deadline: float) -> bool:
-        """The readiness probe; any failure is False (an exception would
-        end the probe thread unseen)."""
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        try:
-            with requests.post(
-                self.__sparql_endpoint,
-                data={"query": "ASK {}"},
-                headers={
-                    "Accept": "application/sparql-results+json",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-                timeout=remaining,
-                auth=(self.__username, self.__password),
-                stream=True,
-            ) as response:
-                if response.status_code != 200:
-                    return False
-                body = bytearray()
-                # A byte at a time: a larger read waits until it is full.
-                for byte in response.iter_content(1):
-                    body += byte
-                    if time.monotonic() > deadline or len(body) > READY_MAX_BODY:
-                        return False
-            answer = json.loads(bytes(body))
-        except Exception:  # noqa: BLE001 - also RecursionError from json
-            return False
-        return isinstance(answer, dict) and answer.get("boolean") is True
+        thread = threading.Thread(target=probe.run, name="graphdb-ready", daemon=True)
+        thread.start()
+        thread.join(max(0.0, probe.deadline - time.monotonic()))
+        probe.cancel()
+        return probe.answer is True
 
     def is_connected(self) -> bool:
         return self.__connected
