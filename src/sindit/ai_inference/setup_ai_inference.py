@@ -44,7 +44,7 @@ from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
 from sindit.util.log import log_error, logger
-from sindit.util.outbound import DestinationRefused, check_url
+from sindit.util.outbound import DestinationRefused
 
 # ---------------------------------------------------------------------------
 # Runtime registries
@@ -59,6 +59,9 @@ ai_inference_properties: dict[tuple[str, str], AIInferencePropertyInvoker] = {}
 # built yet): (workspace, property URI) -> deployment URI. They are attached
 # when that deployment's invoker is built in that workspace.
 _orphaned_properties: dict[tuple[str, str], str] = {}
+# Deployments whose last build was refused by the outbound policy (BE-69):
+# an on-demand call names that reason (422). Cleared by every teardown.
+_refused_deployments: set[tuple[str, str]] = set()
 
 _pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="ai_inf_init")
 # The requests that change a deployment's invoker (saves, refreshes,
@@ -179,6 +182,7 @@ def _tear_down_deployment(key: tuple[str, str], keep_properties: bool) -> list:
     again (as new invokers) when the deployment's invoker is built in that
     workspace (decision 21, B2.2; BE-39); otherwise they are forgotten.
     Returns what to detach after the lock is released."""
+    _refused_deployments.discard(key)
     old = ai_model_invokers.pop(key, None)
     if old is None:
         return []
@@ -321,6 +325,7 @@ def _update_deployment_invoker_locked(
             level=logging.WARNING,
         )
         unhooked += _tear_down_deployment(key, keep_properties=True)
+        _refused_deployments.add(key)
         _set_inactive(node_uri, kg)
         return None
 
@@ -543,18 +548,14 @@ def _attached_to_named(prop_invoker, deployment_uri, kg) -> bool:
 
 def _raise_if_refused(deployment_uri, kg: SINDITKGConnector) -> None:
     """``InferenceFailed`` (422, as for a refusal during a call) if the
-    deployment's endpoint is one the outbound policy refuses, the reason it
-    has no invoker (BE-69)."""
-    deployment = _load_optional(kg, deployment_uri) if deployment_uri else None
-    endpoint_url = getattr(deployment, "endpointUrl", None)
-    if not endpoint_url:
+    deployment has no invoker because the outbound policy refused its
+    endpoint when it was last built (BE-69)."""
+    if not deployment_uri:
         return
-    try:
-        check_url(str(endpoint_url))
-    except DestinationRefused:
-        raise InferenceFailed(
-            "The model endpoint is not an allowed destination", 422
-        ) from None
+    with _registry_lock:
+        refused = registry_key(kg, deployment_uri) in _refused_deployments
+    if refused:
+        raise InferenceFailed("The model endpoint is not an allowed destination", 422)
 
 
 def invoke_and_update(

@@ -403,15 +403,8 @@ def _origin(url) -> tuple:
 
 
 def _same_origin(url, target) -> bool:
-    """Whether ``target`` is on the origin of ``url``, or on its https
-    upgrade (same host, default ports)."""
-    scheme, host, port = _origin(url)
-    new_scheme, new_host, new_port = _origin(target)
-    if new_host != host:
-        return False
-    if (new_scheme, new_port) == (scheme, port):
-        return True
-    return (scheme, port, new_scheme, new_port) == ("http", 80, "https", 443)
+    """Whether ``target`` has the scheme, host and port of ``url``."""
+    return _origin(url) == _origin(target)
 
 
 class CheckedSession(requests.Session):
@@ -419,9 +412,9 @@ class CheckedSession(requests.Session):
     and https, connected directly (environment proxies are not used: a
     proxy would resolve the destination itself); the URL is checked before
     it is requested and every connection when it is made. A redirect is
-    followed only on the same origin (or its https upgrade), so headers such
-    as an API key and a re-sent body reach no other server, and only to an
-    allowed destination."""
+    followed only on the same origin (scheme, host and port), so headers
+    such as an API key and a re-sent body reach no other server, and only to
+    an allowed destination."""
 
     def __init__(self):
         super().__init__()

@@ -336,7 +336,11 @@ def _update_dataspace_locked(
     # health-check), so we always build & start the connector here. The
     # actual reachability of the EDC determines the persisted status.
     with _lock:
-        _refused.discard(key)
+        if key in _refused:
+            # Not running until this attempt ends: callbacks naming no
+            # workspace stay closed for its URI meanwhile (BE-21).
+            _not_started.setdefault(key.split("::", 1)[0], set()).add(node_uri)
+            _refused.discard(key)
     try:
         connector = _build_connector_from_node(node, username, kg_connector)
     except DestinationRefused as e:

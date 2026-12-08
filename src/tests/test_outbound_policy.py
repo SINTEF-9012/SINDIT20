@@ -798,13 +798,64 @@ def test_an_on_demand_inference_of_a_refused_deployment_answers_422(
             uri=prediction, inferenceDeployment=URIRefNode(uri=deployment)
         )
     )
+    node = kg.load_node_by_uri(deployment)
+    assert setup_ai.update_deployment_invoker(node, username="alice", kg_connector=kg) is None
     monkeypatch.setattr(
         setup_ai, "update_inference_property_node", lambda *a, **kw: None
     )
+    # The reason is the one the build met, whatever the name resolves to now.
+    monkeypatch.setattr(outbound, "_getaddrinfo", _unresolvable)
 
-    with pytest.raises(InferenceFailed) as raised:
-        setup_ai.invoke_and_update(prediction, username="alice", kg_connector=kg)
-    assert raised.value.status_code == 422
+    try:
+        with pytest.raises(InferenceFailed) as raised:
+            setup_ai.invoke_and_update(prediction, username="alice", kg_connector=kg)
+        assert raised.value.status_code == 422
+    finally:
+        setup_ai._refused_deployments.clear()
+
+
+def _unresolvable(host, port, *args, **kwargs):
+    raise socket.gaierror(socket.EAI_NONAME, "unknown in this test")
+
+
+def test_a_redirect_keeps_scheme_host_and_port():
+    same = outbound._same_origin
+    assert same("http://edc.test/a", "http://EDC.test:80/b")
+    assert not same("http://edc.test/a", "https://edc.test/b")
+    assert not same("https://edc.test/a", "https://edc.test:8443/b")
+    assert not same("https://edc.test/a", "https://other.test/b")
+
+
+def test_a_refused_dataspace_saved_again_keeps_callbacks_closed_meanwhile(
+    harness, policy, monkeypatch
+):
+    """While a refused dataspace is built again, a callback naming no
+    workspace still finds its ownership unknown."""
+    from sindit.knowledge_graph.dataspace_model import DataspaceManagement
+
+    setup = harness.setup_dataspace
+    uri = EX + "rebuilt-dataspace"
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
+    node = DataspaceManagement(
+        **_dataspace_body(uri, endpoint="http://internal.test/management")
+    )
+    kg.save_node(node)
+    try:
+        assert setup.update_dataspace_node(node, username="alice", kg_connector=kg) is None
+        policy("internal.test")
+        seen = []
+        build = setup._build_connector_from_node
+
+        def building(*args, **kwargs):
+            seen.append(setup.dataspace_ownership_unknown(uri))
+            return build(*args, **kwargs)
+
+        monkeypatch.setattr(setup, "_build_connector_from_node", building)
+        assert setup.update_dataspace_node(node, username="alice", kg_connector=kg)
+        assert seen == [True]
+        assert not setup.dataspace_ownership_unknown(uri)
+    finally:
+        setup._refused.clear()
 
 
 def test_an_allowed_edc_redirect_stays_on_its_origin(policy):
