@@ -6,9 +6,11 @@
 - FastAPI 0.16x records OpenTelemetry spans, metrics and logs, and adds OTLP
   exporters from environment variables when asked; that stays off, as before.
 - Seen by clients: a ``grant_type`` other than ``password`` is a 422 (the
-  pattern is anchored now), validation errors carry no pydantic ``url``, and
-  CORS answers echo the ``Origin`` with ``Vary: Origin`` (credentials are
-  allowed for every origin, as before for preflights and cookie requests).
+  pattern is anchored now), and validation errors carry no pydantic ``url``.
+  Starlette 1.x echoes any allowed ``Origin``, with credentials; since B5.2
+  (BE-70) only the origins in CORS_ALLOWED_ORIGINS are allowed, and proxy
+  headers are read only from TRUSTED_PROXIES, none by default
+  (test_network_access.py).
 """
 
 import pytest
@@ -55,9 +57,13 @@ def test_validation_errors_carry_no_pydantic_url(client):
     assert all("url" not in e for e in errors)
 
 
-def test_cors_echoes_the_origin_without_a_cookie(client):
+def test_cors_allows_no_origin_by_default(client):
     response = client.get("/users/me/", headers={"Origin": ORIGIN})
 
-    assert response.headers["access-control-allow-origin"] == ORIGIN
-    assert response.headers["access-control-allow-credentials"] == "true"
-    assert "Origin" in response.headers["vary"]
+    assert "access-control-allow-origin" not in response.headers
+
+
+def test_the_api_reads_no_proxy_headers_by_default(api):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    assert all(m.cls is not ProxyHeadersMiddleware for m in api.app.user_middleware)

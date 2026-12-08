@@ -244,6 +244,9 @@ def api(tmp_path_factory):
         mp.setenv("USER_PATH", str(tmp / "user.json"))
         mp.setenv("WORKSPACE_PATH", str(tmp / "workspace.json"))
         mp.setenv("FSVAULT_PATH", str(tmp / "vault.properties"))
+        # The defaults (B5.2), whatever the shell running the tests sets.
+        mp.delenv("CORS_ALLOWED_ORIGINS", raising=False)
+        mp.delenv("TRUSTED_PROXIES", raising=False)
         mp.setattr(connector_mqtt.mqtt, "Client", FakeMQTTClient)
         sys.modules["sindit.initialize_kg_connectors"] = stand_in
         try:
