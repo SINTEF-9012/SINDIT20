@@ -171,10 +171,10 @@ def delete_node(
         node = workspace.kg.load_node_by_uri(node_uri)
         # Its own properties first, then the node (BE-72, decision 10): a
         # delete that stops part-way is finished by a retry.
-        doomed, inline_levels = (
+        doomed = (
             workspace.kg.properties_owned_by(node)
             if isinstance(node, (AbstractAsset, PropertyCollection))
-            else ([], 0)
+            else []
         )
         doomed = [(str(p.uri), p) for p in doomed] + [(node_uri, node)]
         # The caller's dataspaces that publish each (BE-14), read before any
@@ -190,18 +190,13 @@ def delete_node(
         )
 
         for uri, n in doomed:
-            # Inline collections go once nothing refers to them any more.
-            owner = uri == node_uri or isinstance(n, PropertyCollection)
-            levels = inline_levels if owner else 0
-            result = _delete_one(uri, n, publishing.get(uri, []), workspace, levels)
+            result = _delete_one(uri, n, publishing.get(uri, []), workspace)
         return {"result": result}
     except Exception as e:
         raise api_error(e, "deleting node")
 
 
-def _delete_one(
-    node_uri, node, publishing, workspace: RequestWorkspace, inline_levels=0
-) -> bool:
+def _delete_one(node_uri, node, publishing, workspace: RequestWorkspace) -> bool:
     """Delete ``node``: stop what runs for it in the caller's workspace and
     unpublish it from ``publishing`` first, so a graph delete that fails,
     also one applied before its answer was lost, leaves nothing a retry of
@@ -211,7 +206,7 @@ def _delete_one(
     # Best-effort unpublish through those dataspaces only.
     unpublish_node_from_dataspaces(node_uri, publishing, workspace_uri=workspace.uri)
     try:
-        return workspace.kg.delete_node(node_uri, inline_levels=inline_levels)
+        return workspace.kg.delete_node(node_uri)
     finally:
         _stop_runtime(node_uri, node, workspace)
 
