@@ -428,14 +428,13 @@ def test_pages_with_anonymous_nodes_still_load(kg):
     kg.connector.save_node(AbstractAsset(uri=NS + "named", label="named"))
     kg.connector.save_node(AbstractAsset(label="anonymous asset"))
 
-    # (load_all_nodes uses the same filter; rdflib cannot run its
-    # zero-length property path over a VALUES variable, GraphDB can)
     by_class = kg.connector.load_nodes_by_class(str(GRAPH_MODEL.AbstractAsset))
     by_label = kg.connector.find_node_by_attribute(
         None, "label", "a", operator="contains"
     )
+    all_nodes = kg.connector.load_all_nodes()
 
-    for found in [by_class, by_label]:
+    for found in [by_class, by_label, all_nodes]:
         assert [str(node.uri) for node in found] == [NS + "named"]
 
 

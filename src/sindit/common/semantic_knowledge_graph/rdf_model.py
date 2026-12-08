@@ -646,6 +646,13 @@ class RDFModel(BaseModel):
         individuals = [ind for ind, _, _ in g.triples((None, RDF.type, None))]
         for ind in individuals:
             class_uri = g.value(subject=ind, predicate=RDF.type)
+            if class_uri not in uri_class_mapping:
+                # a node with several classes is loaded with one that is
+                # mapped, as the list queries find it by that one (BE-60)
+                class_uri = min(
+                    (c for c in g.objects(ind, RDF.type) if c in uri_class_mapping),
+                    default=None,
+                )
             node_class = uri_class_mapping.get(class_uri)
             if node_class is None:
                 continue
