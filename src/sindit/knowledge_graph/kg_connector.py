@@ -79,7 +79,7 @@ def _read_query(query_file: str) -> str:
 
 
 def _class_values(uri_class_mapping: dict) -> str:
-    """The classes of ``uri_class_mapping`` for a ``VALUES ?nodeType`` list.
+    """The classes of ``uri_class_mapping`` for a ``VALUES`` list.
     The list queries keep only nodes of these classes before OFFSET/LIMIT,
     because nodes of other classes cannot be loaded and would leave a short
     page while more nodes follow (BE-60)."""
@@ -556,10 +556,12 @@ class SINDITKGConnector:
             attribute_value = attribute_value.strip()
 
         if type_uri is not None:
+            filter_by_type = "?node rdf:type ?nodeType ."
             type_hierarchy_filter = (
                 f"?nodeType ({sparql_iri(SAMM_EXTENDS)})* {sparql_iri(type_uri)} ."
             )
         else:
+            filter_by_type = ""
             type_hierarchy_filter = ""
 
         if attribute_uri is None:
@@ -581,6 +583,7 @@ class SINDITKGConnector:
         query = self._query(
             advanced_search_query_file,
             class_uris=_class_values(uri_class_mapping),
+            FILTER_BY_TYPE=filter_by_type,
             TYPE_HIERARCHY_FILTER=type_hierarchy_filter,
             FILTER_BY_ATTRIBUTE=filter_by_attribute,
             offset=sparql_int(skip),

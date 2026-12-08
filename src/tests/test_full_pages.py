@@ -15,10 +15,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rdflib import RDF, RDFS, Dataset, Literal, Namespace, URIRef
+from rdflib import RDF, RDFS, Dataset, Graph, Literal, Namespace, URIRef
 
 import sindit.knowledge_graph.kg_connector as kg_connector_module
-from sindit.knowledge_graph.graph_model import GRAPH_MODEL
+from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel
+from sindit.knowledge_graph.graph_model import (
+    GRAPH_MODEL,
+    AbstractAsset,
+    NodeURIClassMapping,
+    StreamingProperty,
+)
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 
@@ -142,3 +148,93 @@ def test_relationship_pages_are_full(kg):
 
     assert all(len(page) == LIMIT for page in pages[:-1])
     assert [uri for page in pages for uri in page] == expected
+
+
+@pytest.mark.parametrize(
+    "load_page",
+    [
+        lambda c, skip, limit: c.load_nodes_by_class(
+            str(UNMAPPED), skip=skip, limit=limit
+        ),
+        lambda c, skip, limit: c.find_node_by_attribute(
+            str(UNMAPPED),
+            "label",
+            "item",
+            operator="starts_with",
+            skip=skip,
+            limit=limit,
+        ),
+    ],
+    ids=["nodes_by_type", "search_by_type"],
+)
+def test_requested_type_and_loadable_class_may_differ(kg, load_page):
+    # node02, node05 and node08 have the requested (unmapped) class and a
+    # loadable one
+    pages = read_all_pages(lambda skip, limit: load_page(kg.connector, skip, limit))
+
+    assert pages == [[NS + "node02", NS + "node05"], [NS + "node08"]]
+
+
+def test_listed_node_loads_by_uri_and_as_a_child(kg):
+    graph = kg.service.ds.graph(URIRef(GRAPH))
+    parent = URIRef(NS + "parent")
+    graph.add((parent, RDF.type, GRAPH_MODEL.AbstractAsset))
+    graph.add((parent, GRAPH_MODEL.assetProperties, URIRef(NS + "node02")))
+
+    node = kg.connector.load_node_by_uri(NS + "node02")
+    child = kg.connector.load_node_by_uri(str(parent), depth=2).assetProperties[0]
+
+    for loaded in [node, child]:
+        assert type(loaded) is AbstractAsset
+        assert str(loaded.label) == "item 2"
+
+
+@pytest.mark.parametrize("unmapped_first", [True, False])
+@pytest.mark.parametrize(
+    "classes",
+    [
+        [GRAPH_MODEL.AbstractAssetProperty, GRAPH_MODEL.StreamingProperty],
+        [GRAPH_MODEL.StreamingProperty, GRAPH_MODEL.AbstractAssetProperty],
+    ],
+    ids=["general_first", "specific_first"],
+)
+def test_node_with_several_classes_loads_with_the_most_specific(
+    kg, classes, unmapped_first
+):
+    graph = kg.service.ds.graph(URIRef(GRAPH))
+    prop = URIRef(NS + "prop")
+    if unmapped_first:
+        graph.add((prop, RDF.type, UNMAPPED))
+    for cls in classes:
+        graph.add((prop, RDF.type, cls))
+    graph.add((prop, GRAPH_MODEL.streamingTopic, Literal("sensors/t1")))
+
+    listed = kg.connector.load_nodes_by_class(str(GRAPH_MODEL.StreamingProperty))
+    single = kg.connector.load_node_by_uri(str(prop))
+
+    for loaded in [listed[0], single]:
+        assert type(loaded) is StreamingProperty
+        assert str(loaded.streamingTopic) == "sensors/t1"
+
+
+def test_unmapped_first_class_does_not_stop_loading():
+    g = Graph()
+    node, parent = URIRef(NS + "n"), URIRef(NS + "p")
+    g.add((node, RDF.type, UNMAPPED))
+    g.add((node, RDF.type, GRAPH_MODEL.AbstractAsset))
+    g.add((node, RDFS.label, Literal("n")))
+    g.add((parent, RDF.type, GRAPH_MODEL.AbstractAsset))
+    g.add((parent, GRAPH_MODEL.assetProperties, node))
+    # the case of the fix: the first stored class is not mapped
+    assert g.value(node, RDF.type) == UNMAPPED
+
+    single = RDFModel.deserialize(
+        g, node_uri=node, uri_class_mapping=NodeURIClassMapping
+    )[str(node)]
+    child = RDFModel.deserialize(
+        g, node_uri=parent, uri_class_mapping=NodeURIClassMapping
+    )[str(parent)].assetProperties[0]
+
+    for loaded in [single, child]:
+        assert type(loaded) is AbstractAsset
+        assert str(loaded.label) == "n"
