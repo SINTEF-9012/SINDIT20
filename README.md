@@ -102,9 +102,9 @@ uv sync --locked
 ```
 After changing the dependencies or the version in `pyproject.toml`, run `uv lock` and commit `uv.lock` with it.
 
-To start the FastAPI server, run:
+To start the FastAPI server with those dependencies, run from the repository root:
 ```bash
-python run_sindit.py
+uv run --no-sync python src/sindit/run_sindit.py
 ```
 
 

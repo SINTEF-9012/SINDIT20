@@ -20,9 +20,6 @@ LOCK = REPO / "uv.lock"
 DOCKERFILE = REPO / "Dockerfile"
 GITLAB_CI = REPO / ".gitlab-ci.yml"
 
-LOCKED_FLAGS = {"--locked", "--frozen"}
-
-
 def _project():
     return tomllib.loads(PYPROJECT.read_text())["project"]
 
@@ -54,7 +51,8 @@ def _commands(job):
 
 def _is_locked_sync(command):
     words = shlex.split(command)
-    return words[:2] == ["uv", "sync"] and bool(LOCKED_FLAGS & set(words))
+    # --locked, not --frozen: --frozen installs a stale lock without a word.
+    return words[:2] == ["uv", "sync"] and "--locked" in words
 
 
 def _unlocked_install(command):
@@ -161,6 +159,8 @@ def test_tag_pipelines_run_the_tests_before_the_builds(tag):
     pytest_job = _job(ci, "pytest")
     runs, when = _runs(pytest_job, _tag_env(tag))
     assert runs and when == "on_success"
+    # A failing test must stop the builds.
+    assert not pytest_job.get("allow_failure", False)
 
     builds = [
         name
@@ -183,7 +183,13 @@ def test_branch_and_merge_request_pipelines_still_run_the_tests():
     ci = _ci()
     for name in ("pytest", "coverage"):
         job = _job(ci, name)
-        assert _runs(job, {"CI_PIPELINE_SOURCE": "merge_request_event"})[0]
+        assert _runs(
+            job,
+            {
+                "CI_DEFAULT_BRANCH": "main",
+                "CI_PIPELINE_SOURCE": "merge_request_event",
+            },
+        )[0]
         assert _runs(
             job,
             {
