@@ -544,3 +544,36 @@ def test_errors_no_route_caught_answer_json(fresh, monkeypatch, error, status, d
 
     assert response.status_code == status
     assert response.json() == {"detail": detail}
+
+
+def test_the_middleware_logs_no_part_of_the_request(caplog):
+    """The path of a request whose error no route caught went to the log
+    (review of !41)."""
+    import asyncio
+
+    from sindit.api.errors import _ErrorAnswers
+
+    async def failing_app(scope, receive, send):
+        raise RuntimeError(INTERNAL)
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/kg/hunter2-in-the-path",
+        "raw_path": b"/kg/hunter2-in-the-path",
+        "query_string": b"",
+        "headers": [],
+    }
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        asyncio.run(_ErrorAnswers(failing_app)(scope, receive, send))
+
+    assert sent[0]["status"] == 500
+    assert "hunter2" not in _logged(caplog, logging.DEBUG)

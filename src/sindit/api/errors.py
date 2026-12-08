@@ -179,7 +179,8 @@ class _ErrorAnswers:
         except Exception as error:
             if started:
                 raise
-            answer = api_error(error, f"in {scope['method']} {scope['path']}")
+            # A fixed label: the path can hold what the caller sent.
+            answer = api_error(error, "handling an HTTP request")
             response = JSONResponse(
                 {"detail": answer.detail},
                 status_code=answer.status_code,
