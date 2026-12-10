@@ -162,21 +162,22 @@ def delete_node(
     Delete a node from the knowledge graph by its URI.
 
     An asset or a property collection is deleted with the properties it
-    lists that no other node of the workspace refers to (another asset or
-    collection, a relationship, an AI inference property reading it); each
-    of them as if it were deleted on its own. A property another node refers
-    to stays.
+    lists, directly or through inline collections, that no other node of the
+    workspace refers to (another asset or collection, a relationship, an AI
+    inference property reading it), each of them as if it were deleted on
+    its own, and with the inline collections nothing else refers to. A
+    property another node refers to stays.
     """
     try:
         node = workspace.kg.load_node_by_uri(node_uri)
-        # Its own properties first, then the node (BE-72, decision 10): a
-        # delete that stops part-way is finished by a retry.
-        doomed = (
+        # What it owns (BE-72, decision 10), deleted with it in one update.
+        owned = (
             workspace.kg.properties_owned_by(node)
             if isinstance(node, (AbstractAsset, PropertyCollection))
-            else []
+            else None
         )
-        doomed = [(str(p.uri), p) for p in doomed] + [(node_uri, node)]
+        doomed = [(str(p.uri), p) for p in owned.properties] if owned else []
+        doomed.append((node_uri, node))
         # The caller's dataspaces that publish each (BE-14), read before any
         # delete removes them from their lists; if a read fails, nothing is
         # deleted.
@@ -188,27 +189,39 @@ def delete_node(
             ],
             kg_connector=workspace.kg,
         )
-
-        for uri, n in doomed:
-            result = _delete_one(uri, n, publishing.get(uri, []), workspace)
+        # Stop what runs for each in the caller's workspace and unpublish it
+        # (best effort, through those dataspaces only) before the graph
+        # delete, so a delete that fails, also one applied before its answer
+        # was lost, leaves nothing a retry cannot finish; stop them again
+        # afterwards, also when it fails, in case a refresh started one.
+        try:
+            for uri, n in doomed:
+                _stop_runtime(uri, n, workspace)
+                unpublish_node_from_dataspaces(
+                    uri, publishing.get(uri, []), workspace_uri=workspace.uri
+                )
+            if owned is None:
+                result = workspace.kg.delete_node(node_uri)
+            else:
+                result = workspace.kg.delete_with_owned(node, owned)
+        finally:
+            _stop_runtimes(doomed, workspace)
         return {"result": result}
     except Exception as e:
         raise api_error(e, "deleting node")
 
 
-def _delete_one(node_uri, node, publishing, workspace: RequestWorkspace) -> bool:
-    """Delete ``node``: stop what runs for it in the caller's workspace and
-    unpublish it from ``publishing`` first, so a graph delete that fails,
-    also one applied before its answer was lost, leaves nothing a retry of
-    the delete cannot finish; stop it again afterwards, also when the delete
-    fails, in case a refresh started it meanwhile."""
-    _stop_runtime(node_uri, node, workspace)
-    # Best-effort unpublish through those dataspaces only.
-    unpublish_node_from_dataspaces(node_uri, publishing, workspace_uri=workspace.uri)
-    try:
-        return workspace.kg.delete_node(node_uri)
-    finally:
-        _stop_runtime(node_uri, node, workspace)
+def _stop_runtimes(doomed, workspace: RequestWorkspace) -> None:
+    """Stop the runtime of each node, also after one of them failed; the
+    first failure is raised then."""
+    failure = None
+    for uri, node in doomed:
+        try:
+            _stop_runtime(uri, node, workspace)
+        except Exception as e:
+            failure = failure or e
+    if failure is not None:
+        raise failure
 
 
 def _stop_runtime(node_uri, node, workspace: RequestWorkspace) -> None:

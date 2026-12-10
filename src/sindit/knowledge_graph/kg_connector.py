@@ -1,6 +1,9 @@
 import json
 import os
+from collections import deque
 from io import StringIO
+from typing import NamedTuple
+from uuid import uuid4
 
 import pandas as pd
 from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
@@ -71,6 +74,10 @@ get_class_uri_by_uri_query_file = _query_path("get_class_uri_by_uri.sparql")
 node_has_triples_query_file = _query_path("node_has_triples.sparql")
 get_referrers_query_file = _query_path("get_referrers.sparql")
 get_members_query_file = _query_path("get_members.sparql")
+get_inline_links_query_file = _query_path("get_inline_links.sparql")
+mark_inline_members_query_file = _query_path("mark_inline_members.sparql")
+prune_inline_marks_query_file = _query_path("prune_inline_marks.sparql")
+delete_marked_inline_query_file = _query_path("delete_marked_inline.sparql")
 get_input_mappings_query_file = _query_path("get_input_mappings.sparql")
 list_named_graphs_query_file = _query_path("list_named_graphs.sparql")
 search_unit_query_file = _query_path("find_unit.sparql")
@@ -110,6 +117,145 @@ def _mapped_uris(mapping) -> set[str]:
     if not isinstance(parsed, dict):
         return set()
     return {v.strip() for v in parsed.values() if isinstance(v, str)}
+
+
+def _blank(term: str) -> bool:
+    """A blank node as SPARQL CSV results write it (``_:label``); an IRI
+    always starts with its scheme."""
+    return term.startswith("_:")
+
+
+_RELATIONSHIP_ENDS = {
+    str(GRAPH_MODEL.relationshipSource),
+    str(GRAPH_MODEL.relationshipTarget),
+}
+
+
+def _own_list(node):
+    """The predicate an asset or a property collection lists its own nodes
+    with; None for another node."""
+    if isinstance(node, AbstractAsset):
+        return GRAPH_MODEL.assetProperties
+    if isinstance(node, PropertyCollection):
+        return GRAPH_MODEL.collectionProperties
+    return None
+
+
+def _owner_lists(nodes) -> list[tuple[str, str]]:
+    """(URI, predicate) of each of ``nodes`` that lists its own nodes."""
+    return [
+        (str(node.uri), str(predicate))
+        for node in nodes
+        if (predicate := _own_list(node)) is not None
+    ]
+
+
+class OwnedNodes(NamedTuple):
+    """What a delete of an asset or a collection takes with it
+    (:meth:`SINDITKGConnector.properties_owned_by`): ``properties`` in
+    cleanup order; ``owner_lists`` of the named nodes deleted; how often the
+    update marks (``reach_runs``) and unmarks (``prune_runs``) inline
+    nodes."""
+
+    properties: list
+    owner_lists: list
+    reach_runs: int
+    prune_runs: int
+
+
+class InlineLinks:
+    """The links around the blank (inline) nodes of a workspace graph, read
+    in one result (``get_inline_links.sparql``), so their labels hold. Used to
+    find what a delete of named nodes takes with it (BE-72)."""
+
+    def __init__(self, rows):
+        self.into: dict[str, set[str]] = {}  # blank node -> what refers to it
+        self.out: dict[tuple[str, str], list[str]] = {}  # (subject, predicate)
+        self.ends: dict[str, set[str]] = {}  # relationship -> its ends
+        self.blank_referrers: dict[str, set[str]] = {}  # named node -> blanks
+        for s, p, o, kind in rows:
+            if kind == "mapping":  # the JSON text of an inline AI property
+                for uri in _mapped_uris(o):
+                    self.blank_referrers.setdefault(uri, set()).add(s)
+                continue
+            self.out.setdefault((s, p), []).append(o)  # the rows are distinct
+            if p in _RELATIONSHIP_ENDS:
+                self.ends.setdefault(s, set()).add(o)
+            if _blank(o):
+                self.into.setdefault(o, set()).add(s)
+            elif _blank(s) and p != str(GRAPH_MODEL.dataspaceAssets):
+                self.blank_referrers.setdefault(o, set()).add(s)
+
+    def collection(self, blank: str) -> bool:
+        """Whether the blank node is a property collection."""
+        return str(GRAPH_MODEL.PropertyCollection) in self.out.get(
+            (blank, str(RDF.type)), []
+        )
+
+    def members(self, owner: str, predicate) -> list[str]:
+        """What ``owner`` lists through ``predicate`` (named and blank)."""
+        return self.out.get((owner, str(predicate)), [])
+
+    def blank_members(self, blank: str) -> list[str]:
+        """What an inline property collection lists; nothing for another
+        blank node."""
+        if not self.collection(blank):
+            return []
+        return self.members(blank, GRAPH_MODEL.collectionProperties)
+
+    def gone(self, deleted: set[str], inline: set[str]):
+        """A test whether a referrer goes with the ``deleted`` named nodes
+        and the ``inline`` blank nodes: it is one of them, or a relationship
+        with another end among the named ones."""
+
+        def test(referrer: str, referred: str = None) -> bool:
+            """``referred``: the node it refers to, no end that counts."""
+            ends = self.ends.get(referrer, set()) - {referred}
+            return referrer in deleted or referrer in inline or bool(ends & deleted)
+
+        return test
+
+    def deleted_with(self, owner_lists, deleted: set[str]):
+        """The inline property collections (blank nodes) a delete of the named
+        nodes ``deleted`` takes with it, and the number of runs of
+        ``mark_inline_members.sparql`` and of ``prune_inline_marks.sparql``
+        that find them, as the update does.
+
+        Candidates are the inline collections ``owner_lists`` (pairs of a
+        deleted node and the predicate it lists its own nodes with) list,
+        and those the candidates list, at any depth. A candidate
+        stays if anything else refers to it (any predicate): a node that
+        stays, or another candidate that stays. Cycles among candidates go
+        together."""
+        marked: set[str] = set()
+        level = {
+            o
+            for owner, predicate in owner_lists
+            for o in self.members(owner, predicate)
+            if _blank(o) and self.collection(o)
+        }
+        reach_runs = 0
+        while level:
+            reach_runs += 1
+            marked |= level
+            level = {
+                o
+                for b in level
+                for o in self.blank_members(b)
+                if _blank(o) and self.collection(o)
+            } - marked
+        prune_runs = 0
+        while True:
+            gone = self.gone(deleted, marked)
+            staying = {
+                b
+                for b in marked
+                if not all(gone(referrer) for referrer in self.into.get(b, ()))
+            }
+            if not staying:
+                return marked, reach_runs, prune_runs
+            marked -= staying
+            prune_runs += 1
 
 
 class NodeNotFound(ValueError):
@@ -746,6 +892,35 @@ class SINDITKGConnector:
         # (that raised TypeError before, BE-32).
         return self._update(query)
 
+    def delete_with_owned(self, node: RDFModel, owned: "OwnedNodes") -> bool:
+        """Delete ``node`` and what :meth:`properties_owned_by` found it
+        owns, in one update request: the inline nodes are marked (with a mark
+        of this delete only) while the named nodes that list them are still
+        stored, the named nodes are deleted as by :meth:`delete_node`, then
+        the marked inline nodes. The request is applied as a whole or not at
+        all, and leaves no mark (BE-72)."""
+        uris = [sparql_iri(str(p.uri)) for p in owned.properties]
+        uris.append(sparql_iri(str(node.uri)))
+        operations = []
+        mark = sparql_literal(uuid4().hex)
+        if owned.reach_runs:
+            lists = " ".join(
+                f"({sparql_iri(owner)} {sparql_iri(predicate)})"
+                for owner, predicate in owned.owner_lists
+            )
+            marking = self._query(
+                mark_inline_members_query_file, owner_lists=lists, mark=mark
+            )
+            pruning = self._query(
+                prune_inline_marks_query_file, deleted=", ".join(uris), mark=mark
+            )
+            operations += [marking] * owned.reach_runs
+            operations += [pruning] * owned.prune_runs
+        operations += [self._query(delete_node_query_file, node_uri=u) for u in uris]
+        if owned.reach_runs:
+            operations.append(self._query(delete_marked_inline_query_file, mark=mark))
+        return self._update(" ;\n".join(operations))
+
     def delete_relationship(self, uri: str, class_uris) -> bool:
         """Delete the relationship ``uri`` (its triples and the triples that
         refer to it), if it has one of ``class_uris``. Unlike ``delete_node``
@@ -758,10 +933,10 @@ class SINDITKGConnector:
         return self._update(query)
 
     def referrers(self, uri) -> dict[str, set[str]]:
-        """The nodes of the workspace graph that refer to ``uri`` (inline,
-        blank-node, collections too), apart from itself and the dataspaces
-        that publish it, each with its ends (source and target) if it is a
-        relationship."""
+        """The named nodes of the workspace graph that refer to ``uri``,
+        apart from itself and the dataspaces that publish it, each with its
+        ends (source and target) if it is a relationship. Blank nodes that
+        refer to it are in :meth:`inline_links`."""
         df = self._select(get_referrers_query_file, uri)
         found: dict[str, set[str]] = {}
         for referrer, end in zip(df["referrer"], df["end"]):
@@ -769,6 +944,16 @@ class SINDITKGConnector:
             if end:
                 ends.add(end)
         return found
+
+    def inline_links(self) -> InlineLinks:
+        """The links around the blank (inline) nodes of the workspace graph,
+        in one result."""
+        query = self._query(get_inline_links_query_file)
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        df = pd.read_csv(
+            StringIO(query_result), sep=",", dtype=str, keep_default_na=False
+        )
+        return InlineLinks(zip(df["s"], df["p"], df["o"], df["kind"]))
 
     def _select(self, query_file: str, uri, **terms) -> pd.DataFrame:
         query = self._query(query_file, node_uri=sparql_iri(str(uri)), **terms)
@@ -781,11 +966,8 @@ class SINDITKGConnector:
         """The named nodes an asset (``assetProperties``) or a property
         collection (``collectionProperties``) lists; none for another node.
         Blank nodes and literals are left out."""
-        if isinstance(node, AbstractAsset):
-            predicate = GRAPH_MODEL.assetProperties
-        elif isinstance(node, PropertyCollection):
-            predicate = GRAPH_MODEL.collectionProperties
-        else:
+        predicate = _own_list(node)
+        if predicate is None:
             return []
         df = self._select(
             get_members_query_file, node.uri, predicate=sparql_iri(predicate)
@@ -806,56 +988,94 @@ class SINDITKGConnector:
                 users.setdefault(uri, set()).add(node)
         return users
 
-    def properties_owned_by(self, node: RDFModel) -> list:
-        """The properties deleted with ``node``, an asset or a property
-        collection (BE-72, decision 10): the named properties it lists that
-        no other node refers to (by a link, a relationship or an AI inference
-        property's ``inputMapping``), and so on for the collections among
-        them. A node deleted with them does not count, nor does a
-        relationship to one of them (deleting a node deletes its
-        relationships). Inline (blank-node) collections are not followed and
-        count as references: they stay as they are. A listed node of no
-        known class is left alone.
+    def properties_owned_by(self, node: RDFModel) -> "OwnedNodes":
+        """What a delete of ``node``, an asset or a property collection,
+        takes with it (BE-72, decision 10): the named properties of a known
+        class and the inline (blank-node) property collections its list
+        reaches, through the lists of collections (named or inline) among
+        them, that nothing else refers to (by a link, a relationship or an
+        AI inference property's ``inputMapping``, named or inline). A node
+        that goes with it does not count, nor does a relationship to one of
+        them (deleting a node deletes its relationships), so nodes that only
+        refer to each other go together. Only an asset's and a collection's
+        lists are followed.
 
-        In delete order, each property before the nodes that list it, so a
-        delete that stops part-way leaves the rest listed by a node still
-        stored, for a retry."""
-        deleting = {str(node.uri)}
-        found = []
-        pending = self.members(node)
-        referrers = {}
-        mapping_users = None
-        changed = True
-        while changed:
-            changed = False
-            for uri in list(pending):
-                if uri in deleting:
-                    pending.remove(uri)
+        The properties come in cleanup order, those found later first;
+        :meth:`delete_with_owned` deletes them all in one update."""
+        links = self.inline_links()
+        root = str(node.uri)
+        named: dict[str, RDFModel] = {}  # in the order found
+        inline: set[str] = set()
+        left_alone: set[str] = set()
+        queue = deque([node])
+        while queue:
+            owner = queue.popleft()
+            if isinstance(owner, str):  # an inline collection
+                listed = links.blank_members(owner)
+            else:
+                predicate = _own_list(owner)
+                if predicate is None:
                     continue
-                if uri not in referrers:
-                    if mapping_users is None:
-                        mapping_users = self.input_mapping_users()
-                    referrers[uri] = self.referrers(uri)
-                    for user in mapping_users.get(uri, ()):
-                        if user != uri:
-                            referrers[uri].setdefault(user, set())
-                if any(
-                    referrer not in deleting and not ends & deleting
-                    for referrer, ends in referrers[uri].items()
-                ):
-                    continue  # another node refers to it, for now
-                pending.remove(uri)
+                listed = self.members(owner) + [
+                    o for o in links.members(str(owner.uri), predicate) if _blank(o)
+                ]
+            for uri in listed:
+                if uri == root or uri in named or uri in inline or uri in left_alone:
+                    continue
+                if _blank(uri):
+                    if links.collection(uri):
+                        inline.add(uri)
+                        queue.append(uri)
+                    continue
                 try:
                     prop = self.load_node_by_uri(uri)
                 except (NodeNotFound, UnknownNodeClass):
-                    continue  # nothing, or nothing known: left as it is
-                if not isinstance(prop, AbstractAssetProperty):
+                    left_alone.add(uri)  # nothing, or nothing known
                     continue
-                deleting.add(uri)
-                found.append(prop)
-                pending.extend(self.members(prop))
-                changed = True
-        return list(reversed(found))
+                if not isinstance(prop, AbstractAssetProperty):
+                    left_alone.add(uri)
+                    continue
+                named[uri] = prop
+                queue.append(prop)
+
+        # What refers to each candidate, with a relationship's ends.
+        referrers: dict[str, dict[str, set[str]]] = {}
+        mapping_users = self.input_mapping_users() if named else {}
+        for uri in named:
+            referrers[uri] = self.referrers(uri)
+            for user in mapping_users.get(uri, set()) | links.blank_referrers.get(
+                uri, set()
+            ):
+                if user != uri:
+                    referrers[uri].setdefault(user, set())
+        for blank in inline:
+            referrers[blank] = {
+                r: links.ends.get(r, set()) for r in links.into.get(blank, ())
+            }
+
+        # Drop the candidates something that stays refers to, until none is.
+        while True:
+            deleting = {root, *named}
+            gone = links.gone(deleting, inline)
+            staying = {
+                candidate
+                for candidate in (*named, *inline)
+                if any(
+                    not gone(referrer, candidate)
+                    and not (ends - {candidate}) & deleting
+                    for referrer, ends in referrers[candidate].items()
+                )
+            }
+            if not staying:
+                break
+            named = {u: p for u, p in named.items() if u not in staying}
+            inline -= staying
+
+        lists = _owner_lists([node, *named.values()])
+        found, reach_runs, prune_runs = links.deleted_with(lists, deleting)
+        if found != inline:  # never: the update would delete other nodes
+            raise RuntimeError("The inline collections of the delete disagree")
+        return OwnedNodes(list(reversed(named.values())), lists, reach_runs, prune_runs)
 
     def update_node(
         self,

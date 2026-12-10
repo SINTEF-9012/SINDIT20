@@ -1,0 +1,22 @@
+# Delete the inline (blank-node) nodes marked with this delete's [mark]: their
+# own triples, the mark among them, and the links to them (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+DELETE {
+  GRAPH [graph_uri] {
+    ?s ?p ?o .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    {
+      ?s sindit:pendingInlineDelete [mark] .
+      ?s ?p ?o .
+    }
+    UNION
+    {
+      ?o sindit:pendingInlineDelete [mark] .
+      ?s ?p ?o .
+    }
+  }
+}
