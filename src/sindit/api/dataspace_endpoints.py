@@ -14,6 +14,7 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.api.create_only import Overwrite, node_exists_error
+from sindit.api.paging import Limit
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.common.semantic_knowledge_graph.rdf_model import (
     UnknownNodeClass,
@@ -189,7 +190,7 @@ def get_all_dataspace_node_types(
 def get_all_dataspace_nodes(
     ws: RequestWorkspace = Depends(_load_dataspaces),
     skip: int = 0,
-    limit: int = 10,
+    limit: Limit = 10,
 ) -> List[DataspaceManagement]:
     """
     Get all dataspace nodes.

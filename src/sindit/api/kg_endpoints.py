@@ -11,6 +11,7 @@ from sindit.api.authentication_endpoints import (
 )
 from sindit.api.create_only import Overwrite, node_exists_error
 from sindit.api.errors import api_error
+from sindit.api.paging import Limit
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
@@ -120,7 +121,7 @@ def get_nodes_by_type(
     depth: int = 1,
     workspace: RequestWorkspace = Depends(get_request_workspace),
     skip: int = 0,
-    limit: int = 10,
+    limit: Limit = 10,
 ):
     """
     Get a node from the knowledge graph by its type.
@@ -145,7 +146,7 @@ def get_all_nodes(
     workspace: RequestWorkspace = Depends(get_request_workspace),
     depth: int = 1,
     skip: int = 0,
-    limit: int = 10,
+    limit: Limit = 10,
 ) -> list:
     """
     Get all nodes from the knowledge graph.
@@ -937,7 +938,7 @@ def advanced_search_node(
     operator: SearchOperator = None,
     depth: int = 1,
     skip: int = 0,
-    limit: int = 10,
+    limit: Limit = 10,
     workspace: RequestWorkspace = Depends(get_request_workspace),
     _no_filtering_condition: None = Depends(reject_filtering_condition),
 ):

@@ -9,6 +9,7 @@ from sindit.api.authentication_endpoints import (
     get_current_active_user,
     get_request_workspace,
 )
+from sindit.api.paging import Limit
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
 
@@ -91,7 +92,7 @@ def get_relationship_by_node(
 def get_all_relationships(
     workspace: RequestWorkspace = Depends(get_request_workspace),
     skip: int = 0,
-    limit: int = 10,
+    limit: Limit = 10,
 ) -> list:
     """
     Get all relationships.
