@@ -386,6 +386,7 @@ def update_inference_property_node(
     username: str | None = None,
     *,
     kg_connector: SINDITKGConnector,
+    reload: bool = False,
 ) -> AIInferencePropertyInvoker | None:
     """Create or refresh an ``AIInferencePropertyInvoker`` for the given node.
 
@@ -395,13 +396,15 @@ def update_inference_property_node(
     from it and a new invoker reads and writes through it. The invoker this
     workspace had for the node is detached first, also when no new one can
     be built (BE-39); a property whose deployment has no invoker waits for
-    it.
+    it. With ``reload`` the node is read again under the registry lock
+    (refreshes), so a node listed before an update cannot undo it; one no
+    longer stored loses its invoker.
     """
     require_vault_owner(username)
     unhooked = []
     with _registry_lock:
         result = _update_inference_property_locked(
-            node, replace, username, kg_connector, unhooked
+            node, replace, username, kg_connector, unhooked, reload
         )
     _detach_later(unhooked)
     return result
@@ -413,10 +416,19 @@ def _update_inference_property_locked(
     username: str | None,
     kg_connector: SINDITKGConnector,
     unhooked: list,
+    reload: bool = False,
 ) -> AIInferencePropertyInvoker | None:
     kg = kg_connector
     node_uri = str(node.uri)
     key = registry_key(kg, node_uri)
+    if reload:
+        node = _load_optional(kg, node_uri)
+        if not isinstance(node, AIInferenceProperty):
+            _orphaned_properties.pop(key, None)
+            gone = ai_inference_properties.pop(key, None)
+            if gone is not None:
+                unhooked.append(_unhook(gone))
+            return None
 
     existing = ai_inference_properties.get(key)
     if existing is not None and not replace and existing.connector is not None:
@@ -529,7 +541,11 @@ def initialize_ai_inference(
         str(AIInferenceProperty.CLASS_URI), batch_size, kg_connector
     ):
         update_inference_property_node(
-            node, replace=replace, username=username, kg_connector=kg_connector
+            node,
+            replace=replace,
+            username=username,
+            kg_connector=kg_connector,
+            reload=True,
         )
 
 
