@@ -367,9 +367,9 @@ def test_a_property_an_ai_inference_property_reads_survives(cascade):
 
 
 def test_only_named_members_that_are_known_properties_go(cascade):
-    """A blank-node member goes with the asset, a member of no known class
-    stays as it is, and a literal naming a property is no link to it: the
-    asset is deleted and the property the literal names stays."""
+    """A blank-node member that is no collection and a member of no known
+    class stay as they are, and a literal naming a property is no link to
+    it: the asset is deleted and the property the literal names stays."""
     env = cascade
     _mqtt_properties(env, "alice", OWN, SHARED)
     _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
@@ -385,7 +385,7 @@ def test_only_named_members_that_are_known_properties_go(cascade):
 
     assert not _stored(env, "alice", ASSET)
     assert not _stored(env, "alice", OWN)
-    assert (blank, None, None) not in graph
+    assert (blank, None, None) in graph
     assert (unknown, None, None) in graph
     assert _stored(env, "alice", SHARED)
     assert _running(env, "alice", SHARED) is not None
@@ -561,6 +561,74 @@ def test_inline_collections_referring_to_each_other_go_together(cascade):
     for inline in (first, second):
         assert _triples_of(graph, inline) == set()
     assert not _stored(env, "alice", MEMBER)
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["owned", "referred"])
+def test_a_cycle_through_a_named_collection(cascade, kept):
+    """asset -> inline collection -> named collection -> the inline one and
+    a property: nothing else refers to the cycle, so all of it goes (round 1
+    on !55); with another asset referring to the named collection, all of
+    it stays."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER))
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET, *([COLLECTION] * kept)))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(graph, ASSET, COLLECTION)
+    graph.add((URIRef(COLLECTION), GRAPH_MODEL.collectionProperties, inline))
+
+    _delete(env, "alice", ASSET)
+
+    assert ((inline, None, None) in graph) is kept
+    for uri in (COLLECTION, MEMBER):
+        assert _stored(env, "alice", uri) is kept, uri
+    assert (_running(env, "alice", MEMBER) is not None) is kept
+    assert not list(graph.triples((None, PENDING, None)))
+
+
+def test_a_literal_naming_the_asset_is_no_relationship_end(cascade):
+    """A relationship whose source is a literal with the asset's URI is not
+    deleted with the asset, so it keeps its target, an inline collection of
+    the asset, and the property listed there (round 1 on !55)."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(graph, ASSET, MEMBER)
+    relationship = URIRef(EX + "imported-uses")
+    graph.add((relationship, RDF.type, GRAPH_MODEL.UsesRelationship))
+    graph.add((relationship, GRAPH_MODEL.relationshipSource, Literal(ASSET)))
+    graph.add((relationship, GRAPH_MODEL.relationshipTarget, inline))
+
+    _delete(env, "alice", ASSET)
+
+    assert (relationship, GRAPH_MODEL.relationshipTarget, inline) in graph
+    assert (inline, GRAPH_MODEL.collectionProperties, URIRef(MEMBER)) in graph
+    assert _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is not None
+
+
+def test_an_inline_ai_inference_property_keeps_what_it_reads(cascade):
+    """Another asset's inline AI inference property naming a property in
+    its ``inputMapping`` keeps it (round 1 on !55)."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    own = _inline_collection(graph, ASSET, MEMBER, SHARED)
+    prediction = BNode()
+    graph.add((URIRef(OTHER_ASSET), GRAPH_MODEL.assetProperties, prediction))
+    graph.add((prediction, RDF.type, GRAPH_MODEL.AIInferenceProperty))
+    graph.add((prediction, GRAPH_MODEL.inputMapping, Literal('{"x": "%s"}' % SHARED)))
+
+    _delete(env, "alice", ASSET)
+
+    assert _triples_of(graph, own) == set()
+    assert not _stored(env, "alice", MEMBER)
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
 
 
 def test_unrelated_and_marked_nodes_are_left_alone(cascade):

@@ -12,6 +12,7 @@ WHERE {
     FILTER (!isBlank(?referrer))
     OPTIONAL {
       ?referrer sindit:relationshipSource|sindit:relationshipTarget ?end .
+      FILTER (isIRI(?end))
     }
   }
 }

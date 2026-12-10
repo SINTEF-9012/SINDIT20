@@ -1,6 +1,7 @@
 # The links into the blank nodes of the workspace graph (inline nodes, saved
 # without a URI) by any predicate, the links from blank nodes to named nodes,
-# and the relationship ends of the nodes that refer to a blank node, as
+# the relationship ends (IRIs) of the nodes that refer to a blank node, and
+# the input mappings of inline AI inference properties, as
 # (subject, predicate, object), in one result so that blank nodes can be told
 # apart (BE-72).
 PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
@@ -23,6 +24,12 @@ WHERE {
       FILTER (isBlank(?inline))
       ?s ?p ?o .
       FILTER (?p IN (sindit:relationshipSource, sindit:relationshipTarget))
+      FILTER (isIRI(?o))
+    }
+    UNION
+    {
+      ?s ?p ?o .
+      FILTER (isBlank(?s) && ?p = sindit:inputMapping)
     }
   }
 }
