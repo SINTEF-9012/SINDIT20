@@ -222,8 +222,10 @@ class AIModelInvoker(Connector):
         try:
             with self.observers_lock:
                 attached = self._observers.get(observer.uri) is observer
-            if not attached or getattr(observer, "retired", False):
-                return  # detached or replaced while queued: no model call
+            if not attached or getattr(observer, "retired", False) or self.retired:
+                # Detached or replaced (or this invoker) while queued: no
+                # model call.
+                return
             logger.debug("AIModelInvoker %s: notifying %s", self.uri, observer.uri)
             observer.update_value(self)
         except Exception as exc:
