@@ -162,7 +162,7 @@ Observer pattern implementation for data source integration:
 - `load_nodes_by_class()` - Paginated loading by type
 - `save_node()` - Create/update nodes
 - `delete_node()` - Remove nodes
-- `update_node()` - PATCH: replaces the values of the given keys as stored when the update runs; a nested node with a uri is only linked (its own triples are left alone); writes nothing if the node no longer has the class it was looked up with (BE-35, BE-36)
+- `update_node()` - PATCH: replaces the values of the given keys as stored when the update runs; a nested node with a uri is only linked (its own triples are left alone); a node with several classes is updated as the class loading uses (`mapped_class_uri`: a mapped one, the most specific); writes nothing if the node no longer has that class (BE-35, BE-36, B6.4)
 - `update_node_values()`, `add_node_values()`, `remove_node_values()`, `set_node_flag()`, `set_connection_status()` - Background writers (property values, AI results, connection/deployment/dataspace status) and publish/unpublish (members of a dataspace's published list) write only their own values in one update, never a whole node they loaded, so edits made meanwhile are kept (BE-23). A property value is written only while the data type it was converted with is stored
 - `find_node_by_attribute()` - Advanced search
 - `get_relationships_by_node()` - Load relationships

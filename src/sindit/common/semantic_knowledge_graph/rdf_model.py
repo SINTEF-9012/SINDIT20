@@ -149,7 +149,14 @@ def mapped_class_uri(g: Graph, ind, uri_class_mapping: dict):
     extends the models of all the others, else the first stored. None if no
     class is mapped. The list queries list a node with a mapped class, so it
     loads whatever the order of its classes (BE-60)."""
-    candidates = [c for c in g.objects(ind, RDF.type) if c in uri_class_mapping]
+    return most_specific_mapped_class(g.objects(ind, RDF.type), uri_class_mapping)
+
+
+def most_specific_mapped_class(classes, uri_class_mapping: dict):
+    """Of the class URIs ``classes`` (in stored order), the one
+    :func:`mapped_class_uri` chooses: also for ``update_node`` (B6.4)."""
+    classes = [c if isinstance(c, URIRef) else URIRef(str(c)) for c in classes]
+    candidates = [c for c in classes if c in uri_class_mapping]
     for c in candidates:
         if all(
             issubclass(uri_class_mapping[c], uri_class_mapping[d]) for d in candidates
