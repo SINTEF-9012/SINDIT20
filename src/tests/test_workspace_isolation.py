@@ -3197,9 +3197,9 @@ def test_a_cancelled_writer_keeps_the_lock_until_its_route_has_ended():
     assert order == ["first ended", "second"]
 
 
-# Node updates refresh running observers (B3.3, BE-18): ``POST /kg/node``
-# rebuilds the runtime of a connection, property or AI node whose settings it
-# changes, in the caller's workspace.
+# Node updates refresh running observers (B3.3, BE-18; AI nodes B6.6):
+# ``POST /kg/node`` rebuilds the runtime of a connection, property or AI node
+# whose settings it changes, in the caller's workspace.
 
 NEW_TOPIC = "factory/line-2/temperature"
 
@@ -3301,16 +3301,122 @@ def test_clearing_the_connection_with_a_node_update_detaches_the_property(stream
     assert PROPERTY not in api.connector._observers
 
 
-def test_a_node_update_of_an_ai_deployment_keeps_its_invoker(ai):
-    """AI deployments and inference properties are not rebuilt by a node
-    update in this step (B3.3): the invoker stays."""
+MOVED_ENDPOINT = "http://moved.invalid/predict"
+OTHER_DEPLOYMENT = EX + "other-deployment"
+
+
+def _ai_runtimes(api, user):
+    """The deployment invoker and the inference property invoker of
+    ``user``'s workspace."""
+    return (
+        api.setup_ai.ai_model_invokers[_key(api, user, DEPLOYMENT)],
+        api.setup_ai.ai_inference_properties[_key(api, user, PREDICTION)],
+    )
+
+
+def test_changing_the_endpoint_with_a_node_update_replaces_the_ai_invoker(ai):
+    """B6.6: Alice moves her deployment to another endpoint in the edit
+    panel; an invoker for it replaces the running one and her inference
+    property is attached to it. Bob's deployment with the same URI keeps
+    its invoker and property."""
+    api = ai
+    for user in USERS:
+        assert _post_prediction(api, user).status_code == 200
+    old, old_prop = _ai_runtimes(api, "alice")
+    bob, bob_prop = _ai_runtimes(api, "bob")
+
+    _update(api, "alice", {"uri": DEPLOYMENT, "endpointUrl": MOVED_ENDPOINT})
+
+    new, prop = _ai_runtimes(api, "alice")
+    assert new is not old and old.retired
+    assert str(new.deployment_node.endpointUrl) == MOVED_ENDPOINT
+    assert new.kg_connector.get_graph_uri() == api.workspaces["alice"]
+    assert prop is not old_prop and old_prop.retired
+    assert prop.connector is new and new._observers[PREDICTION] is prop
+    assert _ai_runtimes(api, "bob") == (bob, bob_prop)
+    assert not bob.retired and bob_prop.connector is bob
+
+
+def test_clearing_the_endpoint_with_a_node_update_stops_the_ai_invoker(ai):
+    """Without an endpoint the deployment has no invoker and is inactive;
+    its property waits and is attached when an endpoint is set again."""
     api = ai
     assert _post_prediction(api, "alice").status_code == 200
-    invoker = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    old, _ = _ai_runtimes(api, "alice")
 
-    _update(api, "alice", {"uri": DEPLOYMENT, "endpointUrl": "http://moved.invalid"})
+    _update(api, "alice", {"uri": DEPLOYMENT, "endpointUrl": None})
 
-    assert api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)] is invoker
+    assert _key(api, "alice", DEPLOYMENT) not in api.setup_ai.ai_model_invokers
+    assert _key(api, "alice", PREDICTION) not in api.setup_ai.ai_inference_properties
+    assert old.retired
+    assert _node(api, "alice", DEPLOYMENT).isActive is False
+
+    _update(api, "alice", {"uri": DEPLOYMENT, "endpointUrl": MOVED_ENDPOINT})
+
+    new, prop = _ai_runtimes(api, "alice")
+    assert prop.connector is new
+
+
+@pytest.mark.parametrize(
+    "change, interval",
+    [
+        ({"updateInterval": 5}, 5),
+        ({"inputMapping": {"temperature": EX + "temperature"}}, 60),
+        ({"isEnabled": False}, 60),
+    ],
+)
+def test_changing_an_inference_setting_with_a_node_update_rebuilds_its_invoker(
+    ai, change, interval
+):
+    """B6.6: a new input mapping, interval or the like replaces the
+    property's invoker on the same deployment invoker; the deployment's
+    invoker keeps running."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    deployment, old = _ai_runtimes(api, "alice")
+
+    _update(api, "alice", {"uri": PREDICTION, **change})
+
+    assert _ai_runtimes(api, "alice")[0] is deployment and not deployment.retired
+    prop = _ai_runtimes(api, "alice")[1]
+    assert prop is not old and old.retired and old.connector is None
+    assert prop.connector is deployment and deployment._observers[PREDICTION] is prop
+    assert prop.update_interval == interval
+
+
+def test_changing_the_deployment_of_a_property_with_a_node_update_moves_it(ai):
+    api = ai
+    _in_graph(api, "alice").save_node(
+        AIModelDeployment(uri=OTHER_DEPLOYMENT, endpointUrl=MOVED_ENDPOINT)
+    )
+    assert _post_prediction(api, "alice").status_code == 200
+    deployment, old = _ai_runtimes(api, "alice")
+
+    _update(
+        api,
+        "alice",
+        {"uri": PREDICTION, "inferenceDeployment": {"uri": OTHER_DEPLOYMENT}},
+    )
+
+    other = api.setup_ai.ai_model_invokers[_key(api, "alice", OTHER_DEPLOYMENT)]
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    assert prop.connector is other and other._observers[PREDICTION] is prop
+    assert PREDICTION not in deployment._observers and old.retired
+
+
+def test_a_descriptive_node_update_keeps_the_ai_invokers(ai):
+    """Only labels and descriptions change: no invoker is rebuilt."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    before = _ai_runtimes(api, "alice")
+
+    _update(
+        api, "alice", {"uri": DEPLOYMENT, "label": "m", "deploymentDescription": "d"}
+    )
+    _update(api, "alice", {"uri": PREDICTION, "label": "p", "propertyDescription": "d"})
+
+    assert _ai_runtimes(api, "alice") == before
+    assert not any(runtime.retired for runtime in before)
 
 
 def test_an_unchanged_setting_sent_with_a_description_restarts_nothing(streaming):

@@ -767,6 +767,45 @@ def test_an_update_to_a_refused_destination_changes_nothing(harness, policy, bod
     assert str(kg.load_node_by_uri(uri).host) == "public.test"
 
 
+@pytest.mark.parametrize(
+    "url", ["http://metadata.test/latest", "http://internal.test:8080/predict"]
+)
+def test_a_deployment_update_to_a_refused_endpoint_changes_nothing(
+    harness, policy, monkeypatch, url
+):
+    """B6.6: ``POST /kg/node`` rebuilds an AI deployment's invoker; a new
+    ``endpointUrl`` the policy refuses answers 422 before anything is saved
+    or rebuilt."""
+    rebuilt = []
+    monkeypatch.setattr(
+        sys.modules["sindit.api.kg_endpoints"],
+        "update_deployment_invoker",
+        lambda node, **kw: rebuilt.append(str(node.endpointUrl)),
+    )
+    uri = EX + "patched-deployment"
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
+    kg.save_node(AIModelDeployment(uri=uri, endpointUrl="http://public.test/predict"))
+
+    response = harness.client.post(
+        "/kg/node",
+        json={"uri": uri, "endpointUrl": url},
+        headers=_auth(harness, "alice"),
+    )
+
+    assert response.status_code == 422, response.text
+    assert str(kg.load_node_by_uri(uri).endpointUrl) == "http://public.test/predict"
+    assert rebuilt == []
+
+    response = harness.client.post(
+        "/kg/node",
+        json={"uri": uri, "endpointUrl": "http://public.test/v2"},
+        headers=_auth(harness, "alice"),
+    )
+
+    assert response.status_code == 200, response.text
+    assert rebuilt == ["http://public.test/v2"]
+
+
 def test_an_mqtt_or_postgresql_host_given_as_url_is_not_saved(harness, policy):
     for kind in ("mqtt", "postgresql"):
         response = harness.client.post(
