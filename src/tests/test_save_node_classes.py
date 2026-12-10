@@ -22,6 +22,7 @@ from sindit.knowledge_graph.graph_model import (
     TimeseriesProperty,
 )
 from sindit.knowledge_graph.kg_connector import NodeExists
+from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.relationship_model import ConnectedToRelationship
 from tests.test_update_node_classes import (
     GENERAL,
@@ -114,21 +115,58 @@ def test_a_node_of_unmapped_classes_only_is_of_another_class():
     _assert_unchanged(graph, [UNMAPPED])
 
 
-@pytest.mark.parametrize(
-    "classes", [[UNMAPPED, "rel"], ["rel", UNMAPPED]], ids=["one", "other"]
-)
-def test_a_relationship_is_checked_with_its_own_mapping(classes):
-    """``POST /kg/relationship`` saves with overwrite: a relationship's
-    class is chosen from the relationship mapping too."""
-    rel = ConnectedToRelationship.CLASS_URI
-    classes = [rel if c == "rel" else c for c in classes]
+# unmapped, and sorts before every mapped class IRI, so the smallest IRI is
+# never the right answer by chance
+EARLY_UNMAPPED = URIRef("urn:aaa:Unmapped")
+
+
+@pytest.mark.parametrize("model", [ConnectedToRelationship, DataspaceManagement])
+@pytest.mark.parametrize("unmapped_first", [True, False], ids=["one", "other"])
+def test_relationships_and_dataspaces_are_checked_with_their_mapping(
+    model, unmapped_first
+):
+    """``POST /kg/relationship`` and ``POST /dataspace/management`` save
+    through the same checks: their class is chosen from their mapping."""
+    classes = [EARLY_UNMAPPED, model.CLASS_URI]
+    if not unmapped_first:
+        classes.reverse()
     _, graph, kg = _kg(classes)
 
-    assert kg.save_node(
-        ConnectedToRelationship(uri=NODE, label="replaced"), overwrite=True
-    )
+    with pytest.raises(NodeExists) as taken:
+        kg.check_new(_body(model))
+    assert taken.value.replaceable is True
+    assert kg.save_node(_body(model), overwrite=True)
 
-    _assert_replaced(graph, ConnectedToRelationship)
+    _assert_replaced(graph, model)
+
+
+@pytest.mark.parametrize(
+    "classes",
+    [
+        [SPECIFIC, ConnectedToRelationship.CLASS_URI],
+        [ConnectedToRelationship.CLASS_URI, SPECIFIC],
+        [SPECIFIC, DataspaceManagement.CLASS_URI],
+    ],
+    ids=["property_first", "relationship_first", "dataspace"],
+)
+@pytest.mark.parametrize(
+    "model", [StreamingProperty, ConnectedToRelationship, DataspaceManagement]
+)
+def test_a_node_of_classes_of_several_mappings_is_never_replaced(classes, model):
+    """Round 1: such a URI loads as a property through the node routes and
+    as a relationship (or dataspace) through its own, so replacing it as
+    either would erase the other without its cleanup."""
+    _, graph, kg = _kg(classes)
+    assert type(kg.load_node_by_uri(str(NODE))) is StreamingProperty
+
+    with pytest.raises(NodeExists) as create_only:
+        kg.check_new(_body(model))
+    with pytest.raises(NodeExists) as refused:
+        kg.save_node(_body(model), overwrite=True)
+
+    assert create_only.value.replaceable is False
+    assert refused.value.replaceable is False
+    _assert_unchanged(graph, classes)
 
 
 def test_a_node_without_a_class_is_replaceable():
@@ -142,9 +180,12 @@ def test_a_node_without_a_class_is_replaceable():
     _assert_replaced(graph, StreamingProperty)
 
 
-def test_the_stored_class_is_the_one_loading_uses():
+def test_the_class_compared_is_the_one_loading_uses():
     for classes in [[GENERAL, SPECIFIC], [SPECIFIC, GENERAL], [OTHER, SPECIFIC]]:
         _, _, kg = _kg(classes)
-        assert kg._stored_class(str(NODE)) == str(SPECIFIC)
+        assert kg._replaceable_as(str(NODE), SPECIFIC)
+        (not_chosen,) = set(classes) - {SPECIFIC}
+        assert not kg._replaceable_as(str(NODE), not_chosen)
     _, _, kg = _kg([URIRef("urn:example:b"), URIRef("urn:example:a")])
-    assert kg._stored_class(str(NODE)) == "urn:example:a"
+    assert kg._replaceable_as(str(NODE), "urn:example:a")
+    assert not kg._replaceable_as(str(NODE), "urn:example:b")

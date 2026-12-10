@@ -1464,24 +1464,33 @@ class SINDITKGConnector:
                 raise Exception(f"Node {s} has no class")
         return subjects
 
-    def _stored_class(self, uri) -> str | None:
-        """The class ``uri`` is stored as, for the class checks of a save
-        (``save_node(overwrite=True)``, ``NodeExists.replaceable``): of
-        several, the one loading uses (``most_specific_mapped_class``, over
-        every mapping a save writes: nodes, relationships, dataspaces),
-        whatever order the store returns them in (B6.10); of classes none of
-        which is mapped, the smallest IRI. None for a node without a
-        class."""
+    def _replaceable_as(self, uri, class_uri) -> bool:
+        """Whether a save may replace ``uri`` with a node of ``class_uri``
+        (``save_node(overwrite=True)``, ``NodeExists.replaceable``): true for
+        a URI without a stored class, or when the class it is stored as is
+        ``class_uri``. Of several stored classes, that is the one loading
+        uses (``most_specific_mapped_class``) in the one mapping (nodes,
+        relationships or dataspaces) its mapped classes belong to, whatever
+        order the store returns them in (B6.10); of classes none of which is
+        mapped, the smallest IRI. A URI with mapped classes of more than one
+        mapping is loaded as a different node by each, so no save replaces
+        it."""
         classes = self.stored_classes(uri)
         if not classes:
-            return None
-        known = {
-            **NodeURIClassMapping,
-            **RelationshipURIClassMapping,
-            **DataspaceURIClassMapping,
-        }
-        class_uri = most_specific_mapped_class(classes, known)
-        return str(class_uri) if class_uri is not None else min(classes)
+            return True
+        mappings = [
+            m
+            for m in (
+                NodeURIClassMapping,
+                RelationshipURIClassMapping,
+                DataspaceURIClassMapping,
+            )
+            if any(URIRef(c) in m for c in classes)
+        ]
+        if len(mappings) > 1:
+            return False
+        stored = most_specific_mapped_class(classes, mappings[0]) if mappings else None
+        return str(stored if stored is not None else min(classes)) == str(class_uri)
 
     def stored_classes(self, uri) -> set[str]:
         """The classes (``rdf:type``) stored for ``uri`` in the graph."""
@@ -1532,8 +1541,7 @@ class SINDITKGConnector:
         taken = sorted(s for s in self._subjects(g) if self._has_triples(s))
         if taken:
             replaceable = all(
-                self._stored_class(s) in (None, str(g.value(s, RDF.type)))
-                for s in taken
+                self._replaceable_as(s, g.value(s, RDF.type)) for s in taken
             )
             raise NodeExists((str(s) for s in taken), replaceable=replaceable)
 
@@ -1566,9 +1574,7 @@ class SINDITKGConnector:
             # Check the type of the subjects in the exising graph,
             # if different return error
             for s in subjects:
-                node_class_uri = g.value(s, RDF.type)
-                class_uri = self._stored_class(s)
-                if class_uri is not None and class_uri != str(node_class_uri):
+                if not self._replaceable_as(s, g.value(s, RDF.type)):
                     # Not replaced: 409 on the create routes (BE-32), as
                     # without overwrite (X-01).
                     raise NodeExists([str(s)], replaceable=False)
