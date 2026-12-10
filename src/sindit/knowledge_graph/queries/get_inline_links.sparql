@@ -1,12 +1,12 @@
 # The links into the blank nodes of the workspace graph (inline nodes, saved
 # without a URI) by any predicate, the links from blank nodes to named nodes,
 # the relationship ends (IRIs) of the nodes that refer to a blank node, and
-# the input mappings of inline AI inference properties, as
-# (subject, predicate, object), in one result so that blank nodes can be told
+# the input mappings (JSON texts, ?kind "mapping") of inline AI inference
+# properties, as (subject, predicate, object), in one result so that blank nodes can be told
 # apart (BE-72).
 PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
 
-SELECT DISTINCT ?s ?p ?o
+SELECT DISTINCT ?s ?p ?o ?kind
 WHERE {
   GRAPH [graph_uri] {
     {
@@ -29,7 +29,8 @@ WHERE {
     UNION
     {
       ?s ?p ?o .
-      FILTER (isBlank(?s) && ?p = sindit:inputMapping)
+      FILTER (isBlank(?s) && ?p = sindit:inputMapping && isLiteral(?o))
+      BIND ("mapping" AS ?kind)
     }
   }
 }

@@ -631,6 +631,27 @@ def test_an_inline_ai_inference_property_keeps_what_it_reads(cascade):
     assert _running(env, "alice", SHARED) is not None
 
 
+def test_an_input_mapping_link_to_an_inline_collection_keeps_it(cascade):
+    """An ``inputMapping`` triple whose object is a node, not a JSON text
+    (imported), is a link like any other: the inline collection it points
+    to stays with its property (round 2 on !55)."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    shared = _inline_collection(graph, ASSET, MEMBER)
+    for referrer in (URIRef(EX + "imported"), BNode()):
+        graph.add((referrer, RDFS.label, Literal("imported")))
+        graph.add((referrer, GRAPH_MODEL.inputMapping, shared))
+    before = set(graph.triples((shared, None, None)))
+
+    _delete(env, "alice", ASSET)
+
+    assert set(graph.triples((shared, None, None))) == before
+    assert _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is not None
+
+
 def test_unrelated_and_marked_nodes_are_left_alone(cascade):
     """An orphaned inline collection, and nodes (named or blank) that carry
     the mark predicate already, keep all their triples (round 5 and 6 on

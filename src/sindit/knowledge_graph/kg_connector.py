@@ -1,5 +1,6 @@
 import json
 import os
+from collections import deque
 from io import StringIO
 from typing import NamedTuple
 from uuid import uuid4
@@ -172,8 +173,8 @@ class InlineLinks:
         self.out: dict[tuple[str, str], list[str]] = {}  # (subject, predicate)
         self.ends: dict[str, set[str]] = {}  # relationship -> its ends
         self.blank_referrers: dict[str, set[str]] = {}  # named node -> blanks
-        for s, p, o in rows:
-            if p == str(GRAPH_MODEL.inputMapping):  # of an inline AI property
+        for s, p, o, kind in rows:
+            if kind == "mapping":  # the JSON text of an inline AI property
                 for uri in _mapped_uris(o):
                     self.blank_referrers.setdefault(uri, set()).add(s)
                 continue
@@ -952,7 +953,7 @@ class SINDITKGConnector:
         df = pd.read_csv(
             StringIO(query_result), sep=",", dtype=str, keep_default_na=False
         )
-        return InlineLinks(zip(df["s"], df["p"], df["o"]))
+        return InlineLinks(zip(df["s"], df["p"], df["o"], df["kind"]))
 
     def _select(self, query_file: str, uri, **terms) -> pd.DataFrame:
         query = self._query(query_file, node_uri=sparql_iri(str(uri)), **terms)
@@ -1006,9 +1007,9 @@ class SINDITKGConnector:
         named: dict[str, RDFModel] = {}  # in the order found
         inline: set[str] = set()
         left_alone: set[str] = set()
-        queue = [node]
+        queue = deque([node])
         while queue:
-            owner = queue.pop(0)
+            owner = queue.popleft()
             if isinstance(owner, str):  # an inline collection
                 listed = links.blank_members(owner)
             else:
