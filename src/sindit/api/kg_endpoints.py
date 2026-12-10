@@ -229,7 +229,9 @@ def _stop_runtimes(doomed, workspace: RequestWorkspace) -> None:
 
 def _stop_runtime(node_uri, node, workspace: RequestWorkspace) -> None:
     """Only the runtimes of the caller's workspace (BE-12); AI invokers stop
-    with their node (BE-39)."""
+    with their node (BE-39). A rebuild still owed by ``POST /kg/node`` is
+    dropped."""
+    _unrefreshed.discard(registry_key(workspace.kg, node_uri))
     if isinstance(node, Connection):
         remove_connection_node(node, kg_connector=workspace.kg)
     elif isinstance(node, AIInferenceProperty):

@@ -3439,6 +3439,21 @@ def test_a_retried_node_update_repairs_a_failed_rebuild(ai, monkeypatch):
     assert _ai_runtimes(api, "alice")[0] is new
 
 
+def test_a_deleted_node_owes_no_rebuild(ai, monkeypatch):
+    """A rebuild that failed is dropped when the node is deleted, so a node
+    created again under the URI is not rebuilt by an unchanged update."""
+    api = ai
+    key = _key(api, "alice", DEPLOYMENT)
+    monkeypatch.setattr(api.kg_endpoints, "_unrefreshed", {key})
+
+    response = api.client.delete(
+        "/kg/node", params={"node_uri": DEPLOYMENT}, headers=_auth(api, "alice")
+    )
+
+    assert response.status_code == 200, response.text
+    assert key not in api.kg_endpoints._unrefreshed
+
+
 def test_a_refresh_listed_before_a_node_update_keeps_its_deployment(ai, monkeypatch):
     """``/ai_inference/refresh`` listed the property before a node update
     moved it to another deployment; the refresh reads it again and leaves
