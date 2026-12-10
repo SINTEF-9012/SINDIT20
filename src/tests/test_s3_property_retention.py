@@ -37,7 +37,6 @@ from rdflib import Dataset
 
 import sindit.connectors.connector_s3 as connector_s3
 import sindit.connectors.property_s3 as property_s3
-import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.knowledge_graph.graph_model import S3ObjectProperty
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
@@ -172,8 +171,6 @@ def api(tmp_path_factory):
         saved_attrs[name] = getattr(package, child, missing)
 
     with pytest.MonkeyPatch.context() as mp:
-        # Query files are read relative to the package directory.
-        mp.chdir(Path(kg_connector_module.__file__).parents[1])
         mp.setenv("USE_KEYCLOAK", "False")
         mp.setenv("USE_HASHICORP_VAULT", "False")
         mp.setenv("SECRET_KEY", secrets.token_hex(32))

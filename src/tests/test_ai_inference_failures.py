@@ -19,14 +19,12 @@ tested over HTTP in test_workspace_isolation.py.
 import logging
 import threading
 import types
-from pathlib import Path
 
 import pytest
 import requests
 from rdflib import Dataset, Literal
 
 import sindit.ai_inference.ai_model_invoker as ai_model_invoker_module
-import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.ai_inference.ai_inference_property_invoker import (
     DEFAULT_UPDATE_INTERVAL,
     AIInferencePropertyInvoker,
@@ -45,12 +43,6 @@ DEPLOYMENT = EX + "deployment"
 PREDICTION = EX + "prediction"
 OTHER = EX + "other-prediction"
 ENDPOINT = "http://model.invalid/predict"
-
-
-@pytest.fixture(autouse=True)
-def query_files(monkeypatch):
-    """The query templates are read relative to the package directory."""
-    monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
 
 
 class InMemoryKGService:

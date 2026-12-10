@@ -101,7 +101,7 @@ sindit/
 ├── keycloak/                        # Keycloak configuration
 ├── docker-compose.yaml
 ├── Dockerfile
-├── pyproject.toml                   # Poetry configuration
+├── pyproject.toml                   # Project and dependency configuration (uv)
 └── .gitlab-ci.yml                   # CI/CD pipeline
 ```
 
@@ -207,16 +207,17 @@ All endpoints require OAuth2 authentication token.
 
 ### Running Locally
 ```bash
-# Install dependencies
-poetry install
+# Install the locked dependencies
+uv sync --locked --extra test
 
 # Start GraphDB (from GraphDB/ directory)
 bash graphdb_install.sh
 bash graphdb_preload.sh
 bash graphdb_start.sh
 
-# Run API server
-poetry run python src/sindit/run_sindit.py
+# Run API server (from the repository root; any working directory works:
+# query templates and config.cfg are found from the package folder)
+uv run --no-sync python src/sindit/run_sindit.py
 ```
 
 ### Running with Docker
@@ -227,11 +228,11 @@ docker-compose up --build
 ### Running Tests
 ```bash
 # All tests (excluding slow and gitlab_exempt)
-poetry run pytest -m "not slow and not gitlab_exempt"
+uv run --extra test pytest -m "not slow and not gitlab_exempt"
 
 # With coverage
-poetry run coverage run -m pytest -m "not slow and not gitlab_exempt"
-poetry run coverage report
+uv run --extra test coverage run -m pytest -m "not slow and not gitlab_exempt"
+uv run --extra test coverage report
 ```
 
 ### Test Markers

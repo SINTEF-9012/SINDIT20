@@ -38,12 +38,6 @@ GRAPH = "http://sindit.sintef.no/2.0#alice/default"
 PROPERTY = "http://example.org/test#prediction"
 
 
-@pytest.fixture(autouse=True)
-def query_files(monkeypatch):
-    """The query templates are read relative to the package directory."""
-    monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
-
-
 class InMemoryKGService:
     """Stands in for GraphDB (as in test_background_writes.py)."""
 

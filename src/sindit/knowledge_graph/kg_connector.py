@@ -1,4 +1,5 @@
 import json
+import os
 from io import StringIO
 
 import pandas as pd
@@ -42,48 +43,46 @@ from rdflib import RDF, XSD, BNode, Graph, Literal, URIRef
 
 # from initialize_connectors import update_connection_node, update_propery_node
 
+# The query templates ship in the package: found from the package folder, not
+# the working directory, so the backend starts from any directory.
+QUERY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "queries")
 
-load_node_query_file = "knowledge_graph/queries/load_node.sparql"
-load_nodes_query_file = "knowledge_graph/queries/load_nodes.sparql"
-delete_node_query_file = "knowledge_graph/queries/delete_node.sparql"
-delete_nodes_query_file = "knowledge_graph/queries/delete_nodes.sparql"
-insert_data_query_file = "knowledge_graph/queries/insert_data.sparql"
-insert_delete_query_file = "knowledge_graph/queries/insert_delete.sparql"
-insert_delete_data_query_file = "knowledge_graph/queries/insert_delete_data.sparql"
-delete_node_values_query_file = "knowledge_graph/queries/delete_node_values.sparql"
-delete_relationship_query_file = "knowledge_graph/queries/delete_relationship.sparql"
-update_if_matches_query_file = "knowledge_graph/queries/update_if_matches.sparql"
-change_node_values_query_file = "knowledge_graph/queries/change_node_values.sparql"
-set_connection_status_query_file = (
-    "knowledge_graph/queries/set_connection_status.sparql"
-)
-get_uris_by_class_uri_query_file = (
-    "knowledge_graph/queries/get_uris_by_class_uri.sparql"
-)
-get_uris_by_classes_query_file = "knowledge_graph/queries/get_uris_by_classes.sparql"
-get_uris_by_classes_after_query_file = (
-    "knowledge_graph/queries/get_uris_by_classes_after.sparql"
-)
-get_class_uri_by_uri_query_file = "knowledge_graph/queries/get_class_uri_by_uri.sparql"
-node_has_triples_query_file = "knowledge_graph/queries/node_has_triples.sparql"
-get_referrers_query_file = "knowledge_graph/queries/get_referrers.sparql"
-get_members_query_file = "knowledge_graph/queries/get_members.sparql"
-get_input_mappings_query_file = "knowledge_graph/queries/get_input_mappings.sparql"
-list_named_graphs_query_file = "knowledge_graph/queries/list_named_graphs.sparql"
-search_unit_query_file = "knowledge_graph/queries/find_unit.sparql"
-get_all_units_query_file = "knowledge_graph/queries/get_all_units.sparql"
-search_unit_by_uri_query_file = "knowledge_graph/queries/find_unit_by_uri.sparql"
-get_all_relationship_types_query_file = (
-    "knowledge_graph/queries/get_all_relationship_types.sparql"
-)
 
-get_relationships_by_node_query_file = (
-    "knowledge_graph/queries/get_relationships_by_node.sparql"
-)
+def _query_path(name: str) -> str:
+    return os.path.join(QUERY_DIR, name)
 
-get_node_types_query_file = "knowledge_graph/queries/get_node_types.sparql"
 
-advanced_search_query_file = "knowledge_graph/queries/advanced_search_node.sparql"
+load_node_query_file = _query_path("load_node.sparql")
+load_nodes_query_file = _query_path("load_nodes.sparql")
+delete_node_query_file = _query_path("delete_node.sparql")
+delete_nodes_query_file = _query_path("delete_nodes.sparql")
+insert_data_query_file = _query_path("insert_data.sparql")
+insert_delete_query_file = _query_path("insert_delete.sparql")
+insert_delete_data_query_file = _query_path("insert_delete_data.sparql")
+delete_node_values_query_file = _query_path("delete_node_values.sparql")
+delete_relationship_query_file = _query_path("delete_relationship.sparql")
+update_if_matches_query_file = _query_path("update_if_matches.sparql")
+change_node_values_query_file = _query_path("change_node_values.sparql")
+set_connection_status_query_file = _query_path("set_connection_status.sparql")
+get_uris_by_class_uri_query_file = _query_path("get_uris_by_class_uri.sparql")
+get_uris_by_classes_query_file = _query_path("get_uris_by_classes.sparql")
+get_uris_by_classes_after_query_file = _query_path("get_uris_by_classes_after.sparql")
+get_class_uri_by_uri_query_file = _query_path("get_class_uri_by_uri.sparql")
+node_has_triples_query_file = _query_path("node_has_triples.sparql")
+get_referrers_query_file = _query_path("get_referrers.sparql")
+get_members_query_file = _query_path("get_members.sparql")
+get_input_mappings_query_file = _query_path("get_input_mappings.sparql")
+list_named_graphs_query_file = _query_path("list_named_graphs.sparql")
+search_unit_query_file = _query_path("find_unit.sparql")
+get_all_units_query_file = _query_path("get_all_units.sparql")
+search_unit_by_uri_query_file = _query_path("find_unit_by_uri.sparql")
+get_all_relationship_types_query_file = _query_path("get_all_relationship_types.sparql")
+
+get_relationships_by_node_query_file = _query_path("get_relationships_by_node.sparql")
+
+get_node_types_query_file = _query_path("get_node_types.sparql")
+
+advanced_search_query_file = _query_path("advanced_search_node.sparql")
 
 SAMM_EXTENDS = "urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#extends"
 

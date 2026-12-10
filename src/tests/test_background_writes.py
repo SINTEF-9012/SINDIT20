@@ -19,9 +19,7 @@ writer's read and its update.
 """
 
 import types
-from pathlib import Path
 
-import pytest
 from rdflib import RDF, RDFS, XSD, BNode, Dataset, URIRef
 
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
@@ -33,7 +31,6 @@ from sindit.knowledge_graph.graph_model import (
     AbstractAsset,
     StreamingProperty,
 )
-import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 
 EX = "http://example.org/test#"
@@ -41,12 +38,6 @@ GRAPH = "http://sindit.sintef.no/2.0#alice/default"
 PROPERTY = EX + "temperature"
 ASSET = EX + "machine"
 DATASPACE = EX + "dataspace"
-
-
-@pytest.fixture(autouse=True)
-def query_files(monkeypatch):
-    """The query templates are read relative to the package directory."""
-    monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
 
 
 class InMemoryKGService:
