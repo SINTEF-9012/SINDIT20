@@ -631,7 +631,8 @@ def test_an_inline_ai_inference_property_keeps_what_it_reads(cascade):
     assert _running(env, "alice", SHARED) is not None
 
 
-def test_an_input_mapping_link_to_an_inline_collection_keeps_it(cascade):
+@pytest.mark.parametrize("named", [True, False], ids=["named", "blank"])
+def test_an_input_mapping_link_to_an_inline_collection_keeps_it(cascade, named):
     """An ``inputMapping`` triple whose object is a node, not a JSON text
     (imported), is a link like any other: the inline collection it points
     to stays with its property (round 2 on !55)."""
@@ -640,9 +641,9 @@ def test_an_input_mapping_link_to_an_inline_collection_keeps_it(cascade):
     _post(env, "alice", "/kg/asset", _asset(ASSET))
     graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
     shared = _inline_collection(graph, ASSET, MEMBER)
-    for referrer in (URIRef(EX + "imported"), BNode()):
-        graph.add((referrer, RDFS.label, Literal("imported")))
-        graph.add((referrer, GRAPH_MODEL.inputMapping, shared))
+    referrer = URIRef(EX + "imported") if named else BNode()
+    graph.add((referrer, RDFS.label, Literal("imported")))
+    graph.add((referrer, GRAPH_MODEL.inputMapping, shared))
     before = set(graph.triples((shared, None, None)))
 
     _delete(env, "alice", ASSET)
