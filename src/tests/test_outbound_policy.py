@@ -861,6 +861,7 @@ def test_every_stored_host_and_type_counts(harness, policy, monkeypatch, added, 
     kg = harness.kg.for_graph(harness.workspaces["alice"])
     kg.save_node(Connection(uri=uri, type="influxdb", host="public.test"))
     kg.update_node({"uri": uri, **added}, overwrite=False)
+
     def stored():
         values = kg.stored_values(uri, ("type", "host"), Connection)
         return {key: set(terms) for key, terms in values.items()}
