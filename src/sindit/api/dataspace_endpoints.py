@@ -345,13 +345,16 @@ def delete_dataspace_management(
 @one_write_per_workspace
 def test_dataspace_connection(
     uri: str,
-    workspace: RequestWorkspace = Depends(_load_dataspaces),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Health-check the EDC Management API and persist the result onto isActive.
 
     Runs after other writes in the workspace: it writes ``isActive`` and may
     start the dataspace's connector (B6.8)."""
     ws = workspace
+    # Under the write lock: loading may start a connector, which writes
+    # its status and syncs its offers (B6.8).
+    _load_dataspaces(workspace=ws)
     _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     # Not while another change of this dataspace (an unpublish, say) is
     # under way (BE-21); the status write itself writes only isActive.
@@ -380,7 +383,7 @@ def test_dataspace_connection(
 def publish_nodes_to_dataspace(
     uri: str,
     payload: DataspacePublishRequest,
-    workspace: RequestWorkspace = Depends(_load_dataspaces),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Publish nodes to the EDC and add them to ``dataspaceAssets``.
 
@@ -397,6 +400,9 @@ def publish_nodes_to_dataspace(
     not added.
     """
     ws = workspace
+    # Under the write lock: loading may start a connector, which writes
+    # its status and syncs its offers (B6.8).
+    _load_dataspaces(workspace=ws)
     # One change of this dataspace at a time (startup retries too, BE-21).
     _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     with dataspace_lock(ws.uri, uri):
@@ -453,12 +459,15 @@ def publish_nodes_to_dataspace(
 def unpublish_nodes_from_dataspace(
     uri: str,
     payload: DataspacePublishRequest,
-    workspace: RequestWorkspace = Depends(_load_dataspaces),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Remove nodes from ``dataspaceAssets`` and unpublish from EDC.
 
     Runs after other writes in the workspace (B6.8)."""
     ws = workspace
+    # Under the write lock: loading may start a connector, which writes
+    # its status and syncs its offers (B6.8).
+    _load_dataspaces(workspace=ws)
     # One change of this dataspace at a time (startup retries too, BE-21).
     _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     with dataspace_lock(ws.uri, uri):
@@ -496,13 +505,16 @@ def unpublish_nodes_from_dataspace(
 @one_write_per_workspace
 def sync_dataspace(
     uri: str,
-    workspace: RequestWorkspace = Depends(_load_dataspaces),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Reconcile the EDC catalog with this dataspace's ``dataspaceAssets``.
 
     Runs after other writes in the workspace, so it lists the nodes as a
     publish, unpublish or node delete under way leaves them (B6.8)."""
     ws = workspace
+    # Under the write lock: loading may start a connector, which writes
+    # its status and syncs its offers (B6.8).
+    _load_dataspaces(workspace=ws)
     # One change of this dataspace at a time (startup retries too, BE-21).
     _get_dataspace_node_or_404(uri, ws)  # no lock is kept for unknown URIs
     with dataspace_lock(ws.uri, uri):

@@ -2123,6 +2123,7 @@ def _held_write_lock(user_workspace):
 
 
 _DATASPACE_WRITES = {
+    "publish": ("POST", "/dataspace/publish", {"node_uris": [PUBLISHED]}),
     "unpublish": ("DELETE", "/dataspace/publish", {"node_uris": [PUBLISHED]}),
     "sync": ("POST", "/dataspace/sync", None),
     "test_connection": ("POST", "/dataspace/test_connection", None),
@@ -2130,11 +2131,24 @@ _DATASPACE_WRITES = {
 
 
 @pytest.mark.parametrize("route", sorted(_DATASPACE_WRITES))
-def test_a_dataspace_write_waits_for_another_write_of_its_workspace(published, route):
+def test_a_dataspace_write_waits_for_another_write_of_its_workspace(
+    published, route, monkeypatch
+):
     """B6.8: before, unpublish, sync and the connection test ran while
-    another write of the workspace (a node delete, say) was under way."""
+    another write of the workspace (a node delete, say) was under way, and
+    all four loaded the workspace's dataspaces before taking the lock
+    (loading can start a connector, which writes its status and syncs its
+    offers)."""
     api = published
     method, path, body = _DATASPACE_WRITES[route]
+    loads = []
+    real_load = api.ds_endpoints.load_dataspaces_for_current_graph
+
+    def load(**kwargs):
+        loads.append(kwargs)
+        return real_load(**kwargs)
+
+    monkeypatch.setattr(api.ds_endpoints, "load_dataspaces_for_current_graph", load)
     lock = _held_write_lock(api.workspaces["alice"])
     responses = []
 
@@ -2158,11 +2172,13 @@ def test_a_dataspace_write_waits_for_another_write_of_its_workspace(published, r
             assert time.monotonic() < deadline
             time.sleep(0.01)
         assert not responses
+        assert not loads, "the dataspaces were loaded before the lock"
     finally:
         lock.release()
         thread.join(timeout=10)
 
     assert len(responses) == 1
+    assert loads
     assert responses[0].status_code == 200, responses[0].text
 
 
