@@ -1480,6 +1480,28 @@ class SINDITKGConnector:
         query_result = self.__kg_service.graph_query(query, "text/csv")
         return set(pd.read_csv(StringIO(query_result), sep=",")["class"])
 
+    def stored_values(
+        self, uri, keys, model, uri_class_mapping: dict = NodeURIClassMapping
+    ) -> dict | None:
+        """Every value stored for each of ``keys`` of node ``uri`` (lists of
+        RDF terms), if it is loaded as a ``model`` (its class chosen as
+        loading does, ``most_specific_mapped_class``, maps to ``model`` or a
+        subclass); None otherwise, also for a node that is not stored."""
+        query = self._query(load_node_query_file, node_uri=sparql_iri(str(uri)))
+        g = Graph()
+        g.parse(
+            data=self.__kg_service.graph_query(query, "application/x-trig"),
+            format="trig",
+        )
+        subject = URIRef(str(uri))
+        class_uri = most_specific_mapped_class(
+            g.objects(subject, RDF.type), uri_class_mapping
+        )
+        node_class = uri_class_mapping.get(class_uri)
+        if node_class is None or not issubclass(node_class, model):
+            return None
+        return {key: list(g.objects(subject, node_class.mapping[key])) for key in keys}
+
     def _has_triples(self, uri) -> bool:
         query = self._query(node_has_triples_query_file, node_uri=sparql_iri(str(uri)))
         query_result = self.__kg_service.graph_query(query, "text/csv")

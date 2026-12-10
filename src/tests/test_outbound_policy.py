@@ -838,6 +838,55 @@ def test_a_type_patched_to_mqtt_checks_the_stored_host(
     assert rebuilt == []
 
 
+@pytest.mark.parametrize(
+    "added, body",
+    [
+        ({"host": "http://public.test"}, {"type": "mqtt"}),
+        ({"type": "mqtt"}, {"host": "http://public.test:8086"}),
+    ],
+)
+def test_every_stored_host_and_type_counts(harness, policy, monkeypatch, added, body):
+    """A connection keeps several hosts or types after an update with
+    ``overwrite=false``: each kept host is checked with each type, not only
+    the one the node loads with."""
+    from sindit.knowledge_graph.graph_model import Connection
+
+    rebuilt = []
+    monkeypatch.setattr(
+        sys.modules["sindit.api.kg_endpoints"],
+        "update_connection_node",
+        lambda node, **kw: rebuilt.append(str(node.host)),
+    )
+    uri = EX + "several-values"
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
+    kg.save_node(Connection(uri=uri, type="influxdb", host="public.test"))
+    kg.update_node({"uri": uri, **added}, overwrite=False)
+    before = kg.stored_values(uri, ("type", "host"), Connection)
+
+    response = harness.client.post(
+        "/kg/node", json={"uri": uri, **body}, headers=_auth(harness, "alice")
+    )
+
+    assert response.status_code == 422, response.text
+    assert kg.stored_values(uri, ("type", "host"), Connection) == before
+    assert rebuilt == []
+
+
+def test_a_cleared_host_is_not_checked(harness, policy, monkeypatch):
+    """A host sent as null is removed, also with ``overwrite=false``: the
+    URL it removes does not refuse the new type."""
+    response, stored, rebuilt = _patch_connection(
+        harness,
+        monkeypatch,
+        {"type": "influxdb", "host": "http://public.test"},
+        {"type": "mqtt", "host": None},
+        "?overwrite=false",
+    )
+
+    assert response.status_code == 200, response.text
+    assert stored.host is None
+
+
 def test_a_url_host_is_saved_with_a_new_type_that_takes_one(
     harness, policy, monkeypatch
 ):

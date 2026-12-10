@@ -42,12 +42,7 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
-from sindit.knowledge_graph.kg_connector import (
-    NodeExists,
-    NodeNotFound,
-    SINDITKGConnector,
-)
-from sindit.common.semantic_knowledge_graph.rdf_model import UnknownNodeClass
+from sindit.knowledge_graph.kg_connector import NodeExists, SINDITKGConnector
 from sindit.api.advanced_search_params import reject_filtering_condition
 from sindit.knowledge_graph.sparql_values import SearchOperator
 from sindit.connectors.streaming_path import (
@@ -438,31 +433,32 @@ def _check_connection_host(host, types) -> None:
 
 
 def _check_patched_host(node: dict, overwrite: bool, kg: SINDITKGConnector) -> None:
-    """For ``POST /kg/node``: refuse the ``host`` of a connection as its
-    create route does, with the type it has after the update (the body's,
-    else the stored one; with ``overwrite`` false both, as both are kept).
-    A new type is also checked with the stored host it keeps (B6.5). A node
-    that is not a stored connection has its ``host`` checked as any host;
-    the update reports what else is wrong with it."""
+    """For ``POST /kg/node``: refuse a ``host`` of a connection as its
+    create route does, with the types it has after the update. Every host
+    and type it has then counts, as ``update_node`` leaves them: a key sent
+    as ``None`` is cleared; one with a value replaces the stored values, or
+    with ``overwrite`` false is added to them (B6.5). A node that is not a
+    stored connection has its ``host`` checked as any host; the update
+    reports what else is wrong with it."""
     if "host" not in node and "type" not in node:
         return
-    stored = None
     uri = node.get("uri")
+    stored = None
     if isinstance(uri, str):
-        try:
-            stored = kg.load_node_by_uri(uri)
-        except (NodeNotFound, UnknownNodeClass):
-            pass
-    if not isinstance(stored, Connection):
+        stored = kg.stored_values(uri, ("type", "host"), Connection)
+    if stored is None:
         check_configured(node.get("host"))
         return
-    types = [stored.type]
-    if "type" in node:
-        types = [node["type"]] + ([] if overwrite else types)
-    hosts = [node["host"]] if "host" in node else []
-    if "type" in node and ("host" not in node or not overwrite):
-        hosts.append(stored.host)
-    for host in hosts:
+
+    def after(key):
+        if key not in node:
+            return stored[key]
+        if node[key] is None:
+            return []
+        return [node[key]] + ([] if overwrite else stored[key])
+
+    types = after("type")
+    for host in after("host"):
         _check_connection_host(host, types)
 
 
