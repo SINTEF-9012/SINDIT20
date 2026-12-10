@@ -1465,12 +1465,23 @@ class SINDITKGConnector:
         return subjects
 
     def _stored_class(self, uri) -> str | None:
-        query = self._query(
-            get_class_uri_by_uri_query_file, node_uri=sparql_iri(str(uri))
-        )
-        query_result = self.__kg_service.graph_query(query, "text/csv")
-        df = pd.read_csv(StringIO(query_result), sep=",")
-        return df["class"][0] if len(df) > 0 else None
+        """The class ``uri`` is stored as, for the class checks of a save
+        (``save_node(overwrite=True)``, ``NodeExists.replaceable``): of
+        several, the one loading uses (``most_specific_mapped_class``, over
+        every mapping a save writes: nodes, relationships, dataspaces),
+        whatever order the store returns them in (B6.10); of classes none of
+        which is mapped, the smallest IRI. None for a node without a
+        class."""
+        classes = self.stored_classes(uri)
+        if not classes:
+            return None
+        known = {
+            **NodeURIClassMapping,
+            **RelationshipURIClassMapping,
+            **DataspaceURIClassMapping,
+        }
+        class_uri = most_specific_mapped_class(classes, known)
+        return str(class_uri) if class_uri is not None else min(classes)
 
     def stored_classes(self, uri) -> set[str]:
         """The classes (``rdf:type``) stored for ``uri`` in the graph."""
