@@ -20,6 +20,7 @@ is replaced by an in-memory fake. Authentication is the real in-memory service
 with temporary user, workspace and vault files.
 """
 
+import asyncio
 import importlib
 import json
 import logging
@@ -2095,6 +2096,9 @@ def test_a_publish_that_cannot_be_listed_is_withdrawn(published, monkeypatch):
     "route",
     [
         "publish_nodes_to_dataspace",
+        "unpublish_nodes_from_dataspace",
+        "sync_dataspace",
+        "test_dataspace_connection",
         "delete_dataspace_management",
         "create_dataspace_management",
     ],
@@ -2103,9 +2107,109 @@ def test_dataspace_writes_run_after_other_writes_in_the_workspace(fresh, route):
     """Publish and delete hold the workspace's write lock, as DELETE /kg/node
     does: a node deleted while it is published is not listed. Creating holds
     it too, so no other request stores the URI between its check and its
-    write (X-01)."""
+    write (X-01). Unpublish, sync and the connection test (which writes
+    ``isActive``) too (B6.8)."""
     endpoint = getattr(fresh.ds_endpoints, route)
     assert getattr(endpoint, "one_write_per_workspace", False)
+
+
+def _held_write_lock(user_workspace):
+    """Hold the write lock of ``user_workspace`` as another write would."""
+    from sindit.api.workspace_writes import workspace_write_lock
+
+    lock = workspace_write_lock(user_workspace)
+    asyncio.run(lock.acquire())
+    return lock
+
+
+_DATASPACE_WRITES = {
+    "publish": ("POST", "/dataspace/publish", {"node_uris": [PUBLISHED]}),
+    "unpublish": ("DELETE", "/dataspace/publish", {"node_uris": [PUBLISHED]}),
+    "sync": ("POST", "/dataspace/sync", None),
+    "test_connection": ("POST", "/dataspace/test_connection", None),
+}
+
+
+@pytest.mark.parametrize("route", sorted(_DATASPACE_WRITES))
+def test_a_dataspace_write_waits_for_another_write_of_its_workspace(
+    published, route, monkeypatch
+):
+    """B6.8: before, unpublish, sync and the connection test ran while
+    another write of the workspace (a node delete, say) was under way, and
+    all four loaded the workspace's dataspaces before taking the lock
+    (loading can start a connector, which writes its status and syncs its
+    offers)."""
+    api = published
+    method, path, body = _DATASPACE_WRITES[route]
+    loads = []
+    real_load = api.ds_endpoints.load_dataspaces_for_current_graph
+
+    def load(**kwargs):
+        loads.append(kwargs)
+        return real_load(**kwargs)
+
+    monkeypatch.setattr(api.ds_endpoints, "load_dataspaces_for_current_graph", load)
+    lock = _held_write_lock(api.workspaces["alice"])
+    responses = []
+
+    def write():
+        responses.append(
+            api.client.request(
+                method,
+                path,
+                params={"uri": api.dataspace_uri},
+                json=body,
+                headers=_auth(api, "alice"),
+            )
+        )
+
+    thread = threading.Thread(target=write)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not lock._waiters:
+            assert not responses, "the request did not wait for the lock"
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert not responses
+        assert not loads, "the dataspaces were loaded before the lock"
+    finally:
+        lock.release()
+        thread.join(timeout=10)
+
+    assert len(responses) == 1
+    assert loads
+    assert responses[0].status_code == 200, responses[0].text
+
+
+@pytest.mark.parametrize("route", sorted(_DATASPACE_WRITES))
+def test_a_dataspace_write_does_not_wait_for_another_workspace(published, route):
+    api = published
+    method, path, body = _DATASPACE_WRITES[route]
+    lock = _held_write_lock(api.workspaces["bob"])
+    responses = []
+
+    def write():
+        responses.append(
+            api.client.request(
+                method,
+                path,
+                params={"uri": api.dataspace_uri},
+                json=body,
+                headers=_auth(api, "alice"),
+            )
+        )
+
+    thread = threading.Thread(target=write)
+    try:
+        thread.start()
+        thread.join(timeout=10)
+        assert responses, "the request waited for another workspace's write"
+    finally:
+        lock.release()
+        thread.join(timeout=10)
+
+    assert responses[0].status_code == 200, responses[0].text
 
 
 def test_a_dataspace_delete_waits_for_a_node_delete(published, monkeypatch):
