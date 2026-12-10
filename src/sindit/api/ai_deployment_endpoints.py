@@ -14,6 +14,7 @@ deployment-centric surface for the most common operations.
 """
 
 from fastapi import Depends, HTTPException
+from rdflib import URIRef
 
 from sindit.ai_inference.setup_ai_inference import update_deployment_invoker
 from sindit.api.api import app
@@ -59,13 +60,13 @@ def create_ai_deployment(
             # (Re)start the runtime invoker whenever the deployment is saved,
             # mirroring how POST /dataspace/management restarts its connector;
             # from the node as stored when it runs, so of two saves the later
-            # one runs (B6.9).
+            # one runs (B6.9); an unnamed (blank) node from the body.
             update_deployment_invoker(
                 node,
                 replace=True,
                 username=workspace.user.username,
                 kg_connector=workspace.kg,
-                reload=True,
+                reload=isinstance(node.uri, URIRef),
             )
         return {"result": result}
     except Exception as e:

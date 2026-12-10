@@ -20,6 +20,7 @@ POST   /ai_inference/refresh       — reinitialise all invokers in background
 from typing import List
 
 from fastapi import BackgroundTasks, Depends, HTTPException
+from rdflib import URIRef
 
 from sindit.ai_inference.ai_inference_property_invoker import InferenceFailed
 from sindit.ai_inference.setup_ai_inference import (
@@ -57,13 +58,13 @@ def create_ai_inference_property(
         result = workspace.kg.save_node(node)
         if result:
             # From the node as stored when it runs: of two saves, the later
-            # one runs (B6.9).
+            # one runs (B6.9); an unnamed (blank) node from the body.
             update_inference_property_node(
                 node,
                 replace=True,
                 username=workspace.user.username,
                 kg_connector=workspace.kg,
-                reload=True,
+                reload=isinstance(node.uri, URIRef),
             )
         return {"result": result}
     except Exception as exc:

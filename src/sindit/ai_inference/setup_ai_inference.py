@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 from sindit.ai_inference.ai_inference_property_invoker import (
@@ -70,6 +71,11 @@ _pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="ai_inf_init")
 _tickets = Tickets()
 # One update of an inference property at a time (B6.9).
 _property_locks = KeyLocks()
+# One store lock per inference property (workspace, URI), shared by its
+# successive invokers (held while one stores a result): a new invoker stores
+# no result before the one its predecessor is storing, so an older result
+# never overwrites a newer one (B6.9). Kept while an invoker uses it.
+_store_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 # Held only while the registries are read or changed, so that a check and the
 # replacement that depends on it are one step. Nothing that waits (a GraphDB
 # or vault call, a model call or a result being stored, an invoker stopping)
@@ -122,6 +128,14 @@ def _load_optional(kg: SINDITKGConnector, uri: str):
         return kg.load_node_by_uri(uri)
     except NodeNotFound:
         return None
+
+
+def _store_lock_of(key: tuple[str, str]):
+    """The store lock of inference property ``key`` (registry lock held)."""
+    lock = _store_locks.get(key)
+    if lock is None:
+        lock = _store_locks[key] = threading.Lock()
+    return lock
 
 
 def _retire(runtime) -> None:
@@ -296,7 +310,9 @@ def _replace_deployment(key, invoker, refused: bool = False) -> None:
                     del _orphaned_properties[prop_key]
                     if prop_key not in ai_inference_properties:
                         prop_invoker = AIInferencePropertyInvoker(
-                            uri=prop_key[1], kg_connector=invoker.kg_connector
+                            uri=prop_key[1],
+                            kg_connector=invoker.kg_connector,
+                            store_lock=_store_lock_of(prop_key),
                         )
                         invoker.attach(prop_invoker)
                         ai_inference_properties[prop_key] = prop_invoker
@@ -320,6 +336,8 @@ def _update_deployment(
         return None  # a newer request decides
     if reload:
         node = _load_optional(kg, node_uri)
+        if not _tickets.is_current(key, ticket):
+            return None  # saved again while it was read: that request decides
         if not isinstance(node, AIModelDeployment):
             with _registry_lock:
                 taken_out = _tear_down_deployment(key, keep_properties=False)
@@ -479,57 +497,63 @@ def _update_inference_property(
             return existing
 
     deployment_uri = _deployment_uri_from_ref(node.inferenceDeployment)
-    deployment_key = registry_key(kg, deployment_uri) if deployment_uri else None
-    if deployment_key is not None:
-        # Ensure a deployment invoker exists (of this workspace).
-        with _registry_lock:
-            missing = deployment_key not in ai_model_invokers
-        if missing:
-            deployment_node = _load_optional(kg, deployment_uri)
-            if isinstance(deployment_node, AIModelDeployment):
-                update_deployment_invoker(
-                    deployment_node, replace=False, username=username, kg_connector=kg
-                )
-            else:
-                logger.warning(
-                    "update_inference_property_node: %s references deployment %s "
-                    "which was not found or has wrong type",
-                    node_uri,
-                    deployment_uri,
-                )
-
     with _registry_lock:
-        # Settled here: built, or waiting again for the deployment it names
-        # now.
+        # The invoker this workspace had for the node stops now, also when
+        # no new one can be built or what follows fails (BE-39).
         _orphaned_properties.pop(key, None)
         existing = ai_inference_properties.pop(key, None)
         if existing is not None:
             # Detached now, so the new invoker can take its place on the
             # same deployment below.
             taken_out.append(_take_out(existing, detach=True))
-
-        if deployment_key is None:
+        if not deployment_uri:
             logger.debug(
                 "update_inference_property_node: %s has no inferenceDeployment, "
                 "skipping",
                 node_uri,
             )
             return None
+        deployment_key = registry_key(kg, deployment_uri)
+        # Waits for the deployment it names now (attached when that
+        # deployment's invoker is built in this workspace), until attached
+        # below.
+        _orphaned_properties[key] = deployment_uri
+        missing = deployment_key not in ai_model_invokers
+    if missing:
+        # Ensure a deployment invoker exists (of this workspace): built from
+        # the deployment as stored when its request runs (B6.9).
+        update_deployment_invoker(
+            AIModelDeployment(uri=deployment_uri),
+            replace=False,
+            username=username,
+            kg_connector=kg,
+            reload=True,
+        )
 
+    with _registry_lock:
         invoker = ai_model_invokers.get(deployment_key)
+        current = ai_inference_properties.get(key)
+        if current is not None:
+            if invoker is not None and current.connector is invoker:
+                # Attached meanwhile by the deployment's build.
+                current.update_interval = update_interval_of(node)
+                return current
+            del ai_inference_properties[key]
+            taken_out.append(_take_out(current, detach=True))
         if invoker is None:
             logger.warning(
                 "update_inference_property_node: no active invoker for deployment %s",
                 deployment_uri,
             )
-            # Attached when the deployment's invoker is built in this workspace.
             _orphaned_properties[key] = deployment_uri
             return None
 
+        _orphaned_properties.pop(key, None)
         prop_invoker = AIInferencePropertyInvoker(
             uri=node_uri,
             kg_connector=kg,
             update_interval=update_interval_of(node),
+            store_lock=_store_lock_of(key),
         )
         invoker.attach(prop_invoker)
         ai_inference_properties[key] = prop_invoker

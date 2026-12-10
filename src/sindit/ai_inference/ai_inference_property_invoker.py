@@ -38,6 +38,8 @@ from sindit.util.outbound import DestinationRefused
 
 # Poll interval in seconds of a property without a valid ``updateInterval``.
 DEFAULT_UPDATE_INTERVAL = 60
+# What a step of a replaced or removed invoker answers (409).
+_REPLACED = "The inference property or its deployment was replaced meanwhile; try again"
 # Shortest poll interval: a smaller positive ``updateInterval`` is raised to
 # it, so a property cannot make its deployment call the model continuously.
 MIN_UPDATE_INTERVAL = 1
@@ -142,6 +144,7 @@ class AIInferencePropertyInvoker(Property):
         uri: str,
         kg_connector: SINDITKGConnector,
         update_interval: float = DEFAULT_UPDATE_INTERVAL,
+        store_lock=None,
     ):
         self.uri = str(uri)
         self.kg_connector = kg_connector
@@ -149,8 +152,10 @@ class AIInferencePropertyInvoker(Property):
         self.update_interval = update_interval
         # Held while this invoker stores a result: retiring it waits for
         # that result only, not for another property's of the same
-        # deployment (B6.9).
-        self._store_lock = threading.Lock()
+        # deployment. The registry gives the successive invokers of one
+        # property the same lock (``store_lock``), so a new one stores
+        # after its predecessor (B6.9).
+        self._store_lock = store_lock if store_lock is not None else threading.Lock()
 
     def retire(self) -> None:
         """Store no result from now on; one this invoker is storing
@@ -330,6 +335,11 @@ class AIInferencePropertyInvoker(Property):
                 ) from None
 
         # ── 4. Call the AI model endpoint ─────────────────────────────
+        # Not for a replaced or removed invoker: the inputs read meanwhile
+        # are not sent to an endpoint it no longer uses (B6.9).
+        if self.retired or getattr(invoker, "retired", False):
+            logger.debug("AIInferencePropertyInvoker %s: retired", self.uri)
+            raise InferenceFailed(_REPLACED, 409)
         try:
             response = invoker.invoke(input_data)
         except Exception as exc:
@@ -375,11 +385,7 @@ class AIInferencePropertyInvoker(Property):
         with lock if lock is not None else contextlib.nullcontext(), self._store_lock:
             if self.retired or getattr(invoker, "retired", False):
                 logger.debug("AIInferencePropertyInvoker %s: retired", self.uri)
-                raise InferenceFailed(
-                    "The inference property or its deployment was replaced "
-                    "meanwhile; try again",
-                    409,
-                )
+                raise InferenceFailed(_REPLACED, 409)
             try:
                 self.update_property_value_to_kg(
                     self.uri, result, timestamp, raise_errors=True
