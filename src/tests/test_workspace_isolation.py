@@ -3404,6 +3404,75 @@ def test_changing_the_deployment_of_a_property_with_a_node_update_moves_it(ai):
     assert PREDICTION not in deployment._observers and old.retired
 
 
+def test_a_retried_node_update_repairs_a_failed_rebuild(ai, monkeypatch):
+    """The new endpoint is stored but its invoker could not be rebuilt
+    (503); the same update sent again rebuilds it, though it changes no
+    stored value. Once repaired, it rebuilds nothing again."""
+    api = ai
+    assert _post_prediction(api, "alice").status_code == 200
+    old, _ = _ai_runtimes(api, "alice")
+    real = api.kg_endpoints.update_deployment_invoker
+    calls = []
+
+    def fail_once(node, **kwargs):
+        calls.append(str(node.endpointUrl))
+        if len(calls) == 1:
+            raise requests.exceptions.ConnectionError("unreachable")
+        return real(node, **kwargs)
+
+    monkeypatch.setattr(api.kg_endpoints, "update_deployment_invoker", fail_once)
+    body = {"uri": DEPLOYMENT, "endpointUrl": MOVED_ENDPOINT}
+
+    response = api.client.post("/kg/node", json=body, headers=_auth(api, "alice"))
+
+    assert response.status_code == 503, response.text
+    assert _ai_runtimes(api, "alice")[0] is old and not old.retired
+
+    _update(api, "alice", body)
+
+    new, prop = _ai_runtimes(api, "alice")
+    assert new is not old and old.retired and prop.connector is new
+
+    _update(api, "alice", body)
+
+    assert calls == [MOVED_ENDPOINT, MOVED_ENDPOINT]
+    assert _ai_runtimes(api, "alice")[0] is new
+
+
+def test_a_refresh_listed_before_a_node_update_keeps_its_deployment(ai, monkeypatch):
+    """``/ai_inference/refresh`` listed the property before a node update
+    moved it to another deployment; the refresh reads it again and leaves
+    it on the new deployment (round 1 finding 2 on !58)."""
+    api = ai
+    kg = _in_graph(api, "alice")
+    kg.save_node(AIModelDeployment(uri=OTHER_DEPLOYMENT, endpointUrl=MOVED_ENDPOINT))
+    assert _post_prediction(api, "alice").status_code == 200
+    listed = kg.load_node_by_uri(PREDICTION)
+    _update(
+        api,
+        "alice",
+        {"uri": PREDICTION, "inferenceDeployment": {"uri": OTHER_DEPLOYMENT}},
+    )
+    real = api.setup_ai._iter_nodes_by_class
+
+    def listed_before(class_uri, batch_size, kg_connector):
+        if class_uri == str(AIInferenceProperty.CLASS_URI):
+            return iter([listed])
+        return real(class_uri, batch_size, kg_connector)
+
+    monkeypatch.setattr(api.setup_ai, "_iter_nodes_by_class", listed_before)
+
+    api.setup_ai.initialize_ai_inference(
+        replace=True, username="alice", kg_connector=kg
+    )
+
+    prop = api.setup_ai.ai_inference_properties[_key(api, "alice", PREDICTION)]
+    other = api.setup_ai.ai_model_invokers[_key(api, "alice", OTHER_DEPLOYMENT)]
+    assert prop.connector is other and other._observers[PREDICTION] is prop
+    deployment = api.setup_ai.ai_model_invokers[_key(api, "alice", DEPLOYMENT)]
+    assert PREDICTION not in deployment._observers
+
+
 def test_a_descriptive_node_update_keeps_the_ai_invokers(ai):
     """Only labels and descriptions change: no invoker is rebuilt."""
     api = ai

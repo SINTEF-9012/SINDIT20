@@ -52,6 +52,7 @@ from sindit.connectors.streaming_path import (
     check_streaming_paths,
 )
 from sindit.util.outbound import check_configured
+from sindit.util.runtime_registry import registry_key
 
 from sindit.api.api import app
 
@@ -773,6 +774,12 @@ _S3_OBJECT_KEYS = frozenset({"bucket", "key", "propertyConnection"})
 _S3_URL_KEYS = frozenset({"propertyValue", "propertyValueTimestamp", "urlMode"})
 
 
+# Nodes (``registry_key``) whose runtime refresh failed after their update
+# was stored: the next ``POST /kg/node`` of the node refreshes it, also when
+# it changes nothing, so a retry of the same update repairs it.
+_unrefreshed: set[tuple[str, str]] = set()
+
+
 def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> None:
     """After ``POST /kg/node`` changed a stored setting (``changed``: keys
     whose values changed) of a connection or property, rebuild its runtime
@@ -780,8 +787,10 @@ def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> Non
     endpoints do (BE-18); also of an AI deployment or inference property,
     whose invoker is replaced as its create route does (B6.6). Only the
     node named by ``uri`` is refreshed."""
-    if not changed - _DESCRIPTIVE_KEYS:
+    key = registry_key(workspace.kg, uri)
+    if not changed - _DESCRIPTIVE_KEYS and key not in _unrefreshed:
         return
+    _unrefreshed.add(key)
     stored = workspace.kg.load_node_by_uri(uri)
     username = workspace.user.username
     if isinstance(stored, AIInferenceProperty):
@@ -810,6 +819,7 @@ def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> Non
             kg_connector=workspace.kg,
             reload=True,
         )
+    _unrefreshed.discard(key)
 
 
 async def get_streaming_property(
