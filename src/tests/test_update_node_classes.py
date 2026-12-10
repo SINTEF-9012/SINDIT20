@@ -26,7 +26,12 @@ from sindit.knowledge_graph.graph_model import (
     NodeURIClassMapping,
     StreamingProperty,
 )
-from sindit.knowledge_graph.kg_connector import InvalidNode, SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import (
+    InvalidNode,
+    SINDITKGConnector,
+    get_class_uri_by_uri_query_file,
+)
+from sindit.knowledge_graph.sparql_values import sparql_iri
 
 GRAPH = "http://sindit.sintef.no/2.0#alice/default"
 NODE = URIRef("http://example.org/test#temperature")
@@ -116,9 +121,11 @@ def test_patch_uses_the_most_specific_mapped_class(classes):
 
 def test_the_lookup_answers_the_classes_in_stored_order():
     for classes in [[UNMAPPED, SPECIFIC], [GENERAL, SPECIFIC], [SPECIFIC, GENERAL]]:
-        _, _, kg = _kg(classes)
+        service, _, kg = _kg(classes)
         assert kg.stored_classes(str(NODE)) == {str(c) for c in classes}
-        assert kg._stored_class(str(NODE)) == str(classes[0])
+        query = kg._query(get_class_uri_by_uri_query_file, node_uri=sparql_iri(NODE))
+        answer = service.graph_query(query, "text/csv").split()
+        assert answer == ["class", *(str(c) for c in classes)]
 
 
 def test_a_node_of_unmapped_classes_only_is_not_updated():
