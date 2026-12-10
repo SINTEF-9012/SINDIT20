@@ -233,7 +233,7 @@ An S3 object property (`POST /kg/s3_object`) refers to an object (`bucket`, `key
 
 ### Paged lists
 
-`GET /kg/nodes`, `/kg/nodes_by_type`, `/kg/advanced_search_node`, `/kg/relationship`, `/ai_inference/properties`, `/ai_deployment/deployments` and `/dataspace` return one page: `skip` items are left out and at most `limit` (default 10) returned. `limit` is at most 1000; a larger value answers 422 (FastAPI's validation error for `limit`), it is not lowered. Read longer lists page by page.
+`GET /kg/nodes`, `/kg/nodes_by_type`, `/kg/advanced_search_node`, `/kg/relationship`, `/ai_inference/properties`, `/ai_deployment/deployments` and `/dataspace` return one page: `skip` items are left out and at most `limit` (default 10) returned. `limit` is at most 1000; a larger value answers 422 (FastAPI's validation error for `limit`), it is not lowered. The bound counts the listed items; nodes they link to are loaded with them, up to `depth`. Read longer lists page by page.
 
 ### Creating nodes
 
