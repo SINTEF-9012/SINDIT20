@@ -22,6 +22,7 @@ from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
+from sindit.api.paging import Limit
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.util.outbound import check_configured
@@ -107,7 +108,7 @@ def get_ai_deployment(
 def get_all_ai_deployments(
     depth: int = DEFAULT_AI_DEPLOYMENT_DEPTH,
     skip: int = 0,
-    limit: int = 10,
+    limit: Limit = 10,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> list:
     """

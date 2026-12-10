@@ -14,6 +14,7 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.api.create_only import Overwrite, node_exists_error
+from sindit.api.paging import Limit
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.common.semantic_knowledge_graph.rdf_model import (
     UnknownNodeClass,
@@ -187,13 +188,16 @@ def get_all_dataspace_node_types(
 
 @app.get("/dataspace", tags=["Dataspace"])
 def get_all_dataspace_nodes(
-    ws: RequestWorkspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(get_request_workspace),
     skip: int = 0,
-    limit: int = 10,
+    limit: Limit = 10,
 ) -> List[DataspaceManagement]:
     """
     Get all dataspace nodes.
     """
+    # Loaded here, not as a dependency: FastAPI runs dependencies before it
+    # validates the query, so a refused ``limit`` would still load (B6.7).
+    _load_dataspaces(workspace=ws)
     try:
         return ws.kg.get_all_dataspace_nodes(skip=skip, limit=limit)
     except Exception as e:
