@@ -13,6 +13,7 @@ from sindit.common.semantic_knowledge_graph.rdf_model import (
     MapTo,
     RDFModel,
     UnknownNodeClass,
+    most_specific_mapped_class,
 )
 from sindit.common.semantic_knowledge_graph.SemanticKGPersistenceService import (
     SemanticKGPersistenceService,
@@ -1103,8 +1104,10 @@ class SINDITKGConnector:
         The old values deleted are those stored when the update runs, not
         when the node was read. A nested node with a uri is a reference:
         only the link to it is written, not its own triples. If the node no
-        longer has the class looked up first (deleted, or replaced with
-        another class), nothing is deleted or inserted.
+        longer has the class it is updated as (deleted, or replaced with
+        another class), nothing is deleted or inserted. Of several stored
+        classes, that is the one loading uses (``mapped_class_uri``: a
+        mapped one, the most specific).
 
         If ``changed_keys`` is given, the keys whose stored values the
         update changed are added to it once it has succeeded (values that
@@ -1146,11 +1149,13 @@ class SINDITKGConnector:
                 f"Cannnot find the class of the node {node_uri}. "
                 "Try to save the node first if it is a new node."
             )
-        class_uri = df["class"][0]
-        node_class = uri_class_mapping.get(URIRef(class_uri))
+        # The class loading uses: a mapped one, the most specific (B6.4).
+        # The write below is guarded by it.
+        class_uri = most_specific_mapped_class(df["class"], uri_class_mapping)
+        node_class = uri_class_mapping.get(class_uri)
         if node_class is None:
             raise InvalidNode(
-                f"Class {class_uri} of node {node_uri} is not registered in "
+                f"No class of node {node_uri} is registered in "
                 f"the supplied uri_class_mapping.",
                 "Nodes of this class cannot be updated here",
             )

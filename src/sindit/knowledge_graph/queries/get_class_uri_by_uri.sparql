@@ -2,5 +2,7 @@ SELECT ?class
 WHERE {
   GRAPH [graph_uri] {
     [node_uri] rdf:type ?class .
+    # a literal is not a class
+    FILTER(isIRI(?class))
   }
 }
