@@ -320,7 +320,7 @@ def create_connection(
     _check_streaming_paths(node)
     try:
         # A host the outbound policy refuses: 422, nothing saved (BE-69).
-        check_configured(node.host, bare=str(node.type).lower() in _BARE_HOSTS)
+        _check_connection_host(node.host, [node.type])
         result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Start connection asynchronously
@@ -422,6 +422,44 @@ def create_database_property(
 
 # Connection types whose host is a host name or address, never a URL.
 _BARE_HOSTS = frozenset({"mqtt", "postgresql"})
+
+
+def _check_connection_host(host, types) -> None:
+    """Refuse (``DestinationRefused``) a connection's ``host`` that the
+    outbound policy refuses, or that is a URL while one of ``types`` takes a
+    host name or address only (BE-69)."""
+    bare = any(str(kind).lower() in _BARE_HOSTS for kind in types)
+    check_configured(host, bare=bare)
+
+
+def _check_patched_host(node: dict, overwrite: bool, kg: SINDITKGConnector) -> None:
+    """For ``POST /kg/node``: refuse a ``host`` of a connection as its
+    create route does, with the types it has after the update. Every host
+    and type it has then counts, as ``update_node`` leaves them: a key sent
+    as ``None`` is cleared; one with a value replaces the stored values, or
+    with ``overwrite`` false is added to them (B6.5). A node that is not a
+    stored connection has its ``host`` checked as any host; the update
+    reports what else is wrong with it."""
+    if "host" not in node and "type" not in node:
+        return
+    uri = node.get("uri")
+    stored = None
+    if isinstance(uri, str):
+        stored = kg.stored_values(uri, ("type", "host"), Connection)
+    if stored is None:
+        check_configured(node.get("host"))
+        return
+
+    def after(key):
+        if key not in node:
+            return stored[key]
+        if node[key] is None:
+            return []
+        return [node[key]] + ([] if overwrite else stored[key])
+
+    types = after("type")
+    for host in after("host"):
+        _check_connection_host(host, types)
 
 
 def _check_streaming_paths(node) -> None:
@@ -686,7 +724,7 @@ def update_node(
         # A destination the outbound policy refuses: 422, nothing changed
         # (BE-69). Running AI invokers and dataspace connectors are not
         # rebuilt by this route, so their new endpoint is checked here.
-        check_configured(node.get("host"))
+        _check_patched_host(node, overwrite, workspace.kg)
         check_configured(node.get("endpointUrl"), url=True)
         check_configured(node.get("endpoint"), url=True)
         changed = set()
