@@ -6,7 +6,7 @@ from urllib.parse import unquote
 
 import hvac
 from jproperties import Properties, PropertyError
-from sindit.util.log import logger
+from sindit.util.log import account_ref, logger
 from sindit.util.private_file import (
     NotDurableError,
     read_private_file,
@@ -150,11 +150,14 @@ class FsVault(Vault):
     that cannot be saved is undone in memory as well.
     """
 
-    def __init__(self, vaultPath):
+    def __init__(self, vaultPath, log_name: str | None = None):
         self.vaultPath = vaultPath
+        # How the log names this vault: a user's vault path holds the
+        # username, so a user's vault is named by account_ref (B6.2).
+        self._log_name = log_name or f"vault from {vaultPath}"
         configs = Properties()
         try:
-            content = read_private_file(vaultPath)
+            content = read_private_file(vaultPath, log_name=self._log_name)
         except FileNotFoundError:
             write_private_file(vaultPath, b"")  # Create an empty file
             content = b""
@@ -168,7 +171,7 @@ class FsVault(Vault):
         # Routes read and change the vault from different threads (the
         # listing route runs in FastAPI's thread pool): one lock for all.
         self._lock = threading.Lock()
-        logger.info(f"Loaded vault from {vaultPath}")
+        logger.info("Loaded %s", self._log_name)
 
     def _save(self) -> None:
         """Write the vault file atomically, owner-only (BE-28, BE-30)."""
@@ -386,7 +389,11 @@ class FsVaultService(VaultService):
         user_vault_path = os.path.join(
             self._base_dir, f"{self._stem}_{username}{self._suffix}"
         )
-        return FsVault(user_vault_path)
+        # The path holds the username: the log names the account by its
+        # reference only (B6.2).
+        return FsVault(
+            user_vault_path, log_name=f"user vault of account {account_ref(username)}"
+        )
 
 
 class HashiCorpVaultService(VaultService):

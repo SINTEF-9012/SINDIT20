@@ -1,5 +1,4 @@
 import copy
-import hashlib
 import json
 import os
 import threading
@@ -7,7 +6,7 @@ from urllib.parse import unquote
 
 from pydantic import ValidationError
 
-from sindit.util.log import logger
+from sindit.util.log import account_ref, logger
 from sindit.util.private_file import (
     NotDurableError,
     read_private_file,
@@ -94,13 +93,6 @@ def header_value(value: str) -> str | None:
         except UnicodeDecodeError:
             return None
     return value.strip() or None
-
-
-def account_ref(username: str) -> str:
-    """A short reference to *username* for the log, which may be shared: the
-    first 12 hex digits of its SHA-256 (README: 'Usernames and workspace
-    graphs')."""
-    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
 
 
 def effective_graph_uri(uri: str) -> str:

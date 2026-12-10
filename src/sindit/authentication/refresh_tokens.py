@@ -21,8 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from sindit.authentication.workspace_service import account_ref
-from sindit.util.log import logger
+from sindit.util.log import account_ref, logger
 from sindit.util.private_file import (
     NotDurableError,
     read_private_file,
