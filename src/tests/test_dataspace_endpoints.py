@@ -2555,23 +2555,37 @@ def test_a_dataspace_uri_stored_as_another_node_is_refused(fresh):
     assert response.status_code == 409, response.text
 
 
-def test_dataspace_list_limit_is_bounded(fresh):
+def test_dataspace_list_limit_is_bounded(fresh, monkeypatch):
     """``GET /dataspace`` takes ``limit`` up to 1000; a larger one is refused
-    with 422, not capped (B6.7, decision 36; the other lists in
-    test_list_limit.py)."""
+    with 422, not capped, before the workspace's dataspaces are loaded (B6.7,
+    decision 36; the other lists in test_list_limit.py)."""
     from sindit.api.paging import MAX_LIMIT
 
     api = fresh
-    at_bound = api.client.get(
-        "/dataspace", params={"limit": MAX_LIMIT}, headers=_auth(api, "alice")
+    loads = []
+    load = api.ds_endpoints.load_dataspaces_for_current_graph
+
+    def recording_load(*args, **kwargs):
+        loads.append(kwargs.get("username"))
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(
+        api.ds_endpoints, "load_dataspaces_for_current_graph", recording_load
     )
+
     above = api.client.get(
         "/dataspace", params={"limit": MAX_LIMIT + 1}, headers=_auth(api, "alice")
     )
-
-    assert at_bound.status_code == 200
-    assert at_bound.json() == []
     assert above.status_code == 422
     [error] = above.json()["detail"]
     assert error["loc"] == ["query", "limit"]
     assert error["type"] == "less_than_equal"
+    assert loads == []
+    assert not api.loaded
+
+    at_bound = api.client.get(
+        "/dataspace", params={"limit": MAX_LIMIT}, headers=_auth(api, "alice")
+    )
+    assert at_bound.status_code == 200
+    assert at_bound.json() == []
+    assert loads == ["alice"]

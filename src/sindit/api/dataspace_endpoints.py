@@ -188,13 +188,16 @@ def get_all_dataspace_node_types(
 
 @app.get("/dataspace", tags=["Dataspace"])
 def get_all_dataspace_nodes(
-    ws: RequestWorkspace = Depends(_load_dataspaces),
+    ws: RequestWorkspace = Depends(get_request_workspace),
     skip: int = 0,
     limit: Limit = 10,
 ) -> List[DataspaceManagement]:
     """
     Get all dataspace nodes.
     """
+    # Loaded here, not as a dependency: FastAPI runs dependencies before it
+    # validates the query, so a refused ``limit`` would still load (B6.7).
+    _load_dataspaces(workspace=ws)
     try:
         return ws.kg.get_all_dataspace_nodes(skip=skip, limit=limit)
     except Exception as e:
