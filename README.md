@@ -114,6 +114,7 @@ To start the FastAPI server with those dependencies, run from the repository roo
 ```bash
 uv run --no-sync python src/sindit/run_sindit.py
 ```
+The backend finds its own files (SPARQL query templates, `config.cfg`, the development `.env` file) in the package folder, so it can be started from any working directory. Relative paths you configure (`USER_PATH`, `WORKSPACE_PATH`, `FSVAULT_PATH`) are taken from `src/sindit`, wherever it is started.
 
 
 ### Run using vscode launcher

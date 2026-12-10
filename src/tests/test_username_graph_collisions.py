@@ -21,7 +21,6 @@ import secrets
 import sys
 import threading
 import types
-from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -29,7 +28,6 @@ from fastapi.testclient import TestClient
 from passlib.context import CryptContext
 from rdflib import Dataset
 
-import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.authentication import in_memory
 from sindit.authentication import workspace_service as workspace_module
 from sindit.authentication.in_memory import InMemoryAuthService
@@ -356,8 +354,6 @@ def api(tmp_path_factory):
         saved_attrs[name] = getattr(package, child, missing)
 
     with pytest.MonkeyPatch.context() as mp:
-        # Query files are read relative to the package directory.
-        mp.chdir(Path(kg_connector_module.__file__).parents[1])
         mp.setenv("USE_KEYCLOAK", "False")
         mp.setenv("USE_HASHICORP_VAULT", "False")
         mp.setenv("SECRET_KEY", secrets.token_hex(32))

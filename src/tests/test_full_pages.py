@@ -11,13 +11,11 @@ is loaded with one that is loadable.
 The queries run against an in-memory rdflib dataset in place of GraphDB.
 """
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from rdflib import RDF, RDFS, Dataset, Graph, Literal, Namespace, URIRef
 
-import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel
 from sindit.knowledge_graph.graph_model import (
     GRAPH_MODEL,
@@ -51,8 +49,6 @@ class InMemoryKG:
 
 @pytest.fixture
 def kg(monkeypatch):
-    # query templates are opened relative to the package directory
-    monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
     service = InMemoryKG()
     # the class hierarchy is read outside the workspace graph
     service.ds.add((UNMAPPED, SAMM.extends, GRAPH_MODEL.AbstractAsset))

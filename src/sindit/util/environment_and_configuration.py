@@ -7,7 +7,13 @@ Allows an easy access to the global configuration parameters
 and environmental variables
 """
 
-PATH_TO_CONFIG = "environment_and_configuration/config.cfg"
+# Shipped in the package: found from the package folder, not the working
+# directory, so the backend starts from any directory.
+PATH_TO_CONFIG = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "environment_and_configuration",
+    "config.cfg",
+)
 
 
 class ConfigGroups(Enum):

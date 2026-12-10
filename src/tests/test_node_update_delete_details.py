@@ -18,7 +18,6 @@ import sys
 import types
 from datetime import datetime, timezone
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 from rdflib import RDFS, XSD, Dataset, Literal, URIRef
@@ -30,18 +29,11 @@ from sindit.knowledge_graph.graph_model import (
     NodeURIClassMapping,
     StreamingProperty,
 )
-import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 
 GRAPH = "http://sindit.sintef.no/2.0#alice/default"
 PROPERTY = "http://example.org/test#prediction"
-
-
-@pytest.fixture(autouse=True)
-def query_files(monkeypatch):
-    """The query templates are read relative to the package directory."""
-    monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
 
 
 class InMemoryKGService:
@@ -251,7 +243,7 @@ assert not missing, missing
         assert cls.mapping["label"] == RDFS.label
 
 
-def test_a_label_update_applies_in_a_new_process():
+def test_a_label_update_applies_in_a_new_process(tmp_path):
     """BE-59: after a restart, renaming an asset with ``update_node`` (no
     asset created in the process yet) changed nothing."""
     script = """
@@ -292,5 +284,5 @@ assert labels == ["renamed"], labels
         [sys.executable, "-c", script],
         check=True,
         timeout=120,
-        cwd=Path(kg_connector_module.__file__).parents[1],
+        cwd=tmp_path,
     )

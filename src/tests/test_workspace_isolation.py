@@ -237,8 +237,6 @@ def api(tmp_path_factory):
         saved_attrs[name] = getattr(package, child, missing)
 
     with pytest.MonkeyPatch.context() as mp:
-        # Query files are read relative to the package directory.
-        mp.chdir(Path(kg_connector_module.__file__).parents[1])
         mp.setenv("USE_KEYCLOAK", "False")
         mp.setenv("USE_HASHICORP_VAULT", "False")
         mp.setenv("SECRET_KEY", secrets.token_hex(32))

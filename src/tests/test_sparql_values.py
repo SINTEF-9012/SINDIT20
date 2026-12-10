@@ -11,13 +11,11 @@ The connector tests run the real query templates against an in-memory rdflib
 dataset in place of GraphDB.
 """
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from rdflib import RDF, RDFS, BNode, Dataset, Literal, Namespace, URIRef
 
-import sindit.knowledge_graph.kg_connector as kg_connector_module
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.knowledge_graph.graph_model import (
     GRAPH_MODEL,
@@ -69,8 +67,6 @@ class InMemoryKG:
 
 @pytest.fixture
 def kg(monkeypatch):
-    # query templates are opened relative to the package directory
-    monkeypatch.chdir(Path(kg_connector_module.__file__).parents[1])
     service = InMemoryKG()
     connector = SINDITKGConnector(service).for_graph(NS + "workspace-a")
     return SimpleNamespace(service=service, connector=connector)
