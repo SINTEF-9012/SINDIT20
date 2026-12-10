@@ -41,12 +41,12 @@ class NotDurableError(OSError):
     callers keep it in memory as well."""
 
 
-def _tighten(fd: int, path: str) -> None:
+def _tighten(fd: int, name: str) -> None:
     """Remove group and other permissions from the open file *fd*.
 
     The open descriptor is changed, not the path, so a file swapped in after
     opening is never touched. A file SINDIT does not own (or a read-only
-    mount) is left as it is, with a warning."""
+    mount) is left as it is, with a warning naming the file *name*."""
     if not _POSIX_MODES:
         return
     mode = stat.S_IMODE(os.fstat(fd).st_mode)
@@ -58,17 +58,20 @@ def _tighten(fd: int, path: str) -> None:
         logger.warning(
             "Could not restrict the permissions of %s to its owner (%s); "
             "restrict them by hand (chmod 600)",
-            path,
+            name,
             type(exc).__name__,
         )
 
 
-def read_private_file(path: str) -> bytes:
+def read_private_file(path: str, log_name: str | None = None) -> bytes:
     """Return the content of *path*, after restricting its permissions to the
     owner if it is readable or writable by others. Raises ``OSError`` (for
-    example ``FileNotFoundError``) if it cannot be read."""
+    example ``FileNotFoundError``) if it cannot be read.
+
+    A warning names the file by *log_name* if given, else by *path*: pass it
+    for a path that holds a username (B6.2)."""
     with open(path, "rb") as f:
-        _tighten(f.fileno(), path)
+        _tighten(f.fileno(), log_name or path)
         return f.read()
 
 

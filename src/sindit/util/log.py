@@ -8,6 +8,7 @@ raised (frames at DEBUG), never the texts, except of an exception marked
 (``redact_url``).
 """
 
+import hashlib
 import logging
 import traceback
 from pathlib import Path
@@ -156,3 +157,10 @@ def redact_url(url) -> str:
         return "<not an HTTP URL>"
     host = parts.netloc.rpartition("@")[2]
     return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def account_ref(username: str) -> str:
+    """A short reference to *username* for the log, which may be shared: the
+    first 12 hex digits of its SHA-256 (README: 'Usernames and workspace
+    graphs'). Logs name an account by it, never by its username."""
+    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
