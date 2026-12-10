@@ -56,11 +56,14 @@ def create_ai_inference_property(
     try:
         result = workspace.kg.save_node(node)
         if result:
+            # From the node as stored when it runs: of two saves, the later
+            # one runs (B6.9).
             update_inference_property_node(
                 node,
                 replace=True,
                 username=workspace.user.username,
                 kg_connector=workspace.kg,
+                reload=True,
             )
         return {"result": result}
     except Exception as exc:

@@ -798,11 +798,19 @@ def _refresh_runtime(uri: str, changed: set, workspace: RequestWorkspace) -> Non
     username = workspace.user.username
     if isinstance(stored, AIInferenceProperty):
         update_inference_property_node(
-            stored, replace=True, username=username, kg_connector=workspace.kg
+            stored,
+            replace=True,
+            username=username,
+            kg_connector=workspace.kg,
+            reload=True,
         )
     elif isinstance(stored, AIModelDeployment):
         update_deployment_invoker(
-            stored, replace=True, username=username, kg_connector=workspace.kg
+            stored,
+            replace=True,
+            username=username,
+            kg_connector=workspace.kg,
+            reload=True,
         )
     elif isinstance(stored, AbstractAssetProperty):
         update_property_node(

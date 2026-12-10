@@ -57,12 +57,15 @@ def create_ai_deployment(
         result = workspace.kg.save_node(node)
         if result:
             # (Re)start the runtime invoker whenever the deployment is saved,
-            # mirroring how POST /dataspace/management restarts its connector.
+            # mirroring how POST /dataspace/management restarts its connector;
+            # from the node as stored when it runs, so of two saves the later
+            # one runs (B6.9).
             update_deployment_invoker(
                 node,
                 replace=True,
                 username=workspace.user.username,
                 kg_connector=workspace.kg,
+                reload=True,
             )
         return {"result": result}
     except Exception as e:

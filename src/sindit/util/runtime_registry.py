@@ -2,6 +2,7 @@
 invokers: their key (BE-12), and the order of the requests that change a
 key's runtime (BE-42)."""
 
+import contextlib
 import threading
 from typing import Hashable
 
@@ -63,3 +64,27 @@ class Tickets:
             entry[1] -= 1
             if entry[1] == 0:
                 del self._keys[key]
+
+
+class KeyLocks:
+    """One lock per key, for requests of a key that must not overlap; a key
+    is kept only while its lock is held or waited for."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # key -> [the key's lock, requests holding or waiting for it]
+        self._keys: dict = {}
+
+    @contextlib.contextmanager
+    def hold(self, key: Hashable):
+        with self._lock:
+            entry = self._keys.setdefault(key, [threading.RLock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._keys[key]

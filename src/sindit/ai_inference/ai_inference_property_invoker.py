@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import threading
 from datetime import datetime, timezone
 
 import requests
@@ -146,12 +147,15 @@ class AIInferencePropertyInvoker(Property):
         self.kg_connector = kg_connector
         self.value = None
         self.update_interval = update_interval
+        # Held while this invoker stores a result: retiring it waits for
+        # that result only, not for another property's of the same
+        # deployment (B6.9).
+        self._store_lock = threading.Lock()
 
     def retire(self) -> None:
-        """Store no result from now on; one being stored finishes first (it
-        holds the deployment invoker's ``status_lock``)."""
-        lock = getattr(self.connector, "status_lock", None)
-        with lock if lock is not None else contextlib.nullcontext():
+        """Store no result from now on; one this invoker is storing
+        finishes first."""
+        with self._store_lock:
             self.retired = True
 
     # ------------------------------------------------------------------
@@ -368,7 +372,7 @@ class AIInferencePropertyInvoker(Property):
         # Not from a replaced or removed invoker (of the deployment or this
         # property): a late answer of an old endpoint is dropped.
         lock = getattr(invoker, "status_lock", None)
-        with lock if lock is not None else contextlib.nullcontext():
+        with lock if lock is not None else contextlib.nullcontext(), self._store_lock:
             if self.retired or getattr(invoker, "retired", False):
                 logger.debug("AIInferencePropertyInvoker %s: retired", self.uri)
                 raise InferenceFailed(
