@@ -6,7 +6,7 @@ from urllib.parse import unquote
 
 import hvac
 from jproperties import Properties, PropertyError
-from sindit.util.log import account_ref, logger
+from sindit.util.log import account_ref, logger, redact_url
 from sindit.util.private_file import (
     NotDurableError,
     read_private_file,
@@ -237,7 +237,9 @@ class HashiCorpVault(Vault):
         self.vaultUrl = vaultUrl
         self.token = token
         self.client = hvac.Client(url=vaultUrl, token=token)
-        logger.info(f"Connected to HashiCorp Vault at {vaultUrl}")
+        # Without user info, query and fragment: the URL may carry a proxy's
+        # credentials (B6.2).
+        logger.info("Connected to HashiCorp Vault at %s", redact_url(vaultUrl))
 
     def resolveSecret(self, secretPath) -> str:
         check_secret_path(secretPath)

@@ -72,6 +72,16 @@ def test_a_user_hashicorp_vault_logs_no_username(caplog):
     assert not any(USERNAME in m for m in sindit_messages(caplog))
 
 
+def test_the_hashicorp_url_is_logged_without_credentials(caplog):
+    url = "https://proxy-user:proxy-secret@vault.invalid:8200/?key=query-secret"
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        HashiCorpVaultService(url, "token")
+    text = "\n".join(sindit_messages(caplog))
+    assert "https://vault.invalid:8200/" in text
+    for secret in ("proxy-user", "proxy-secret", "query-secret"):
+        assert secret not in text
+
+
 def test_workspaces_and_refresh_tokens_log_no_username(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path / "workspace.json"))
     with caplog.at_level(logging.DEBUG, logger="sindit"):
