@@ -861,14 +861,18 @@ def test_every_stored_host_and_type_counts(harness, policy, monkeypatch, added, 
     kg = harness.kg.for_graph(harness.workspaces["alice"])
     kg.save_node(Connection(uri=uri, type="influxdb", host="public.test"))
     kg.update_node({"uri": uri, **added}, overwrite=False)
-    before = kg.stored_values(uri, ("type", "host"), Connection)
+    def stored():
+        values = kg.stored_values(uri, ("type", "host"), Connection)
+        return {key: set(terms) for key, terms in values.items()}
+
+    before = stored()
 
     response = harness.client.post(
         "/kg/node", json={"uri": uri, **body}, headers=_auth(harness, "alice")
     )
 
     assert response.status_code == 422, response.text
-    assert kg.stored_values(uri, ("type", "host"), Connection) == before
+    assert stored() == before
     assert rebuilt == []
 
 
