@@ -330,7 +330,7 @@ def test_the_api_imports_without_graphdb(tmp_path):
     (tmp_path / "user.json").write_text("{}")
     result = subprocess.run(
         [sys.executable, "-c", code],
-        cwd=REPO / "src/sindit",
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
