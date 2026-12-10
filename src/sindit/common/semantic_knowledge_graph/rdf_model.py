@@ -146,23 +146,38 @@ _PYTHON_PARSERS = {
 def mapped_class_uri(g: Graph, ind, uri_class_mapping: dict):
     """The class to load ``ind`` with: one of its ``rdf:type`` classes in
     ``g`` that ``uri_class_mapping`` maps; of several, the one whose model
-    extends the models of all the others, else the first stored. None if no
-    class is mapped. The list queries list a node with a mapped class, so it
-    loads whatever the order of its classes (BE-60)."""
+    extends the models of all the others. None if no class is mapped. The
+    list queries list a node with a mapped class, so it loads whatever the
+    order of its classes (BE-60)."""
     return most_specific_mapped_class(g.objects(ind, RDF.type), uri_class_mapping)
 
 
 def most_specific_mapped_class(classes, uri_class_mapping: dict):
-    """Of the class URIs ``classes`` (in stored order), the one
-    :func:`mapped_class_uri` chooses: also for ``update_node`` (B6.4)."""
-    classes = [c if isinstance(c, URIRef) else URIRef(str(c)) for c in classes]
-    candidates = [c for c in classes if c in uri_class_mapping]
+    """Of the classes ``classes`` (RDF terms; plain strings are IRIs), the
+    one :func:`mapped_class_uri` chooses, also for ``update_node`` (B6.4):
+    a mapped one whose model extends the models of all the other mapped
+    ones; without one, of the mapped classes no other mapped class extends,
+    the smallest IRI, so the choice does not depend on the order the store
+    returns them in. A literal is never a class."""
+    candidates = sorted(
+        {
+            c
+            for c in (URIRef(c) if type(c) is str else c for c in classes)
+            if isinstance(c, URIRef) and c in uri_class_mapping
+        },
+        key=str,
+    )
+    models = {c: uri_class_mapping[c] for c in candidates}
     for c in candidates:
-        if all(
-            issubclass(uri_class_mapping[c], uri_class_mapping[d]) for d in candidates
+        if all(issubclass(models[c], models[d]) for d in candidates):
+            return c
+    for c in candidates:
+        if not any(
+            models[d] is not models[c] and issubclass(models[d], models[c])
+            for d in candidates
         ):
             return c
-    return candidates[0] if candidates else None
+    return None
 
 
 class RDFModel(BaseModel):

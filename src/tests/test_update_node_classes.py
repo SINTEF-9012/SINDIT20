@@ -14,9 +14,18 @@ The queries run against an in-memory rdflib dataset in place of GraphDB.
 import types
 
 import pytest
-from rdflib import RDF, RDFS, Dataset, Literal, URIRef
+from rdflib import RDF, RDFS, Dataset, Graph, Literal, URIRef
 
-from sindit.knowledge_graph.graph_model import GRAPH_MODEL
+from sindit.common.semantic_knowledge_graph.rdf_model import (
+    mapped_class_uri,
+    most_specific_mapped_class,
+)
+from sindit.knowledge_graph.graph_model import (
+    GRAPH_MODEL,
+    AbstractAssetProperty,
+    NodeURIClassMapping,
+    StreamingProperty,
+)
 from sindit.knowledge_graph.kg_connector import InvalidNode, SINDITKGConnector
 
 GRAPH = "http://sindit.sintef.no/2.0#alice/default"
@@ -25,6 +34,8 @@ NODE = URIRef("http://example.org/test#temperature")
 UNMAPPED = URIRef("urn:samm:sindit.sintef.no:1.0.0#SpecialProperty")
 GENERAL = GRAPH_MODEL.AbstractAssetProperty
 SPECIFIC = GRAPH_MODEL.StreamingProperty
+# mapped, and unrelated to SPECIFIC (neither model extends the other)
+OTHER = GRAPH_MODEL.TimeseriesProperty
 
 
 class InMemoryKGService:
@@ -131,3 +142,48 @@ def test_the_write_is_guarded_by_the_class_chosen():
     assert [str(o) for o in graph.objects(NODE, GRAPH_MODEL.streamingTopic)] == [
         "sensors/old"
     ]
+
+
+@pytest.mark.parametrize(
+    "classes", [[SPECIFIC, OTHER], [OTHER, SPECIFIC]], ids=["one", "other"]
+)
+def test_unrelated_mapped_classes_resolve_the_same_whatever_the_order(classes):
+    """Round 1: neither model extends the other. Loading and PATCH take the
+    smallest IRI, not the first the store returns, so PATCH accepts what
+    GET shows."""
+    assert most_specific_mapped_class(classes, NodeURIClassMapping) == SPECIFIC
+    _, graph, kg = _kg(classes)
+
+    assert type(kg.load_node_by_uri(str(NODE))) is StreamingProperty
+    kg.update_node({"uri": str(NODE), "streamingTopic": "sensors/new"})
+
+    assert [str(o) for o in graph.objects(NODE, GRAPH_MODEL.streamingTopic)] == [
+        "sensors/new"
+    ]
+
+
+def test_most_derived_unrelated_classes_win_over_their_bases():
+    # GENERAL is extended by both, so it is never the choice
+    for classes in [[GENERAL, OTHER, SPECIFIC], [OTHER, SPECIFIC, GENERAL]]:
+        assert most_specific_mapped_class(classes, NodeURIClassMapping) == SPECIFIC
+
+
+def test_a_literal_type_is_not_a_class():
+    """Round 1: a literal holding a mapped class IRI as ``rdf:type`` value is
+    not that class, in loading or in PATCH."""
+    lookalike = Literal(str(SPECIFIC))
+    g = Graph()
+    g.add((NODE, RDF.type, GENERAL))
+    g.add((NODE, RDF.type, lookalike))
+    assert mapped_class_uri(g, NODE, NodeURIClassMapping) == GENERAL
+    assert most_specific_mapped_class([lookalike], NodeURIClassMapping) is None
+
+    _, graph, kg = _kg([GENERAL])
+    graph.add((NODE, RDF.type, lookalike))
+    assert type(kg.load_node_by_uri(str(NODE))) is AbstractAssetProperty
+
+    # the specific model's field is refused, not "updated" without a write
+    with pytest.raises(InvalidNode):
+        kg.update_node({"uri": str(NODE), "streamingTopic": "sensors/new"})
+    kg.update_node({"uri": str(NODE), "label": "renamed"})
+    assert [str(o) for o in graph.objects(NODE, RDFS.label)] == ["renamed"]
