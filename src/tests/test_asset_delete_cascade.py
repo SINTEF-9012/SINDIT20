@@ -7,15 +7,16 @@ canvas, and an MQTT property kept its runtime, writing every message into the
 graph. Now the properties that no other node of the caller's workspace
 references (another asset or collection, a relationship) are deleted with it,
 each with the cleanup of its own delete: its runtime stops and it is
-unpublished from the caller's dataspaces that list it. Members are deleted
-before their collection, and the properties before the asset, so a delete
-that fails part-way is finished by sending it again.
+unpublished from the caller's dataspaces that list it. Properties listed
+through inline (blank-node) collections count too, and the inline
+collections nothing else refers to go with the asset. Runtimes and offers
+are cleaned up first, then one update deletes everything, so a delete that
+fails is finished by sending it again.
 
 The routes are tested over HTTP as in test_workspace_isolation.py, whose
 fixtures run the SPARQL on an in-memory rdflib dataset and replace the MQTT
 client.
 """
-
 
 import types
 
@@ -48,6 +49,7 @@ MEMBER = EX + "pump-speed"
 RELATED = EX + "pump-flow"
 PREDICTION = EX + "pump-wear"
 OTHER_PREDICTION = EX + "valve-wear"
+PENDING = GRAPH_MODEL.pendingInlineDelete
 
 
 @pytest.fixture
@@ -283,21 +285,22 @@ def test_a_failed_dataspace_read_deletes_nothing(cascade, monkeypatch):
 
 
 @pytest.mark.parametrize("applied", [False, True], ids=["refused", "applied"])
-@pytest.mark.parametrize("failing", [MEMBER, COLLECTION, ASSET])
-def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
-    cascade, monkeypatch, failing, applied
-):
-    """Whichever node's graph delete fails, also after the graph applied it
-    (an answer lost), the asset is still stored with what is left of its own
-    properties, the failed node's runtime is stopped and its offer withdrawn,
-    and sending the delete again removes the rest. A runtime a refresh started
-    meanwhile is stopped too."""
+def test_a_delete_that_fails_is_finished_by_a_retry(cascade, monkeypatch, applied):
+    """The asset, its properties and its inline collections are deleted in
+    one update. When it fails, also after the graph applied it (an answer
+    lost), every runtime is stopped and every offer withdrawn, a runtime a
+    refresh started meanwhile too, and the graph holds all of them or none:
+    sending the delete again removes the rest."""
     env = cascade
-    _mqtt_properties(env, "alice", OWN, MEMBER)
+    _mqtt_properties(env, "alice", OWN, MEMBER, RELATED)
     _post(env, "alice", "/kg/property_collection", _collection(COLLECTION, MEMBER))
     _post(env, "alice", "/kg/asset", _asset(ASSET, COLLECTION, OWN))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(
+        graph, COLLECTION, RELATED, predicate=GRAPH_MODEL.collectionProperties
+    )
     connector_class = type(_in_graph(env, "alice"))
-    delete_node = connector_class.delete_node
+    delete_with_owned = connector_class.delete_with_owned
     unpublished = []
     monkeypatch.setattr(
         env.kg_endpoints,
@@ -310,39 +313,36 @@ def test_a_delete_that_fails_part_way_is_finished_by_a_retry(
         lambda uri, dataspaces, *, workspace_uri: unpublished.append(uri),
     )
 
-    def failing_delete(self, node_uri, **kwargs):
-        if str(node_uri) != failing:
-            return delete_node(self, node_uri, **kwargs)
-        if failing == MEMBER:
-            # A refresh starts the property again before the graph delete.
-            env.connectors.update_property_node(
-                self.load_node_by_uri(MEMBER), username="alice", kg_connector=self
-            )
-            assert _running(env, "alice", MEMBER) is not None
+    def failing_delete(self, node, owned):
+        # A refresh starts a property again before the graph delete.
+        env.connectors.update_property_node(
+            self.load_node_by_uri(MEMBER), username="alice", kg_connector=self
+        )
+        assert _running(env, "alice", MEMBER) is not None
         if applied:
-            delete_node(self, node_uri, **kwargs)
+            delete_with_owned(self, node, owned)
         raise RuntimeError("graph unavailable")
 
-    monkeypatch.setattr(connector_class, "delete_node", failing_delete)
+    monkeypatch.setattr(connector_class, "delete_with_owned", failing_delete)
     response = env.client.delete(
         "/kg/node", params={"node_uri": ASSET}, headers=_auth(env, "alice")
     )
     assert response.status_code == 500
-    assert _stored(env, "alice", failing) is not applied
-    assert failing in unpublished
-    if failing == MEMBER:
-        assert _running(env, "alice", MEMBER) is None
-    if failing != ASSET or not applied:
-        assert _stored(env, "alice", ASSET)
+    assert sorted(unpublished) == sorted([ASSET, COLLECTION, MEMBER, OWN, RELATED])
+    for uri in (MEMBER, OWN, RELATED):
+        assert _running(env, "alice", uri) is None, uri
+    for uri in (ASSET, COLLECTION, MEMBER, OWN, RELATED):
+        assert _stored(env, "alice", uri) is not applied, uri
+    assert ((inline, None, None) in graph) is not applied
 
-    monkeypatch.setattr(connector_class, "delete_node", delete_node)
-    if failing != ASSET or not applied:
+    monkeypatch.setattr(connector_class, "delete_with_owned", delete_with_owned)
+    if not applied:
         _delete(env, "alice", ASSET)
 
-    for uri in (ASSET, COLLECTION, MEMBER, OWN):
+    for uri in (ASSET, COLLECTION, MEMBER, OWN, RELATED):
         assert not _stored(env, "alice", uri), uri
-    assert _running(env, "alice", OWN) is None
-    assert _running(env, "alice", MEMBER) is None
+    assert (inline, None, None) not in graph
+    assert not list(graph.triples((None, PENDING, None)))
 
 
 def test_a_property_an_ai_inference_property_reads_survives(cascade):
@@ -367,9 +367,9 @@ def test_a_property_an_ai_inference_property_reads_survives(cascade):
 
 
 def test_only_named_members_that_are_known_properties_go(cascade):
-    """A blank-node member and a member of no known class stay as they are,
-    and a literal naming a property is no link to it: the asset is deleted
-    and the property the literal names stays."""
+    """A blank-node member goes with the asset, a member of no known class
+    stays as it is, and a literal naming a property is no link to it: the
+    asset is deleted and the property the literal names stays."""
     env = cascade
     _mqtt_properties(env, "alice", OWN, SHARED)
     _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
@@ -385,6 +385,7 @@ def test_only_named_members_that_are_known_properties_go(cascade):
 
     assert not _stored(env, "alice", ASSET)
     assert not _stored(env, "alice", OWN)
+    assert (blank, None, None) not in graph
     assert (unknown, None, None) in graph
     assert _stored(env, "alice", SHARED)
     assert _running(env, "alice", SHARED) is not None
@@ -401,25 +402,222 @@ def _inline_collection(graph, owner, *members, predicate=GRAPH_MODEL.assetProper
     return collection
 
 
-def test_inline_collections_and_what_they_list_stay(cascade):
-    """Inline (blank-node) collections are not followed (B5.4 narrowed by the
-    owner): the asset's inline collection stays unchanged, and so do the
-    properties it lists, also one the asset lists directly too."""
+def _triples_of(graph, node):
+    return set(graph.triples((node, None, None))) | set(
+        graph.triples((None, None, node))
+    )
+
+
+def test_an_inline_collection_goes_with_its_unshared_properties(cascade):
+    """The asset's inline (blank-node) collection goes with it, and so do the
+    properties it lists that nothing else refers to (runtimes stopped). A
+    property another asset's inline collection lists stays, and that
+    collection is unchanged; deleting that asset too deletes it."""
     env = cascade
     _mqtt_properties(env, "alice", OWN, MEMBER, SHARED)
-    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN, SHARED))
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
     graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
-    inline = _inline_collection(graph, ASSET, MEMBER, SHARED)
-    before = set(graph.triples((inline, None, None)))
+    inline = _inline_collection(graph, ASSET, MEMBER, SHARED, OWN)
+    graph.add((inline, RDFS.label, Literal("readings")))
+    others = _inline_collection(graph, OTHER_ASSET, SHARED)
+    before = _triples_of(graph, others)
 
     _delete(env, "alice", ASSET)
 
-    assert not _stored(env, "alice", ASSET)
+    assert _triples_of(graph, inline) == set()
+    for uri in (ASSET, OWN, MEMBER):
+        assert not _stored(env, "alice", uri), uri
+        assert _running(env, "alice", uri) is None, uri
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
+    assert _triples_of(graph, others) == before
+
+    _delete(env, "alice", OTHER_ASSET)
+
+    assert _triples_of(graph, others) == set()
+    assert not _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is None
+    assert not list(graph.triples((None, PENDING, None)))
+
+
+def test_a_collections_inline_collections_go_with_it(cascade):
+    """Deleting a named collection takes its inline collections and their
+    unshared properties too."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/property_collection", _collection(COLLECTION))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    inline = _inline_collection(
+        graph, COLLECTION, MEMBER, predicate=GRAPH_MODEL.collectionProperties
+    )
+
+    _delete(env, "alice", COLLECTION)
+
+    assert _triples_of(graph, inline) == set()
+    assert not _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is None
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["owned", "referred"])
+def test_nested_inline_collections(cascade, kept):
+    """asset -> inline -> inline -> property: all go with the asset. When
+    another asset refers to the inner collection (any predicate), it stays
+    with its property; the outer one goes."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    outer = _inline_collection(graph, ASSET)
+    inner = _inline_collection(
+        graph, outer, MEMBER, predicate=GRAPH_MODEL.collectionProperties
+    )
+    if kept:
+        graph.add((URIRef(OTHER_ASSET), RDFS.seeAlso, inner))
+    before = set(graph.triples((inner, None, None)))
+
+    _delete(env, "alice", ASSET)
+
+    assert _triples_of(graph, outer) == set()
+    assert _stored(env, "alice", MEMBER) is kept
+    assert (_running(env, "alice", MEMBER) is not None) is kept
+    if kept:
+        assert set(graph.triples((inner, None, None))) == before
+    else:
+        assert _triples_of(graph, inner) == set()
+    assert not list(graph.triples((None, PENDING, None)))
+
+
+def test_what_a_staying_inline_collection_lists_stays(cascade):
+    """asset -> inline -> inline -> inline -> property, another asset refers
+    to the outermost: all three stay, with their property, unchanged."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    outer = _inline_collection(graph, ASSET)
+    middle = _inline_collection(
+        graph, outer, predicate=GRAPH_MODEL.collectionProperties
+    )
+    inner = _inline_collection(
+        graph, middle, MEMBER, predicate=GRAPH_MODEL.collectionProperties
+    )
+    graph.add((URIRef(OTHER_ASSET), RDFS.seeAlso, outer))
+    before = {
+        node: set(graph.triples((node, None, None))) for node in (outer, middle, inner)
+    }
+
+    _delete(env, "alice", ASSET)
+
+    for node, triples in before.items():
+        assert set(graph.triples((node, None, None))) == triples
+    assert _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is not None
+    assert not list(graph.triples((None, PENDING, None)))
+
+
+def test_an_inline_collection_reached_two_ways_goes_once_all_go(cascade):
+    """The asset lists a named collection and an inline one; the named
+    collection lists a second inline collection, which the first refers to
+    (``rdfs:seeAlso``). Both inline collections go, and the property the
+    second lists (round 6 on !50: it was left listed by an orphan)."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/property_collection", _collection(COLLECTION))
+    _post(env, "alice", "/kg/asset", _asset(ASSET, COLLECTION))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    first = _inline_collection(graph, ASSET)
+    second = _inline_collection(
+        graph, COLLECTION, MEMBER, predicate=GRAPH_MODEL.collectionProperties
+    )
+    graph.add((first, RDFS.seeAlso, second))
+
+    _delete(env, "alice", ASSET)
+
+    for inline in (first, second):
+        assert _triples_of(graph, inline) == set()
+    for uri in (ASSET, COLLECTION, MEMBER):
+        assert not _stored(env, "alice", uri), uri
+    assert _running(env, "alice", MEMBER) is None
+
+
+def test_inline_collections_referring_to_each_other_go_together(cascade):
+    """Two inline collections of the asset that refer to each other go;
+    nothing that stays refers to them."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    first = _inline_collection(graph, ASSET)
+    second = _inline_collection(
+        graph, first, MEMBER, predicate=GRAPH_MODEL.collectionProperties
+    )
+    graph.add((second, RDFS.seeAlso, first))
+
+    _delete(env, "alice", ASSET)
+
+    for inline in (first, second):
+        assert _triples_of(graph, inline) == set()
+    assert not _stored(env, "alice", MEMBER)
+
+
+def test_unrelated_and_marked_nodes_are_left_alone(cascade):
+    """An orphaned inline collection, and nodes (named or blank) that carry
+    the mark predicate already, keep all their triples (round 5 and 6 on
+    !50: a fixed mark deleted them)."""
+    env = cascade
+    _mqtt_properties(env, "alice", OWN, MEMBER)
+    _post(env, "alice", "/kg/asset", _asset(ASSET, OWN))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    _inline_collection(graph, ASSET)
+    orphan = BNode()
+    graph.add((orphan, RDF.type, GRAPH_MODEL.PropertyCollection))
+    graph.add((orphan, GRAPH_MODEL.collectionProperties, URIRef(MEMBER)))
+    named = URIRef(EX + "imported")
+    marked = BNode()
+    for node in (named, marked):
+        graph.add((node, PENDING, Literal(True)))
+        graph.add((node, RDFS.label, Literal("imported")))
+    before = {node: _triples_of(graph, node) for node in (orphan, named, marked)}
+
+    _delete(env, "alice", ASSET)
+
     assert not _stored(env, "alice", OWN)
-    assert set(graph.triples((inline, None, None))) == before
-    for uri in (MEMBER, SHARED):
-        assert _stored(env, "alice", uri), uri
-        assert _running(env, "alice", uri) is not None, uri
+    for node, triples in before.items():
+        assert _triples_of(graph, node) == triples
+    assert _stored(env, "alice", MEMBER)
+    assert _running(env, "alice", MEMBER) is not None
+
+
+def test_a_relationship_to_an_inline_collection(cascade):
+    """A relationship between the asset and its inline collection goes with
+    them; one from another asset keeps the collection and its property."""
+    env = cascade
+    _mqtt_properties(env, "alice", MEMBER, SHARED)
+    _post(env, "alice", "/kg/asset", _asset(ASSET))
+    _post(env, "alice", "/kg/asset", _asset(OTHER_ASSET))
+    graph = env.kg_service.dataset.graph(URIRef(env.workspaces["alice"]))
+    own = _inline_collection(graph, ASSET, MEMBER)
+    kept = _inline_collection(graph, ASSET, SHARED)
+    for uri, source, target in (
+        (EX + "pump-uses", ASSET, own),
+        (EX + "valve-uses", OTHER_ASSET, kept),
+    ):
+        relationship = URIRef(uri)
+        graph.add((relationship, RDF.type, GRAPH_MODEL.UsesRelationship))
+        graph.add((relationship, GRAPH_MODEL.relationshipSource, URIRef(source)))
+        graph.add((relationship, GRAPH_MODEL.relationshipTarget, target))
+
+    _delete(env, "alice", ASSET)
+
+    assert _triples_of(graph, own) == set()
+    assert not _stored(env, "alice", MEMBER)
+    assert not _stored(env, "alice", EX + "pump-uses")
+    assert (kept, GRAPH_MODEL.collectionProperties, URIRef(SHARED)) in graph
+    assert _stored(env, "alice", SHARED)
+    assert _running(env, "alice", SHARED) is not None
 
 
 def test_only_an_assets_and_a_collections_own_lists_are_followed(cascade):

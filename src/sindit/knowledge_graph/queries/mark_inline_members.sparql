@@ -1,0 +1,29 @@
+# Mark, with this delete's own [mark], the blank-node (inline) members of
+# the nodes deleted ([owner_lists]: each with the list it owns, an asset's
+# assetProperties, a collection's collectionProperties) and of the marked
+# inline property collections: one level of nesting per run. Run in the same
+# update request as prune_inline_marks.sparql and delete_marked_inline.sparql,
+# which deletes every node still marked, so no mark outlives the request
+# (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+INSERT {
+  GRAPH [graph_uri] {
+    ?inline sindit:pendingInlineDelete [mark] .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    {
+      VALUES (?owner ?list) { [owner_lists] }
+      ?owner ?list ?inline .
+    }
+    UNION
+    {
+      ?owner sindit:pendingInlineDelete [mark] ;
+        a sindit:PropertyCollection ;
+        sindit:collectionProperties ?inline .
+    }
+    FILTER (isBlank(?inline))
+  }
+}

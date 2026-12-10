@@ -1,0 +1,28 @@
+# The links into the blank nodes of the workspace graph (inline nodes, saved
+# without a URI) by any predicate, the links from blank nodes to named nodes,
+# and the relationship ends of the nodes that refer to a blank node, as
+# (subject, predicate, object), in one result so that blank nodes can be told
+# apart (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+SELECT DISTINCT ?s ?p ?o
+WHERE {
+  GRAPH [graph_uri] {
+    {
+      ?s ?p ?o .
+      FILTER (isBlank(?o))
+    }
+    UNION
+    {
+      ?s ?p ?o .
+      FILTER (isBlank(?s) && isIRI(?o))
+    }
+    UNION
+    {
+      ?s ?link ?inline .
+      FILTER (isBlank(?inline))
+      ?s ?p ?o .
+      FILTER (?p IN (sindit:relationshipSource, sindit:relationshipTarget))
+    }
+  }
+}
