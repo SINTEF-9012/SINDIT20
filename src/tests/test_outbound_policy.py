@@ -777,6 +777,114 @@ def test_an_mqtt_or_postgresql_host_given_as_url_is_not_saved(harness, policy):
         assert response.status_code == 422, response.text
 
 
+def _patch_connection(harness, monkeypatch, stored, body, query=""):
+    """Store connection ``stored``, send ``body`` to ``POST /kg/node``;
+    the response, the connection as stored after it, and the runtimes
+    rebuilt (the hosts given to ``update_connection_node``)."""
+    from sindit.knowledge_graph.graph_model import Connection
+
+    rebuilt = []
+    monkeypatch.setattr(
+        sys.modules["sindit.api.kg_endpoints"],
+        "update_connection_node",
+        lambda node, **kw: rebuilt.append(str(node.host)),
+    )
+    uri = EX + "patched-connection"
+    kg = harness.kg.for_graph(harness.workspaces["alice"])
+    kg.save_node(Connection(uri=uri, port=1883, **stored))
+    response = harness.client.post(
+        "/kg/node" + query,
+        json={"uri": uri, **body},
+        headers=_auth(harness, "alice"),
+    )
+    return response, kg.load_node_by_uri(uri), rebuilt
+
+
+@pytest.mark.parametrize("kind", ["mqtt", "postgresql", "MQTT"])
+@pytest.mark.parametrize(
+    "host", ["http://public.test", "https://public.test:8883", "http://internal.test"]
+)
+def test_an_mqtt_or_postgresql_host_patched_to_a_url_is_not_saved(
+    harness, policy, monkeypatch, kind, host
+):
+    """B6.5: the host of a stored MQTT or PostgreSQL connection is checked
+    with its type, as on create: a URL is refused (422), nothing changes."""
+    response, stored, rebuilt = _patch_connection(
+        harness, monkeypatch, {"type": kind, "host": "public.test"}, {"host": host}
+    )
+
+    assert response.status_code == 422, response.text
+    assert str(stored.host) == "public.test"
+    assert rebuilt == []
+
+
+@pytest.mark.parametrize("query", ["", "?overwrite=false"])
+def test_a_type_patched_to_mqtt_checks_the_stored_host(
+    harness, policy, monkeypatch, query
+):
+    """A new type is checked with the stored host: an InfluxDB connection
+    with a URL host cannot become an MQTT connection (also when the type is
+    added rather than replaced)."""
+    response, stored, rebuilt = _patch_connection(
+        harness,
+        monkeypatch,
+        {"type": "influxdb", "host": "http://public.test"},
+        {"type": "mqtt"},
+        query,
+    )
+
+    assert response.status_code == 422, response.text
+    assert str(stored.type) == "influxdb"
+    assert rebuilt == []
+
+
+def test_a_url_host_is_saved_with_a_new_type_that_takes_one(
+    harness, policy, monkeypatch
+):
+    """The new type, not the stored one, decides when the body changes both:
+    an MQTT connection made an InfluxDB one with a URL host is saved and its
+    runtime rebuilt (B3.3)."""
+    response, stored, rebuilt = _patch_connection(
+        harness,
+        monkeypatch,
+        {"type": "mqtt", "host": "public.test"},
+        {"type": "influxdb", "host": "http://public.test:8086"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert (str(stored.type), str(stored.host)) == (
+        "influxdb",
+        "http://public.test:8086",
+    )
+    assert rebuilt == ["http://public.test:8086"]
+
+
+@pytest.mark.parametrize("kind", ["mqtt", "postgresql"])
+def test_an_allowed_host_is_saved_and_the_runtime_rebuilt(
+    harness, policy, monkeypatch, kind
+):
+    policy("10.0.0.0/8")
+    response, stored, rebuilt = _patch_connection(
+        harness, monkeypatch, {"type": kind, "host": "public.test"}, {"host": PRIVATE}
+    )
+
+    assert response.status_code == 200, response.text
+    assert str(stored.host) == PRIVATE
+    assert rebuilt == [PRIVATE]
+
+
+def test_a_patched_host_of_a_missing_node_answers_as_before(harness, policy):
+    """No stored connection to take the type from: the host is checked as
+    any host, and a node that is not stored answers 404."""
+    for host, status in (("internal.test", 422), ("http://public.test", 404)):
+        response = harness.client.post(
+            "/kg/node",
+            json={"uri": EX + "not-stored", "host": host},
+            headers=_auth(harness, "alice"),
+        )
+        assert response.status_code == status, response.text
+
+
 def test_an_on_demand_inference_of_a_refused_deployment_answers_422(
     harness, policy, monkeypatch
 ):

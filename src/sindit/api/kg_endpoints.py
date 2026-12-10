@@ -42,7 +42,12 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
-from sindit.knowledge_graph.kg_connector import NodeExists, SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import (
+    NodeExists,
+    NodeNotFound,
+    SINDITKGConnector,
+)
+from sindit.common.semantic_knowledge_graph.rdf_model import UnknownNodeClass
 from sindit.api.advanced_search_params import reject_filtering_condition
 from sindit.knowledge_graph.sparql_values import SearchOperator
 from sindit.connectors.streaming_path import (
@@ -320,7 +325,7 @@ def create_connection(
     _check_streaming_paths(node)
     try:
         # A host the outbound policy refuses: 422, nothing saved (BE-69).
-        check_configured(node.host, bare=str(node.type).lower() in _BARE_HOSTS)
+        _check_connection_host(node.host, [node.type])
         result = workspace.kg.save_node(node, overwrite=overwrite)
         if result:
             # Start connection asynchronously
@@ -422,6 +427,43 @@ def create_database_property(
 
 # Connection types whose host is a host name or address, never a URL.
 _BARE_HOSTS = frozenset({"mqtt", "postgresql"})
+
+
+def _check_connection_host(host, types) -> None:
+    """Refuse (``DestinationRefused``) a connection's ``host`` that the
+    outbound policy refuses, or that is a URL while one of ``types`` takes a
+    host name or address only (BE-69)."""
+    bare = any(str(kind).lower() in _BARE_HOSTS for kind in types)
+    check_configured(host, bare=bare)
+
+
+def _check_patched_host(node: dict, overwrite: bool, kg: SINDITKGConnector) -> None:
+    """For ``POST /kg/node``: refuse the ``host`` of a connection as its
+    create route does, with the type it has after the update (the body's,
+    else the stored one; with ``overwrite`` false both, as both are kept).
+    A new type is also checked with the stored host it keeps (B6.5). A node
+    that is not a stored connection has its ``host`` checked as any host;
+    the update reports what else is wrong with it."""
+    if "host" not in node and "type" not in node:
+        return
+    stored = None
+    uri = node.get("uri")
+    if isinstance(uri, str):
+        try:
+            stored = kg.load_node_by_uri(uri)
+        except (NodeNotFound, UnknownNodeClass):
+            pass
+    if not isinstance(stored, Connection):
+        check_configured(node.get("host"))
+        return
+    types = [stored.type]
+    if "type" in node:
+        types = [node["type"]] + ([] if overwrite else types)
+    hosts = [node["host"]] if "host" in node else []
+    if "type" in node and ("host" not in node or not overwrite):
+        hosts.append(stored.host)
+    for host in hosts:
+        _check_connection_host(host, types)
 
 
 def _check_streaming_paths(node) -> None:
@@ -686,7 +728,7 @@ def update_node(
         # A destination the outbound policy refuses: 422, nothing changed
         # (BE-69). Running AI invokers and dataspace connectors are not
         # rebuilt by this route, so their new endpoint is checked here.
-        check_configured(node.get("host"))
+        _check_patched_host(node, overwrite, workspace.kg)
         check_configured(node.get("endpointUrl"), url=True)
         check_configured(node.get("endpoint"), url=True)
         changed = set()
