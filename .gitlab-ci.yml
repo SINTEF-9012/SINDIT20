@@ -302,6 +302,9 @@ docker-build-keycloak:
 push-to-github:
   stage: build
   image: alpine:latest
+  variables:
+    # The mirror needs every commit GitHub lacks, not the default shallow clone.
+    GIT_DEPTH: "0"
   before_script:
     - apk add --no-cache git openssh
     - git config --global user.email "ci@sindit.com"
