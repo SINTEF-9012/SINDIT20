@@ -1,5 +1,5 @@
-"""The paged list routes and ``GET /kg/node`` bound ``depth`` (B6.11,
-decision 37).
+"""The paged list routes, ``GET /kg/node`` and the AI single-node routes
+bound ``depth`` (B6.11, B6.12, decision 37).
 
 ``limit`` bounds the items of a page (B6.7), but each item loads the nodes
 it links to up to ``depth``. ``depth`` up to 5 works as before; a larger one
@@ -10,6 +10,8 @@ import pytest
 
 import tests.test_workspace_isolation as isolation
 from sindit.api.paging import MAX_DEPTH
+from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
+from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.graph_model import AbstractAsset
 
 api = isolation.api  # fixture: the API modules with stand-ins
@@ -24,11 +26,20 @@ LIST_ROUTES = {
     "/ai_inference/properties": {},
     "/ai_deployment/deployments": {},
 }
-BOUNDED_ROUTES = {**LIST_ROUTES, "/kg/node": {"node_uri": NODE_URI}}
+# The single-node routes and the class of the node each one returns.
+NODE_ROUTES = {
+    "/kg/node": AbstractAsset,
+    "/ai_inference/property": AIInferenceProperty,
+    "/ai_deployment/deployment": AIModelDeployment,
+}
+BOUNDED_ROUTES = {
+    **LIST_ROUTES,
+    **{path: {"node_uri": NODE_URI} for path in NODE_ROUTES},
+}
 
-# ``depth`` query parameters left unbounded: the callback's is ignored
-# (deprecated); the AI single-node routes are not in B6.11.
-UNBOUNDED = {"/dataspace/node", "/ai_inference/property", "/ai_deployment/deployment"}
+# The one ``depth`` query parameter left unbounded: the callback's, which is
+# ignored (deprecated).
+UNBOUNDED = {"/dataspace/node"}
 
 
 def test_max_depth_is_the_decided_bound():
@@ -36,9 +47,11 @@ def test_max_depth_is_the_decided_bound():
 
 
 @pytest.fixture
-def loads(monkeypatch):
-    """The depth each node load is asked for."""
+def loads(monkeypatch, request):
+    """The depth each node load is asked for; a single node is loaded as the
+    class its route returns."""
     depths = []
+    node_class = NODE_ROUTES.get(request.node.callspec.params["path"])
     connector = isolation.SINDITKGConnector
 
     def record(original):
@@ -53,7 +66,7 @@ def loads(monkeypatch):
 
     def load_node(self, node_uri, depth=1, **kwargs):
         depths.append(depth)
-        return AbstractAsset(uri=node_uri, label="asset")
+        return node_class(uri=node_uri, label="node")
 
     monkeypatch.setattr(connector, "load_node_by_uri", load_node)
     return depths
@@ -68,7 +81,7 @@ def test_depth_at_the_bound_works(fresh, loads, path):
     )
 
     assert response.status_code == 200, response.text
-    if path == "/kg/node":
+    if path in NODE_ROUTES:
         assert response.json()["uri"] == NODE_URI
         assert loads == [MAX_DEPTH]
     else:
@@ -115,6 +128,8 @@ def test_defaults_are_unchanged(api):
         "/kg/advanced_search_node": 1,
         "/ai_inference/properties": 2,
         "/ai_deployment/deployments": 2,
+        "/ai_inference/property": 2,
+        "/ai_deployment/deployment": 2,
     }
 
 
