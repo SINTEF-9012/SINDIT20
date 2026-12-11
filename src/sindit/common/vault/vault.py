@@ -78,6 +78,14 @@ def check_vault_owner(username) -> str:
     return username
 
 
+class SecretNotFound(LookupError):
+    """No secret is stored at the path a delete names (B6.13, decision 41).
+    The message names neither the path nor the vault's owner."""
+
+    def __init__(self):
+        super().__init__("No secret is stored at this path")
+
+
 class VaultFileError(RuntimeError):
     """A file vault exists but cannot be read or parsed.
 
@@ -121,9 +129,9 @@ class Vault:
         """
         Delete a secret from the vault
         :param secretPath: The path to the secret
-        :return: True if the secret was deleted successfully, False otherwise
+        :return: True if the secret was deleted
+        :raises SecretNotFound: if nothing is stored at the path
         """
-
         pass
 
     def listSecretPaths(self):
@@ -208,7 +216,9 @@ class FsVault(Vault):
 
     def deleteSecret(self, secretPath) -> bool:
         with self._lock:
-            previous = self.configs[secretPath]
+            previous = self.configs.get(secretPath)
+            if previous is None:
+                raise SecretNotFound()
             del self.configs[secretPath]
             try:
                 self._save()
@@ -260,7 +270,14 @@ class HashiCorpVault(Vault):
         return True
 
     def deleteSecret(self, secretPath) -> bool:
+        """Delete every version and the metadata of *secretPath*; a path
+        without metadata (what LIST shows) raises :class:`SecretNotFound`,
+        as in the file vault, since KV deletes a missing path without error."""
         check_secret_path(secretPath)
+        try:
+            self.client.secrets.kv.v2.read_secret_metadata(path=secretPath)
+        except hvac.exceptions.InvalidPath:
+            raise SecretNotFound() from None
         self.client.secrets.kv.v2.delete_metadata_and_all_versions(path=secretPath)
         return True
 

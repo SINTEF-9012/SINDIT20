@@ -1,7 +1,12 @@
 import requests
 from fastapi import Body, HTTPException, Depends
 from pydantic import BaseModel
-from sindit.common.vault.vault import InvalidSecretPath, VaultFileError
+from sindit.common.vault.vault import (
+    InvalidSecretPath,
+    SecretNotFound,
+    VaultFileError,
+    check_secret_path,
+)
 from sindit.initialize_vault import vault_service
 from sindit.util.log import logger
 from sindit.api.authentication_endpoints import User, get_current_active_user
@@ -78,6 +83,71 @@ def store_secret(
         # Neither the path (the caller's text) nor the value is logged.
         # Only the error type: backend errors can quote the path (BE-32).
         raise api_error(e, "storing a secret")
+
+
+class DeleteSecretRequest(BaseModel):
+    secret_path: str
+
+
+@app.delete(
+    "/vault/secret",
+    tags=["Vault"],
+    responses={
+        200: {
+            "description": "The secret was deleted",
+            "content": {"application/json": {"example": {"result": True}}},
+        },
+        400: {
+            "description": "The path breaks the secret path rules",
+            "content": {
+                "application/json": {
+                    "example": {"detail": "A secret path has an empty segment"}
+                }
+            },
+        },
+        404: {
+            "description": "No secret is stored at this path in the caller's vault",
+            "content": {
+                "application/json": {"example": {"detail": "Secret not found"}}
+            },
+        },
+        500: STORAGE_ERROR,
+    },
+)
+def delete_secret(
+    payload: DeleteSecretRequest = Body(...),
+    current_user: User = Depends(get_current_active_user),
+) -> dict:
+    """
+    Delete a secret from the caller's own vault (B6.13).
+
+    Send ``{"secret_path": ...}`` as the JSON body, as for ``POST
+    /vault/secret``; query parameters are ignored, and without the body the
+    answer is 422 (decision 40). A path not stored in the caller's vault
+    answers 404 (decision 41). The secret is deleted even if nodes still name
+    it: their connectors keep running and are not started again until it is
+    stored again (decision 42).
+    """
+    try:
+        # 400 before the vault is opened; the file vault itself deletes
+        # older keys literally, which this route does not reach.
+        secret_path = check_secret_path(payload.secret_path)
+        result = vault_service.get_vault(current_user.username).deleteSecret(
+            secret_path
+        )
+        return {"result": result}
+    except SecretNotFound:
+        raise HTTPException(status_code=404, detail="Secret not found")
+    except requests.RequestException as e:
+        raise api_error(e, "deleting a secret")
+    except (VaultFileError, OSError) as e:
+        raise _storage_error("deleting a secret", e)
+    except InvalidSecretPath as e:
+        logger.error("Error deleting a secret (%s)", type(e).__name__)
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        # Neither the path nor the username is logged (B4.2, B6.2).
+        raise api_error(e, "deleting a secret")
 
 
 @app.get(
