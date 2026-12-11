@@ -12,7 +12,7 @@ from sindit.util.log import logger
 from sindit.api.authentication_endpoints import User, get_current_active_user
 
 from sindit.api.api import app
-from sindit.api.errors import api_error
+from sindit.api.errors import SERVICE_UNAVAILABLE, api_error
 
 STORAGE_ERROR = {
     "description": "The vault's storage could not be read or written",
@@ -112,6 +112,12 @@ class DeleteSecretRequest(BaseModel):
             },
         },
         500: STORAGE_ERROR,
+        503: {
+            "description": "HashiCorp Vault cannot be reached",
+            "content": {
+                "application/json": {"example": {"detail": SERVICE_UNAVAILABLE}}
+            },
+        },
     },
 )
 def delete_secret(

@@ -763,7 +763,44 @@ def test_delete_route_documents_a_body_and_no_query_parameters(routes):
     assert body["required"] is True
     schema = body["content"]["application/json"]["schema"]
     assert schema == {"$ref": "#/components/schemas/DeleteSecretRequest"}
-    assert {"200", "400", "404", "422", "500"} <= set(operation["delete"]["responses"])
+    responses = set(operation["delete"]["responses"])
+    assert {"200", "400", "404", "422", "500", "503"} <= responses
+
+
+def test_hashicorp_concurrent_deletes_of_one_secret_answer_one_not_found(
+    hashicorp, kv, monkeypatch
+):
+    """Both deletes could read the metadata before either deleted it, and KV
+    deletes a missing path without error: both succeeded (review of !65)."""
+    read = kv.read_secret_metadata
+    both_read = threading.Event()
+    readers = []
+
+    def slow_read(path):
+        result = read(path)
+        readers.append(path)
+        if len(readers) == 2:
+            both_read.set()
+        both_read.wait(timeout=0.5)  # Long enough for the other to read too.
+        return result
+
+    monkeypatch.setattr(kv, "read_secret_metadata", slow_read)
+    alice = hashicorp.get_vault("alice")
+    outcomes = []
+
+    def delete_key():
+        try:
+            outcomes.append(alice.deleteSecret("key"))
+        except vault_module.SecretNotFound:
+            outcomes.append("not found")
+
+    threads = [threading.Thread(target=delete_key) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert sorted(outcomes, key=str) == [True, "not found"]
+    assert "alice/key" not in kv.data
 
 
 @pytest.fixture

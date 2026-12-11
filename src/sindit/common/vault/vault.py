@@ -7,6 +7,7 @@ from urllib.parse import unquote
 import hvac
 from jproperties import Properties, PropertyError
 from sindit.util.log import account_ref, logger, redact_url
+from sindit.util.runtime_registry import KeyLocks
 from sindit.util.private_file import (
     NotDurableError,
     read_private_file,
@@ -247,6 +248,9 @@ class HashiCorpVault(Vault):
         self.vaultUrl = vaultUrl
         self.token = token
         self.client = hvac.Client(url=vaultUrl, token=token)
+        # A delete's check and delete of one path run one at a time, so of
+        # two deletes of a secret one answers "not found" (decision 41).
+        self._delete_locks = KeyLocks()
         # Without user info, query and fragment: the URL may carry a proxy's
         # credentials (B6.2).
         logger.info("Connected to HashiCorp Vault at %s", redact_url(vaultUrl))
@@ -272,13 +276,17 @@ class HashiCorpVault(Vault):
     def deleteSecret(self, secretPath) -> bool:
         """Delete every version and the metadata of *secretPath*; a path
         without metadata (what LIST shows) raises :class:`SecretNotFound`,
-        as in the file vault, since KV deletes a missing path without error."""
+        as in the file vault, since KV deletes a missing path without error.
+        Deletes of one path by this process run one at a time; other backend
+        processes are not covered (one backend process per repository)."""
         check_secret_path(secretPath)
-        try:
-            self.client.secrets.kv.v2.read_secret_metadata(path=secretPath)
-        except hvac.exceptions.InvalidPath:
-            raise SecretNotFound() from None
-        self.client.secrets.kv.v2.delete_metadata_and_all_versions(path=secretPath)
+        kv = self.client.secrets.kv.v2
+        with self._delete_locks.hold(secretPath):
+            try:
+                kv.read_secret_metadata(path=secretPath)
+            except hvac.exceptions.InvalidPath:
+                raise SecretNotFound() from None
+            kv.delete_metadata_and_all_versions(path=secretPath)
         return True
 
     def listSecretPaths(self):
