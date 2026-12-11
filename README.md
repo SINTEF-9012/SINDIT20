@@ -233,7 +233,7 @@ An S3 object property (`POST /kg/s3_object`) refers to an object (`bucket`, `key
 
 ### Paged lists
 
-`GET /kg/nodes`, `/kg/nodes_by_type`, `/kg/advanced_search_node`, `/kg/relationship`, `/ai_inference/properties`, `/ai_deployment/deployments` and `/dataspace` return one page: `skip` items are left out and at most `limit` (default 10) returned. `limit` is at most 1000; a larger value answers 422 (FastAPI's validation error for `limit`), it is not lowered. The bound counts the listed items; nodes they link to are loaded with them, up to `depth`. Read longer lists page by page.
+`GET /kg/nodes`, `/kg/nodes_by_type`, `/kg/advanced_search_node`, `/kg/relationship`, `/ai_inference/properties`, `/ai_deployment/deployments` and `/dataspace` return one page: `skip` items are left out and at most `limit` (default 10) returned. `limit` is at most 1000; a larger value answers 422 (FastAPI's validation error for `limit`), it is not lowered. The bound counts the listed items; nodes they link to are loaded with them, up to `depth`. `depth` is at most 5 on these routes and on `GET /kg/node`; a larger value answers 422, it is not lowered (the defaults are unchanged). Read longer lists page by page.
 
 ### Creating nodes
 
@@ -302,6 +302,7 @@ An entry with `"disabled": true` gets no token: its login answers 401, as a wron
 
 ## Changelog
 
+- **Changed: `depth` is at most 5 on the node lists and `GET /kg/node`** (B6.11, decision 37). `limit` bounded the items of a page, but each item loaded the nodes it links to at any `depth`. A `depth` above 5 now answers 422 and nothing is read; the bundled frontend sends at most 3. See *Paged lists*.
 - **Changed: list `limit` is at most 1000** (B6.7, decision 36). The paged list routes took any `limit`, so one request could load the whole workspace graph. A `limit` above 1000 now answers 422 and nothing is read; the bundled frontend asks for at most 1000 per page. See *Paged lists*.
 - **Added: refresh tokens** (X-03). `/token` returned only an access token, so the frontend kept the user's password to sign in again when it expired. It now also returns a refresh token, which `POST /token/refresh` exchanges for a new pair and `POST /token/logout` revokes (see [Refresh tokens](#refresh-tokens)); with Keycloak, Keycloak's are passed through. The new fields are optional: other clients of `/token` keep working. **Deploy order:** this backend first, then the frontend that uses refresh tokens. In-memory authentication writes `refresh_tokens.json` beside `WORKSPACE_PATH`. Existing Keycloak realms keep refresh-token reuse allowed until it is switched off by hand (`keycloak/README.md`, *Refresh tokens*).
 - **Added: the workspace sent with each request** (X-06). The workspace of a request was always the user's current one, so switching in one browser tab moved every other tab of the user, whose edits and deletes then went to the other workspace. A request can now name its workspace in the `X-Workspace` header (see [Workspace of a request](#workspace-of-a-request)); a name that is not one of the caller's workspaces answers 403. Without the header nothing changes.
