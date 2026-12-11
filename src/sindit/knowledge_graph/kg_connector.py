@@ -304,8 +304,7 @@ class SINDITKGConnector:
     workspace (units, node and relationship types, the named-graph list); a
     workspace query on it raises :class:`NoWorkspaceGraph`. An instance from
     :meth:`for_graph` is bound to one graph for its whole life: pass it to
-    the code that works on that workspace ("B2 design" in
-    docs/review-2026-12-fix-plan.md)."""
+    the code that works on that workspace."""
 
     def __init__(self, kg_service: SemanticKGPersistenceService):
         self.__kg_service = kg_service

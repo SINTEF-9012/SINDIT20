@@ -37,7 +37,7 @@ class RequestWorkspace:
 
     ``kg`` reads and writes that workspace's graph only, for the whole request
     and for any worker it is handed to, whatever other requests do (BE-01,
-    decision 1; "B2 design" in docs/review-2026-12-fix-plan.md)."""
+    decision 1)."""
 
     user: User
     uri: str
