@@ -303,6 +303,8 @@ An entry with `"disabled": true` gets no token: its login answers 401, as a wron
 
 ## Changelog
 
+### 2.2.0
+
 - **Added: `DELETE /vault/secret`** (B6.13, decisions 40-42). Secrets could be stored and listed but not removed. The route deletes a secret from the caller's own vault: the path in the JSON body `{"secret_path": ...}`, 404 when it is not stored there, and deleted even while nodes still name it (they fail as for a missing secret when next started). See *Secret paths of connections, dataspaces and AI deployments*.
 - **Changed: `depth` is at most 5 on the node lists, `GET /kg/node` and the AI single-node routes** (B6.11, B6.12, decision 37). `limit` bounded the items of a page, but each item loaded the nodes it links to at any `depth`. A `depth` above 5 now answers 422 and nothing is read; the bundled frontend sends at most 3. See *Paged lists*.
 - **Changed: list `limit` is at most 1000** (B6.7, decision 36). The paged list routes took any `limit`, so one request could load the whole workspace graph. A `limit` above 1000 now answers 422 and nothing is read; the bundled frontend asks for at most 1000 per page. See *Paged lists*.
