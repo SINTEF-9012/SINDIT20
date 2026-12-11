@@ -86,6 +86,12 @@ class FakeKV:
         self.calls.append(("write", path))
         self.data[path] = secret["value"]
 
+    def read_secret_metadata(self, path):
+        self.calls.append(("metadata", path))
+        if path not in self.data:
+            raise hvac.exceptions.InvalidPath()
+        return {"data": {"versions": {"1": {}}}}
+
     def delete_metadata_and_all_versions(self, path):
         self.calls.append(("delete", path))
         self.data.pop(path, None)
@@ -664,6 +670,238 @@ def test_store_route_never_logs_the_path(routes, caplog):
     messages = [r.getMessage() for r in caplog.records if r.name == "sindit"]
     assert any("Error storing a secret" in m for m in messages)
     assert all("forged log line" not in m and "\n" not in m for m in messages)
+
+
+# ------------------------------------- DELETE /vault/secret (B6.13, 40-42)
+
+
+def delete(routes, path=None, **kwargs):
+    if path is not None:
+        kwargs["json"] = {"secret_path": path}
+    return routes.client.request("DELETE", "/vault/secret", **kwargs)
+
+
+def test_file_vault_delete_of_a_missing_path_raises_secret_not_found(tmp_path):
+    vault = FsVault(str(tmp_path / "vault.properties"))
+    vault.storeSecret("conn/pass", "kept")
+    before = (tmp_path / "vault.properties").read_bytes()
+    with pytest.raises(vault_module.SecretNotFound) as raised:
+        vault.deleteSecret("no/such")
+    assert not isinstance(raised.value, KeyError)
+    assert "no/such" not in str(raised.value)
+    assert (tmp_path / "vault.properties").read_bytes() == before
+
+
+def test_hashicorp_delete_of_a_missing_path_raises_and_deletes_nothing(hashicorp, kv):
+    with pytest.raises(vault_module.SecretNotFound):
+        hashicorp.get_vault("alice").deleteSecret("no/such")
+    assert kv.calls == [("metadata", "alice/no/such")]
+
+
+def test_delete_route_deletes_only_the_callers_secret(routes):
+    response = delete(routes, "conn/pass")
+    assert response.status_code == 200
+    assert response.json() == {"result": True}
+    assert routes.client.get("/vault/path").json() == {"secret_paths": ["key"]}
+    with pytest.raises(routes.vault.UnresolvedSecret):
+        routes.vault.resolve_user_secret("alice", "conn/pass")
+    assert routes.kv.data["bob/conn/pass"] == "bob-conn"
+    assert routes.kv.data["SECRET_KEY"] == "server-secret"
+    assert all(path.startswith("alice/") for _, path in routes.kv.calls)
+
+
+def test_delete_route_answers_404_for_a_missing_path(routes):
+    response = delete(routes, "no/such")
+    assert response.status_code == 404
+    assert ("delete", "alice/no/such") not in routes.kv.calls
+    routes.user["name"] = "carol"
+    assert delete(routes, "conn/pass").status_code == 404
+    assert routes.kv.data["alice/conn/pass"] == "alice-conn"
+    assert routes.kv.data["bob/conn/pass"] == "bob-conn"
+
+
+@pytest.mark.parametrize("path", TRAVERSAL_PATHS)
+def test_delete_route_rejects_path_and_sends_nothing(routes, path):
+    response = delete(routes, path)
+    assert response.status_code == 400
+    assert routes.kv.calls == []
+    assert routes.kv.data["bob/conn/pass"] == "bob-conn"
+
+
+def test_delete_route_does_not_take_the_path_in_the_query_string(routes):
+    response = delete(routes, params={"secret_path": "conn/pass"})
+    assert response.status_code == 422
+    assert routes.kv.calls == []
+    assert routes.kv.data["alice/conn/pass"] == "alice-conn"
+
+
+def test_delete_route_ignores_query_parameters_next_to_a_body(routes):
+    response = delete(routes, "key", params={"secret_path": "conn/pass"})
+    assert response.status_code == 200
+    assert "alice/key" not in routes.kv.data
+    assert routes.kv.data["alice/conn/pass"] == "alice-conn"
+
+
+@pytest.mark.parametrize("body", [None, "null", "{}"])
+def test_delete_route_without_a_path_is_422(routes, body):
+    response = routes.client.request(
+        "DELETE",
+        "/vault/secret",
+        content=body,
+        headers={"Content-Type": "application/json"} if body else {},
+    )
+    assert response.status_code == 422
+    assert routes.kv.calls == []
+
+
+def test_delete_route_documents_a_body_and_no_query_parameters(routes):
+    operation = routes.client.get("/openapi.json").json()["paths"]["/vault/secret"]
+    assert not [
+        p for p in operation["delete"].get("parameters", []) if p["in"] == "query"
+    ]
+    body = operation["delete"]["requestBody"]
+    assert body["required"] is True
+    schema = body["content"]["application/json"]["schema"]
+    assert schema == {"$ref": "#/components/schemas/DeleteSecretRequest"}
+    responses = set(operation["delete"]["responses"])
+    assert {"200", "400", "404", "422", "500", "503"} <= responses
+
+
+def test_hashicorp_concurrent_deletes_of_one_secret_answer_one_not_found(
+    hashicorp, kv, monkeypatch
+):
+    """Both deletes could read the metadata before either deleted it, and KV
+    deletes a missing path without error: both succeeded (review of !65)."""
+    read = kv.read_secret_metadata
+    both_read = threading.Event()
+    readers = []
+
+    def slow_read(path):
+        result = read(path)
+        readers.append(path)
+        if len(readers) == 2:
+            both_read.set()
+        both_read.wait(timeout=0.5)  # Long enough for the other to read too.
+        return result
+
+    monkeypatch.setattr(kv, "read_secret_metadata", slow_read)
+    alice = hashicorp.get_vault("alice")
+    outcomes = []
+
+    def delete_key():
+        try:
+            outcomes.append(alice.deleteSecret("key"))
+        except vault_module.SecretNotFound:
+            outcomes.append("not found")
+
+    threads = [threading.Thread(target=delete_key) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert sorted(outcomes, key=str) == [True, "not found"]
+    assert "alice/key" not in kv.data
+
+
+@pytest.fixture
+def fs_routes(routes, tmp_path, monkeypatch):
+    """The routes with a file vault service in place of HashiCorp Vault."""
+    service = FsVaultService(str(tmp_path / "vault.properties"))
+    monkeypatch.setattr(
+        sys.modules["sindit.api.vault_endpoints"], "vault_service", service
+    )
+    for user in ("alice", "bob"):
+        service.get_vault(user).storeSecret("conn/pass", f"{user}-conn")
+    service.get_vault("alice").storeSecret("key", "alice-key")
+    routes.fs = service
+    return routes
+
+
+def test_file_vault_delete_route_deletes_only_the_callers_secret(fs_routes, tmp_path):
+    response = delete(fs_routes, "conn/pass")
+    assert response.status_code == 200
+    assert response.json() == {"result": True}
+    assert fs_routes.client.get("/vault/path").json() == {"secret_paths": ["key"]}
+    assert fs_routes.fs.get_vault("alice").resolveSecret("conn/pass") is None
+    # Read from the file again: the delete was saved.
+    assert FsVault(str(tmp_path / "vault_alice.properties")).listSecretPaths() == [
+        "key"
+    ]
+    assert fs_routes.fs.get_vault("bob").resolveSecret("conn/pass") == "bob-conn"
+    assert fs_routes.kv.calls == []
+
+
+def test_file_vault_delete_route_answers_404_for_a_missing_path(fs_routes):
+    assert delete(fs_routes, "no/such").status_code == 404
+    fs_routes.user["name"] = "carol"
+    assert delete(fs_routes, "conn/pass").status_code == 404
+    assert fs_routes.fs.get_vault("alice").resolveSecret("conn/pass") == "alice-conn"
+    assert fs_routes.fs.get_vault("bob").resolveSecret("conn/pass") == "bob-conn"
+
+
+def test_file_vault_delete_route_keeps_the_secret_when_the_file_cannot_be_written(
+    fs_routes, monkeypatch, tmp_path
+):
+    before = (tmp_path / "vault_alice.properties").read_bytes()
+
+    def refuse(path, content):
+        raise OSError(28, "No space left on device", path)
+
+    monkeypatch.setattr(vault_module, "write_private_file", refuse)
+    response = delete(fs_routes, "conn/pass")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Vault storage error"}
+    assert fs_routes.fs.get_vault("alice").resolveSecret("conn/pass") == "alice-conn"
+    assert (tmp_path / "vault_alice.properties").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        vault_module.VaultFileError("/srv/data/vault_alice.properties", OSError()),
+        OSError(28, "No space left on device", "/srv/data/vault_alice.properties"),
+    ],
+)
+def test_delete_route_storage_errors_are_server_errors_without_detail(
+    routes, monkeypatch, error
+):
+    def broken(username):
+        raise error
+
+    monkeypatch.setattr(routes.vault.vault_service, "get_vault", broken)
+    response = delete(routes, "conn/pass")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Vault storage error"}
+
+
+@pytest.mark.parametrize(
+    "error", [requests.ConnectionError("vault.internal:8200"), requests.Timeout()]
+)
+def test_delete_route_with_an_unreachable_hashicorp_vault_is_503(
+    routes, monkeypatch, error
+):
+    def unreachable(path):
+        raise error
+
+    monkeypatch.setattr(routes.kv, "read_secret_metadata", unreachable)
+    response = delete(routes, "conn/pass")
+    assert response.status_code == 503
+    assert "vault.internal" not in response.text
+    assert routes.kv.data["alice/conn/pass"] == "alice-conn"
+
+
+@pytest.mark.parametrize(
+    "path, status",
+    [("conn/pass", 200), ("no/such-secret", 404), ("../bob\nforged", 400)],
+)
+def test_delete_route_never_logs_the_path_or_the_username(routes, caplog, path, status):
+    routes.user["name"] = "alice"
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        response = delete(routes, path)
+    assert response.status_code == status
+    messages = [r.getMessage() for r in caplog.records if r.name.startswith("sindit")]
+    for text in (path, "such-secret", "forged", "alice"):
+        assert all(text not in m for m in messages)
 
 
 # ------------------------------------------------- opt-in: a dev Vault server
