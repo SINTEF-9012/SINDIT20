@@ -1,6 +1,5 @@
 """The workspace is carried explicitly, not read from the shared KG connector
-(BE-01, decision 1 = (a); B2.0 spike, see "B2 design" in
-docs/review-2026-12-fix-plan.md).
+(BE-01, decision 1 = (a); B2.0 spike).
 
 Before this change every authenticated request pointed the one shared
 ``SINDITKGConnector`` at the caller's workspace graph, and every query read
