@@ -80,7 +80,7 @@ def create_ai_inference_property(
 )
 def get_ai_inference_property(
     node_uri: str,
-    depth: int = _DEFAULT_DEPTH,
+    depth: Depth = _DEFAULT_DEPTH,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """Load a single ``AIInferenceProperty`` by URI."""

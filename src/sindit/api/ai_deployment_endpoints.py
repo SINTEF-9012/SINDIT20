@@ -82,7 +82,7 @@ def create_ai_deployment(
 )
 def get_ai_deployment(
     node_uri: str,
-    depth: int = DEFAULT_AI_DEPLOYMENT_DEPTH,
+    depth: Depth = DEFAULT_AI_DEPLOYMENT_DEPTH,
     workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """

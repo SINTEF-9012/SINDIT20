@@ -6,7 +6,8 @@ decisions 36 and 37).
 ``limit``. A ``limit`` above ``MAX_LIMIT`` is refused with FastAPI's 422
 (not capped), so a page lists at most ``MAX_LIMIT`` items; the nodes they
 link to are loaded besides, up to the request's ``depth``, which is at most
-``MAX_DEPTH`` (larger: 422) on those routes and ``GET /kg/node``."""
+``MAX_DEPTH`` (larger: 422) on those routes, ``GET /kg/node`` and the AI
+single-node routes (B6.12)."""
 
 from typing import Annotated
 
@@ -28,8 +29,8 @@ Limit = Annotated[
 
 MAX_DEPTH = 5
 
-# The ``depth`` query parameter of the paged node lists and ``GET /kg/node``;
-# each route keeps its own default.
+# The ``depth`` query parameter of the paged node lists, ``GET /kg/node`` and
+# the AI single-node GETs; each route keeps its own default.
 Depth = Annotated[
     int,
     Query(
