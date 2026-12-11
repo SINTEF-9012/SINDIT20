@@ -1,0 +1,26 @@
+# Unmark the marked inline nodes something that stays refers to (by any
+# predicate): a node that is neither deleted ([deleted]), nor marked, nor a
+# relationship with an end among the deleted nodes (deleting a node deletes
+# its relationships). One step per run; repeated until nothing changes, an
+# inline node under one that stays stays too (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+DELETE {
+  GRAPH [graph_uri] {
+    ?inline sindit:pendingInlineDelete [mark] .
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    ?inline sindit:pendingInlineDelete [mark] .
+    ?referrer ?link ?inline .
+    FILTER (?referrer NOT IN ([deleted]))
+    FILTER NOT EXISTS {
+      ?referrer sindit:pendingInlineDelete [mark] .
+    }
+    FILTER NOT EXISTS {
+      ?referrer sindit:relationshipSource|sindit:relationshipTarget ?end .
+      FILTER (?end IN ([deleted]))
+    }
+  }
+}

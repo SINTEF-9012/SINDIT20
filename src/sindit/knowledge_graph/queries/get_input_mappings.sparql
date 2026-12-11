@@ -1,0 +1,11 @@
+# The input mappings (JSON objects of feature names to property URIs) of the
+# AI inference properties in the workspace graph (BE-72).
+PREFIX sindit: <urn:samm:sindit.sintef.no:1.0.0#>
+
+SELECT ?node ?mapping
+WHERE {
+  GRAPH [graph_uri] {
+    ?node sindit:inputMapping ?mapping .
+    FILTER (isIRI(?node))
+  }
+}

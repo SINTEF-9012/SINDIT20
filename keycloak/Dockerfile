@@ -4,7 +4,6 @@ ENV KC_DB=postgres
 ENV KC_HEALTH_ENABLED=true
 ENV KC_METRICS_ENABLED=true
 ENV KC_HTTP_ENABLED=true
-ENV KC_PROXY_HEADERS=xforwarded
 ENV KC_FEATURES=admin-fine-grained-authz:v1
 
 WORKDIR /opt/keycloak
@@ -26,11 +25,14 @@ ENV KC_DB=postgres
 ENV KC_HEALTH_ENABLED=true
 ENV KC_METRICS_ENABLED=true
 ENV KC_HTTP_ENABLED=true
-ENV KC_PROXY_HEADERS=xforwarded
+# Forwarded headers: off unless KC_PROXY_TRUSTED_ADDRESSES names the proxy
+# (entrypoint.sh, README.md).
 
-COPY import/ /opt/keycloak/data/import/
+# Only the reviewed realm file (no users, keys or secrets; see README.md).
+COPY import/sindit-realm.json /opt/keycloak/data/import/
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY keycloak-ready.sh /usr/local/bin/keycloak-ready
+RUN chmod +x /entrypoint.sh /usr/local/bin/keycloak-ready
 
 EXPOSE 8080 9000
 

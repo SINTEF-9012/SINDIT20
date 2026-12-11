@@ -36,17 +36,27 @@ changing the observer or lifecycle machinery.
 """
 
 import json
+import logging
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
 from sindit.connectors.connector import Connector
+from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util import outbound
+from sindit.util.log import log_error, logger, redact_url
+
+# Polls of one deployment's properties that run at the same time: a slow
+# model call of one property does not hold up the others (BE-41).
+POLL_WORKERS = 4
 
 
 class AIModelInvoker(Connector):
-    """Connector that periodically notifies attached AI inference properties.
+    """Connector that periodically notifies attached AI inference properties,
+    each at its own interval (the property's ``updateInterval``, BE-41).
 
     Parameters
     ----------
@@ -61,7 +71,8 @@ class AIModelInvoker(Connector):
     kg_connector:
         Used to persist ``isActive`` back to the KG.
     update_interval:
-        Poll interval in seconds.  Defaults to 60.
+        Poll interval in seconds of an attached property without one of its
+        own (``update_interval``).  Defaults to 60.
     """
 
     def __init__(
@@ -81,14 +92,43 @@ class AIModelInvoker(Connector):
 
         self.thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        # Set when the poll loop should look at its schedule again before
+        # its wait ends (a property was attached, or the invoker stops).
+        self._wake = threading.Event()
+        # Monotonic seconds, for the poll schedule.
+        self._clock = time.monotonic
+        # The poll schedule (held by ``_schedule_lock``): when each attached
+        # property is due next, and the URIs of the properties being polled
+        # now (a property saved again during its poll waits for it).
+        self._schedule_lock = threading.Lock()
+        self._next_due: dict = {}
+        self._in_flight: set = set()
+        self._executor = self._new_executor()
 
     # ------------------------------------------------------------------
     # Connector lifecycle
     # ------------------------------------------------------------------
 
+    def attach(self, property) -> None:
+        """Attach ``property``; it is due at once (the poll loop wakes)."""
+        super().attach(property)
+        self._wake.set()
+
+    def _new_executor(self) -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
+            max_workers=POLL_WORKERS, thread_name_prefix=f"ai-poll-{self.uri}"
+        )
+
     def start(self, **kwargs) -> None:
         """Start background polling and mark the deployment as active."""
         self._stop_event.clear()
+        if self.thread is None:
+            # A new schedule (and pool, the old one is shut down on stop).
+            with self._schedule_lock:
+                self._next_due.clear()
+                self._in_flight.clear()
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = self._new_executor()
         self._persist_is_active(True)
 
         self.thread = threading.Thread(
@@ -103,8 +143,12 @@ class AIModelInvoker(Connector):
         """Stop background polling and mark the deployment as inactive."""
         if self.thread is not None:
             self._stop_event.set()
+            self._wake.set()
             self.thread.join(timeout=5)
             self.thread = None
+        # Polls not started yet are dropped; one in progress ends on its own
+        # (a retired invoker stores no result).
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
         no_update = kwargs.get("no_update_connection_status", False)
         if not no_update:
@@ -113,14 +157,87 @@ class AIModelInvoker(Connector):
         logger.info("AIModelInvoker stopped for deployment %s", self.uri)
 
     def _poll_loop(self) -> None:
-        """Background thread: call notify() every ``update_interval`` seconds."""
+        """Background thread: start a poll of each attached property that is
+        due, then wait until the next one is (BE-41). A property is due when
+        it is attached (at once), then each time its ``update_interval``
+        (else this invoker's) has passed since its last poll started; it is
+        not polled again while a poll of it runs. Polls run in this
+        invoker's pool, without ``observers_lock``."""
         while not self._stop_event.is_set():
             try:
-                logger.debug("AIModelInvoker %s: notifying observers", self.uri)
-                self.notify()
+                wait = self._poll_due()
             except Exception as exc:
-                logger.error("AIModelInvoker %s: poll error: %s", self.uri, exc)
-            self._stop_event.wait(self.update_interval)
+                log_error("AIModelInvoker %s: poll error", exc, self.uri)
+                wait = self.update_interval
+            if self._stop_event.is_set():
+                break
+            # Event.wait takes no more than TIMEOUT_MAX; a later due time
+            # is kept and waited for again.
+            self._wake.wait(min(wait, threading.TIMEOUT_MAX))
+            self._wake.clear()
+
+    def _poll_due(self) -> float:
+        """Start a poll of each attached property that is due and not being
+        polled. Returns the seconds until the next one is due."""
+        now = self._clock()
+        with self.observers_lock:
+            attached = list(self._observers.values())
+        with self._schedule_lock:
+            attached_set = set(attached)
+            for gone in [p for p in self._next_due if p not in attached_set]:
+                del self._next_due[gone]
+            due = []
+            for observer in attached:
+                uri = str(observer.uri)
+                if uri not in self._in_flight and (
+                    self._next_due.get(observer, now) <= now
+                ):
+                    self._in_flight.add(uri)
+                    due.append(observer)
+        for index, observer in enumerate(due):
+            try:
+                if self._stop_event.is_set():
+                    raise RuntimeError("stopped")
+                self._executor.submit(self._poll_one, observer)
+            except RuntimeError:
+                # Stopped (or the pool was shut down): no more polls.
+                with self._schedule_lock:
+                    self._in_flight.difference_update(str(o.uri) for o in due[index:])
+                break
+        with self._schedule_lock:
+            waiting = [
+                due_at
+                for observer, due_at in self._next_due.items()
+                if str(observer.uri) not in self._in_flight
+            ]
+        if not waiting:
+            # None to wait for: an attach or an ending poll wakes the loop.
+            return self.update_interval
+        return max(0.0, min(waiting) - self._clock())
+
+    def _poll_one(self, observer) -> None:
+        """One poll of ``observer``; then it is due again after its interval
+        (read after the poll, which reads the property's interval)."""
+        started = self._clock()
+        try:
+            with self.observers_lock:
+                attached = self._observers.get(observer.uri) is observer
+            if not attached or getattr(observer, "retired", False) or self.retired:
+                # Detached or replaced (or this invoker) while queued: no
+                # model call.
+                return
+            logger.debug("AIModelInvoker %s: notifying %s", self.uri, observer.uri)
+            observer.update_value(self)
+        except Exception as exc:
+            log_error(
+                "AIModelInvoker %s: failed to notify %s", exc, self.uri, observer.uri
+            )
+        finally:
+            interval = getattr(observer, "update_interval", None)
+            with self._schedule_lock:
+                self._in_flight.discard(str(observer.uri))
+                self._next_due[observer] = started + (interval or self.update_interval)
+            self._wake.set()
 
     # ------------------------------------------------------------------
     # Prediction request
@@ -144,7 +261,10 @@ class AIModelInvoker(Connector):
         ValueError
             When the deployment node has no ``endpointUrl``.
         requests.HTTPError
-            When the model server returns a non-2xx status.
+            When the model server returns a non-2xx status (a redirect is
+            not followed, BE-69).
+        DestinationRefused
+            When the endpoint is not an allowed http(s) destination.
         """
         endpoint_url = str(getattr(self.deployment_node, "endpointUrl", "") or "")
         if not endpoint_url:
@@ -162,15 +282,29 @@ class AIModelInvoker(Connector):
 
         payload = self._build_payload(endpoint_type, input_data)
 
-        logger.debug("AIModelInvoker %s: POST %s", self.uri, endpoint_url)
-        response = requests.post(
+        # Without a query: it can hold the endpoint's key (BE-31).
+        logger.debug("AIModelInvoker %s: POST %s", self.uri, redact_url(endpoint_url))
+        # Only to an allowed address, checked when connecting; a redirect is
+        # not followed: it could lead anywhere, and the answer is stored and
+        # returned to the user (BE-69).
+        response = outbound.checked_requests.post(
             endpoint_url,
             headers=headers,
             data=json.dumps(payload),
             timeout=30,
+            allow_redirects=False,
         )
         response.raise_for_status()
+        if 300 <= response.status_code < 400:
+            raise requests.HTTPError(
+                f"Model endpoint answered HTTP {response.status_code};"
+                " redirects are not followed",
+                response=response,
+            )
         return response.json()
+
+    def check_destination(self) -> None:
+        outbound.check_url(getattr(self.deployment_node, "endpointUrl", None))
 
     @staticmethod
     def _build_payload(endpoint_type: str, input_data: dict) -> dict:
@@ -252,18 +386,30 @@ class AIModelInvoker(Connector):
         self._persist_is_active(is_connected)
 
     def _persist_is_active(self, is_active: bool) -> None:
-        self.is_connected = is_active
-        if self.kg_connector is None:
-            return
+        """Only ``isActive``, in one update that writes nothing if the
+        deployment is not stored; a retired invoker (replaced or removed)
+        writes nothing (checked under ``status_lock``)."""
+        with self.status_lock:
+            if self.retired:
+                return
+            self.is_connected = is_active
+            if self.kg_connector is None:
+                return
+            self._set_active(is_active)
+
+    def _set_active(self, is_active: bool) -> None:
         try:
-            node = self.kg_connector.load_node_by_uri(self.uri)
-            if node is not None:
-                node.isActive = is_active
-                self.kg_connector.save_node(node)
+            self.kg_connector.set_node_flag(
+                self.uri,
+                AIModelDeployment.CLASS_URI,
+                AIModelDeployment.mapping["isActive"],
+                is_active,
+            )
         except Exception as exc:
-            logger.warning(
-                "AIModelInvoker %s: could not persist isActive=%s: %s",
+            log_error(
+                "AIModelInvoker %s: could not persist isActive=%s",
+                exc,
                 self.uri,
                 is_active,
-                exc,
+                level=logging.WARNING,
             )

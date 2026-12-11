@@ -1,0 +1,26 @@
+# Replace the values of the given predicates of a node, but only if the node
+# still has every triple to match and meets the conditions. The check and the
+# write are one update, so a save that changes those values cannot fall
+# between them.
+DELETE {
+  GRAPH [graph_uri] {
+    [node_uri] ?predicate ?old .
+  }
+}
+INSERT {
+  GRAPH [graph_uri] {
+    [insert_data]
+  }
+}
+WHERE {
+  GRAPH [graph_uri] {
+    [match_data]
+    [conditions]
+  }
+  OPTIONAL {
+    GRAPH [graph_uri] {
+      VALUES ?predicate { [predicates] }
+      [node_uri] ?predicate ?old .
+    }
+  }
+}

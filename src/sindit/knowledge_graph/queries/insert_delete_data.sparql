@@ -1,18 +1,18 @@
-[prefixes]
+[delete_values]
 
-DELETE {
-  GRAPH <[graph_uri]> {
-    [delete_data]
-  }
-}
+# Insert only if the node still has its class: if it was deleted, or replaced
+# by a node of another class, after its class was looked up, the update must
+# not write to it (nor does the delete above). One solution at most, so blank
+# nodes in the data are created once.
 INSERT {
-  GRAPH <[graph_uri]> {
+  GRAPH [graph_uri] {
     [insert_data]
   }
 }
 WHERE {
-  VALUES ?s { [nodes_uri] }
-  GRAPH <[graph_uri]> {
-    ?s ?p ?o .
+  FILTER EXISTS {
+    GRAPH [graph_uri] {
+      [node_uri] a [class_uri] .
+    }
   }
 }

@@ -1,13 +1,45 @@
+import logging
 import threading
-import time
 
 from influxdb_client import InfluxDBClient
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
-from sindit.util.log import logger
+from sindit.util import outbound
+from sindit.util.log import log_error, logger, redact_url
 
 from sindit.connectors.connector_factory import ObjectBuilder
 from sindit.connectors.connector_factory import connector_factory
+
+
+def flux_string(value) -> str:
+    """``value`` as a Flux string literal (BE-37): backslashes, quotes and
+    the interpolation opener ``${`` are escaped, and so are line breaks and
+    tabs, so the value cannot end the literal or run as Flux."""
+    text = str(value)
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    text = text.replace("${", "\\${")
+    text = text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return f'"{text}"'
+
+
+def _flux_any_equal(column: str, values) -> str:
+    """A filter keeping rows whose ``column`` equals one of ``values`` (one
+    value or a list), each value a Flux string literal."""
+    if not isinstance(values, list):
+        values = [values]
+    if not values:
+        raise ValueError(f"No value to filter {column} by")
+    key = flux_string(column)
+    tests = " or ".join(f"r[{key}] == {flux_string(v)}" for v in values)
+    return f"    |> filter(fn: (r) => {tests})\n"
+
+
+def _guard_connections(client) -> None:
+    """Make ``client`` connect only to allowed addresses of its host
+    (BE-69): its HTTP connections are urllib3's."""
+    api_client = getattr(client, "api_client", None)
+    if api_client is not None:
+        outbound.guard_pool_manager(api_client.rest_client.pool_manager)
 
 
 class InfluxDBConnector(Connector):
@@ -49,6 +81,7 @@ class InfluxDBConnector(Connector):
         uri: str = None,
         kg_connector: SINDITKGConnector = None,
         update_interval: int = 30,  # update every 30 seconds
+        stop_timeout: float = 5,
     ):
         super().__init__()
 
@@ -72,6 +105,8 @@ class InfluxDBConnector(Connector):
         self.thread = None
         self._stop_event = threading.Event()
         self.update_interval = update_interval
+        # Seconds ``stop`` waits for the polling thread.
+        self.stop_timeout = stop_timeout
 
     def set_token(self, token):
         """Set the authentication token for the InfluxDB connection.
@@ -92,15 +127,27 @@ class InfluxDBConnector(Connector):
         self.bucket = bucket
 
     def stop(self, **kwargs):
-        """Disconnect from the InfluxDB server."""
-        self.client.close()
-        self.update_connection_status(False)
-
-        # Stop the update thread
-        if self.thread is not None:
-            self._stop_event.set()
-            self.thread.join()
-            self.thread = None
+        """Stop polling and disconnect from the InfluxDB server. Returns
+        within ``stop_timeout`` seconds also while a query runs (the thread
+        ends after it), and works when the connector never started (BE-52,
+        BE-53)."""
+        self._stop_event.set()
+        thread, self.thread = self.thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(self.stop_timeout)
+        client, self.client = self.client, None
+        if client is not None:
+            try:
+                client.close()
+            except Exception as e:
+                log_error(
+                    "Connector %s could not close its client",
+                    e,
+                    self.uri,
+                    level=logging.DEBUG,
+                )
+        if not kwargs.get("no_update_connection_status"):
+            self.update_connection_status(False)
 
         logger.info(f"Connector {self.uri} disconnected from InfluxDB")
 
@@ -120,6 +167,11 @@ class InfluxDBConnector(Connector):
             https://github.com/influxdata/influxdb-client-python/blob/master/influxdb_client/client/influxdb_client.py
 
         """
+        thread = self.thread
+        if thread is not None and thread.is_alive() and not self._stop_event.is_set():
+            # Running: a second polling thread would outlive ``stop``.
+            return
+        self.check_destination()
         if self.__token is not None:
             client = InfluxDBClient(
                 url=f"{self.host}:{self.port}",
@@ -127,25 +179,33 @@ class InfluxDBConnector(Connector):
                 org=self.org,
                 **kwargs,
             )
+            _guard_connections(client)
             self.client = client
         else:
             raise ValueError("Token is required to connect to InfluxDB")
 
         if self.client.ping():
             logger.info(
-                f"Connector {self.uri} successfully connected to "
-                f"InfluxDB {self.host}:{self.port}"
+                "Connector %s successfully connected to InfluxDB %s",
+                self.uri,
+                redact_url(f"{self.host}:{self.port}"),
             )
             self.update_connection_status(True)
 
-            # Start the update thread
-            self.thread = threading.Thread(target=self.update_property)
+            # Start the update thread, with its own stop event: a thread
+            # still ending after ``stop`` does not poll on after a new start.
+            self._stop_event = threading.Event()
+            self.thread = threading.Thread(
+                target=self.update_property, args=(self._stop_event,)
+            )
             self.thread.daemon = True
-            self._stop_event.clear()
             self.thread.start()
         else:
             self.update_connection_status(False)
             raise ConnectionError("Failed to connect to InfluxDB")
+
+    def check_destination(self) -> None:
+        outbound.check_url(f"{self.host}:{self.port}")
 
     def _check_if_bucket_name_is_set(self, bucket: str = None) -> bool:
         """Check if bucket name is set.
@@ -221,34 +281,23 @@ class InfluxDBConnector(Connector):
 
         self._check_if_bucket_name_is_set(bucket)
 
+        # Every selector is a Flux string literal (BE-37); start and stop are
+        # Flux time expressions set by the caller, not by a node.
         query = f"""
-            from(bucket: "{self.bucket}")
+            from(bucket: {flux_string(self.bucket)})
             |> range(start: {start}, stop: {stop})
             """
 
         if measurement:
-            query += f'|> filter(fn: (r) => r._measurement == "{measurement}")\n'
+            query += _flux_any_equal("_measurement", measurement)
 
         if field:
-            if isinstance(field, list):
-                query += f'    |> filter(fn: (r) => r._field == "{field[0]}"'
-                for i in range(1, len(field)):
-                    query += f' or r._field == "{field[i]}"'
-                query += ")\n"
-            elif isinstance(field, str):
-                query += f'    |> filter(fn: (r) => r._field == "{field}")\n'
+            query += _flux_any_equal("_field", field)
 
         # tags value could be a list or a single value
         if tags:
             for key, value in tags.items():
-                if isinstance(value, list):
-                    query += f'    |> filter(fn: (r) => r.{key} == "{value[0]}"'
-                    for i in range(1, len(value)):
-                        query += f' or r.{key} == "{value[i]}"'
-                    query += ")\n"
-                else:
-                    query += f'    |> filter(fn: (r) => r.{key} == "{value}")\n'
-                # query += f'    |> filter(fn: (r) => r.{key} == "{value}")\n'
+                query += _flux_any_equal(str(key), value)
 
         if latest:
             query += "|> last()"
@@ -306,7 +355,7 @@ class InfluxDBConnector(Connector):
         self._check_if_bucket_name_is_set(bucket)
         tags_query = f"""
             import "influxdata/influxdb/schema"
-            schema.tagKeys(bucket: "{self.bucket}")
+            schema.tagKeys(bucket: {flux_string(self.bucket)})
             """
         result = self.client.query_api().query(tags_query)
         return self.extract_keys(result)
@@ -323,7 +372,7 @@ class InfluxDBConnector(Connector):
         self._check_if_bucket_name_is_set(bucket)
         fields_query = f"""
         import "influxdata/influxdb/schema"
-        schema.fieldKeys(bucket: "{self.bucket}")
+        schema.fieldKeys(bucket: {flux_string(self.bucket)})
         """
         result = self.client.query_api().query(fields_query)
         return self.extract_keys(result)
@@ -333,21 +382,32 @@ class InfluxDBConnector(Connector):
         # TODO: Implement this method?
         pass
 
-    def update_property(self):
-        while not self._stop_event.is_set():
+    def update_property(self, stop_event: threading.Event = None):
+        """Poll the attached properties every ``update_interval`` seconds
+        until ``stop_event`` is set (waking at once when it is)."""
+        if stop_event is None:
+            stop_event = self._stop_event
+        while not stop_event.is_set():
             try:
                 logger.debug(f"InfluxDB node {self.uri} updating property")
                 self.notify()
             except Exception as e:
-                logger.error(f"Error updating property: {e}")
-            time.sleep(self.update_interval)
+                log_error(
+                    "InfluxDB connector %s: error updating its properties", e, self.uri
+                )
+            stop_event.wait(self.update_interval)
 
 
 class InfluxDBConnectorBuilder(ObjectBuilder):
-    def build(self, host, port, token, uri, kg_connector, **kwargs):
+    def build(self, host, port, token, uri, kg_connector, configuration=None, **kwargs):
+        # The organization of properties that name none (BE-48).
+        org = None
+        if isinstance(configuration, dict):
+            org = configuration.get("org")
         connector = InfluxDBConnector(
             host=host,
             port=port,
+            org=org,
             token=token,
             uri=uri,
             kg_connector=kg_connector,

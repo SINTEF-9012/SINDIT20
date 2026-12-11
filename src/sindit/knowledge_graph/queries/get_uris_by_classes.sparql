@@ -3,11 +3,14 @@ PREFIX samm: <urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#>
 
 SELECT DISTINCT ?node
 WHERE {
-  GRAPH <[graph_uri]> {
-    VALUES ?cls { [class_uris] }
+  GRAPH [graph_uri] {
+    # only the classes that can be loaded, so a page is cut after
+    # unloadable nodes are left out and only the last page is short (BE-60)
+    VALUES ?nodeType { [class_uris] }
     ?node a ?nodeType .
+    # blank nodes (saved without a uri) cannot be loaded by uri
+    FILTER(isIRI(?node))
   }
-  ?nodeType (<urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#extends>)* ?cls .
 }
 ORDER BY ?node
 OFFSET [offset]

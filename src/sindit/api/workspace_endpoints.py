@@ -1,12 +1,17 @@
-from fastapi import HTTPException, Depends
+from fastapi import Depends
 from sindit.authentication.models import Workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
-from sindit.api.authentication_endpoints import User, get_current_active_user
+from sindit.api.authentication_endpoints import (
+    RequestWorkspace,
+    User,
+    get_current_active_user,
+    get_request_workspace,
+)
 from sindit.dataspace.setup_dataspace import load_dataspaces_for_current_graph
 
-from sindit.util.log import logger
 
 from sindit.api.api import app
+from sindit.api.errors import api_error
 from sindit.initialize_authentication import workspaceService
 
 
@@ -34,18 +39,14 @@ from sindit.initialize_authentication import workspaceService
         },
     },
 )
-async def get_workspace(
-    current_user: User = Depends(get_current_active_user),
+def get_workspace(
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> Workspace:
     """
-    Get the name (uri) of the current workspace.
+    Get the name (uri) of the workspace of this request: the one the
+    X-Workspace header names, or without it the current workspace.
     """
-    try:
-        current_workspace = workspaceService.get_current_workspace(current_user)
-        return current_workspace
-    except Exception as e:
-        logger.error(f"Error getting workspace: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+    return workspace.record
 
 
 @app.get(
@@ -74,7 +75,7 @@ async def get_workspace(
         },
     },
 )
-async def get_workspaces(
+def get_workspaces(
     current_user: User = Depends(get_current_active_user),
 ) -> list[Workspace]:
     """
@@ -83,8 +84,7 @@ async def get_workspaces(
     try:
         return workspaceService.list_workspaces(current_user)
     except Exception as e:
-        logger.error(f"Error getting workspaces: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(e, "getting workspaces")
 
 
 @app.post(
@@ -111,23 +111,28 @@ async def get_workspaces(
         },
     },
 )
-async def switch_workspace(
+def switch_workspace(
     workspace_name: str,
     current_user: User = Depends(get_current_active_user),
 ):
     """
-    Switch to a new workspace.
+    Switch to a new workspace: it becomes the current workspace, which
+    requests without an X-Workspace header use (requests with one use the
+    workspace it names).
     """
     try:
-        # graph_uri = sindit_kg_connector.set_graph_uri(workspace_uri.strip())
-        # return {"workspace_uri": graph_uri}
         new_workspace = workspaceService.create_workspace(current_user, workspace_name)
-        sindit_kg_connector.set_graph_uri(new_workspace.uri.strip())
-        load_dataspaces_for_current_graph(force=True, username=current_user.username)
+        # The dataspaces of the workspace switched to, read through a
+        # connector bound to it (BE-01). Later
+        # requests read the new workspace from the registry.
+        load_dataspaces_for_current_graph(
+            force=True,
+            username=current_user.username,
+            kg_connector=sindit_kg_connector.for_graph(new_workspace.uri.strip()),
+        )
         return new_workspace
         # TODO: switching to a new workspace should also
         # stop/clean up all connections and properties
 
     except Exception as e:
-        logger.error(f"Error setting workspace: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise api_error(e, "setting workspace")

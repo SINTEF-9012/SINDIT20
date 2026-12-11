@@ -4,18 +4,23 @@ FROM python:3.11-slim AS build
 # Set the working directory in the container
 WORKDIR /app
 
-# Install system dependencies and uv via pip
+# Install system dependencies and uv via pip. uv is pinned (decision 29), to the
+# same version as in .gitlab-ci.yml (.locked-install); change both together.
 RUN apt-get update \
     && apt-get -y install libpq-dev gcc \
-    && pip install --no-cache-dir uv \
+    && pip install --no-cache-dir uv==0.11.23 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy only dependency files first (for better caching)
-COPY pyproject.toml README.md /app/
+COPY pyproject.toml uv.lock README.md /app/
 
-# Create virtual environment and install dependencies
-RUN uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python -e .
+# Install the versions pinned in uv.lock into /app/.venv, with the image's
+# Python. --locked fails the build when uv.lock does not match pyproject.toml.
+# The application is copied below and found through PYTHONPATH, not installed.
+ENV UV_PYTHON_DOWNLOADS=never \
+    UV_LINK_MODE=copy
+RUN uv sync --locked --no-install-project --no-cache \
+    --python /usr/local/bin/python3.11
 
 # Now copy the application code
 COPY src/sindit /app/sindit/
@@ -36,7 +41,7 @@ ENV APPNAME=SINDIT  \
     GRAPHDB_USERNAME='sindit20' \
     GRAPHDB_PASSWORD='sindit20' \
     GRPAPHDB_REPOSITORY='SINDIT' \
-    LOG_LEVEL='DEBUG' \
+    LOG_LEVEL='INFO' \
     USE_HASHICORP_VAULT='False' \
     FSVAULT_PATH='/app/data/vault.properties' \
     DOCKER_ENV=True \

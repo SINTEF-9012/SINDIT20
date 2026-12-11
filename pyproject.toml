@@ -13,7 +13,7 @@ line_length = 88
 
 [project]
 name = "sindit"
-version = "2.1.2"
+version = "2.2.0"
 authors = [
     {name = "An Lam", email = "an.lam@sintef.no"},
     {name = "Gøran Brekke Svaland", email = "goran.svaland@sintef.no"}
@@ -29,10 +29,10 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "requests>=2.31.0",
+    "requests>=2.33.0",
     "httpx>=0.26.0",
     "mkdocs>=1.5.3",
-    "fastapi==0.110.1",
+    "fastapi==0.165.2",
     "uvicorn>=0.29.0",
     "rdflib==7.0.0",
     "jproperties==2.1.1",
@@ -45,13 +45,13 @@ dependencies = [
     "bleak>=0.22.2",
     "influxdb-client>=1.44.0",
     "paho-mqtt>=2.1.0",
-    "python-dotenv>=1.0.1",
+    "python-dotenv>=1.2.2",
     "psycopg2-binary>=2.9.10",
     "boto3>=1.35.54",
-    "PyJWT==2.10.1",
+    "PyJWT==2.15.1",
     "bcrypt==4.0.1",
     "passlib[bcrypt]==1.7.4",
-    "python-multipart==0.0.20",
+    "python-multipart==0.0.34",
     "python-keycloak>=5.8.1",
     "minio>=7.2.20",
     "tomli>=2.3.0",
@@ -75,9 +75,8 @@ include = [
 
 [project.optional-dependencies]
 test = [
-    "pytest>=7.4.3",
+    "pytest>=9.0.3",
     "coverage>=7.3.2",
-    "coverage-badge>=1.1.0",
 ]
 dev = [
     "ipykernel>=6.29.4",

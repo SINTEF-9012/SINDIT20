@@ -11,16 +11,33 @@ so that retry / logging behaviour stays consistent with the rest of SINDIT.
 
 from __future__ import annotations
 
-from typing import Any
+import logging
+from typing import Any, Callable
 
 import requests
 
 from sindit.util.client_api import ClientAPI
-from sindit.util.log import logger
+from sindit.util.log import LogSafe, log_error, logger, redact_url
+from sindit.util.outbound import check_url, checked_requests
 
 
-class EDCManagementClientError(Exception):
-    """Raised on any unrecoverable interaction with the EDC Management API."""
+def _status(response: requests.Response) -> str:
+    """The numeric status of an EDC response, nothing the server wrote: error
+    bodies (and, through proxies, reason phrases) can echo asset data
+    addresses, which hold the callback key."""
+    return f"HTTP {response.status_code}"
+
+
+class EDCManagementClientError(LogSafe, Exception):
+    """Raised on any unrecoverable interaction with the EDC Management API.
+    Its texts name the request, ids and the numeric status, never what the
+    EDC or ``requests`` wrote, nor the endpoint's user info or query, so
+    they are logged (B4.2)."""
+
+
+class EDCAssetOwnedElsewhere(EDCManagementClientError):
+    """An asset with the id to publish exists and belongs to another owner, so
+    it is not overwritten (BE-15)."""
 
 
 class EDCManagementClient:
@@ -52,10 +69,13 @@ class EDCManagementClient:
         if not endpoint:
             raise ValueError("EDC management endpoint must be provided")
         self.endpoint = endpoint.rstrip("/")
+        # Only an allowed destination, checked again at every connection and
+        # redirect (BE-69).
+        check_url(self.endpoint)
         self.auth_type = (auth_type or "").lower() or None
         self.__auth_key = auth_key
         self.timeout = timeout
-        self._client = ClientAPI(self.endpoint)
+        self._client = ClientAPI(self.endpoint, http=checked_requests)
 
     # ------------------------------------------------------------------ utils
 
@@ -112,24 +132,27 @@ class EDCManagementClient:
                 raise ValueError(f"Unsupported HTTP method: {method}")
         except requests.RequestException as e:
             raise EDCManagementClientError(
-                f"EDC request {method} {self.endpoint}{path} failed: {e}"
+                f"EDC request {method} {redact_url(self.endpoint)}{path} failed "
+                f"({type(e).__name__})"
             ) from e
 
         if response is None:
-            # ClientAPI swallows requests.RequestException and returns None on
-            # exhausted retries; surface it as a hard failure here.
+            # ClientAPI raises the request error after its retries; a None
+            # (from a stand-in client) is a hard failure too.
             raise EDCManagementClientError(
-                f"EDC request {method} {self.endpoint}{path} returned no response"
+                f"EDC request {method} {redact_url(self.endpoint)}{path} "
+                "returned no response"
             )
 
         if response.status_code not in ok_statuses:
+            # Status only: EDC bodies can echo data addresses with the
+            # callback key (BE-27).
             logger.debug(
-                "EDC %s %s%s -> %s: %s",
+                "EDC %s %s%s -> %s",
                 method,
-                self.endpoint,
+                redact_url(self.endpoint),
                 path,
-                response.status_code,
-                response.text,
+                _status(response),
             )
         return response
 
@@ -150,7 +173,7 @@ class EDCManagementClient:
             )
             return response.status_code == 200
         except EDCManagementClientError as e:
-            logger.warning("EDC health check failed: %s", e)
+            log_error("EDC health check failed", e, level=logging.WARNING)
             return False
 
     # ----------------------------------------------------------------- assets
@@ -167,7 +190,7 @@ class EDCManagementClient:
         )
         if response.status_code != 200:
             raise EDCManagementClientError(
-                f"Failed to list assets: {response.status_code} {response.text}"
+                f"Failed to list assets: {_status(response)}"
             )
         data = response.json()
         if isinstance(data, list):
@@ -182,13 +205,22 @@ class EDCManagementClient:
             return None
         if response.status_code != 200:
             raise EDCManagementClientError(
-                f"Failed to get asset {asset_id}: "
-                f"{response.status_code} {response.text}"
+                f"Failed to get asset {asset_id}: " f"{_status(response)}"
             )
         return response.json()
 
-    def create_asset(self, asset_payload: dict) -> str:
+    def create_asset(
+        self,
+        asset_payload: dict,
+        may_replace: Callable[[dict], bool] | None = None,
+    ) -> str:
         """Create an asset, falling back to update if it already exists.
+
+        With ``may_replace``, an existing asset is read first and updated only
+        if ``may_replace(existing)`` is true; otherwise
+        :class:`EDCAssetOwnedElsewhere` is raised and the asset is unchanged.
+        If it is gone by then, nothing is sent and the error is raised too
+        (a later publish creates it).
 
         Returns the asset @id.
         """
@@ -204,11 +236,20 @@ class EDCManagementClient:
                 raise EDCManagementClientError(
                     "Asset already exists but no @id provided for update"
                 )
+            if may_replace is not None:
+                existing = self.get_asset(asset_id)
+                if existing is None:
+                    raise EDCManagementClientError(
+                        f"EDC asset {asset_id} conflicted but is gone; not updated"
+                    )
+                if not may_replace(existing):
+                    raise EDCAssetOwnedElsewhere(
+                        f"EDC asset {asset_id} belongs to another dataspace or "
+                        "workspace; not updated"
+                    )
             self.update_asset(asset_id, asset_payload)
             return asset_id
-        raise EDCManagementClientError(
-            f"Failed to create asset: {response.status_code} {response.text}"
-        )
+        raise EDCManagementClientError(f"Failed to create asset: {_status(response)}")
 
     def update_asset(self, asset_id: str, asset_payload: dict) -> None:
         response = self._request(
@@ -216,9 +257,22 @@ class EDCManagementClient:
         )
         if response.status_code not in (200, 204):
             raise EDCManagementClientError(
-                f"Failed to update asset {asset_id}: "
-                f"{response.status_code} {response.text}"
+                f"Failed to update asset {asset_id}: " f"{_status(response)}"
             )
+
+    def delete_asset_unless_agreed(self, asset_id: str) -> str:
+        """Delete an asset unless a contract agreement references it; never
+        deletes agreements. Returns ``"deleted"``, ``"absent"`` or
+        ``"referenced"`` (kept); raises on any other answer."""
+        response = self._request(
+            "DELETE", f"/v3/assets/{asset_id}", ok_statuses=(200, 204, 404, 409)
+        )
+        outcome = {200: "deleted", 204: "deleted", 404: "absent", 409: "referenced"}
+        if response.status_code not in outcome:
+            raise EDCManagementClientError(
+                f"Failed to delete asset {asset_id}: {_status(response)}"
+            )
+        return outcome[response.status_code]
 
     def delete_asset(self, asset_id: str) -> bool:
         response = self._request(
@@ -249,7 +303,7 @@ class EDCManagementClient:
                     "agreement(s): %s",
                     asset_id,
                     len(agreements),
-                    retry.text,
+                    _status(retry),
                 )
                 return False
             return True
@@ -283,7 +337,12 @@ class EDCManagementClient:
             data = response.json()
             return data if isinstance(data, list) else data.get("@graph", []) or []
         except EDCManagementClientError as e:
-            logger.warning("Failed to list agreements for asset %s: %s", asset_id, e)
+            log_error(
+                "Failed to list agreements for asset %s",
+                e,
+                asset_id,
+                level=logging.WARNING,
+            )
             return []
 
     def delete_agreement(self, agreement_id: str) -> bool:
@@ -296,7 +355,9 @@ class EDCManagementClient:
             )
             return response.status_code in (200, 204)
         except EDCManagementClientError as e:
-            logger.warning("Failed to delete agreement %s: %s", agreement_id, e)
+            log_error(
+                "Failed to delete agreement %s", e, agreement_id, level=logging.WARNING
+            )
             return False
 
     # --------------------------------------------------------------- policies
@@ -314,8 +375,7 @@ class EDCManagementClient:
         if response.status_code == 409:
             return payload.get("@id")
         raise EDCManagementClientError(
-            f"Failed to create policy definition: "
-            f"{response.status_code} {response.text}"
+            f"Failed to create policy definition: " f"{_status(response)}"
         )
 
     def get_policy_definition(self, policy_id: str) -> dict | None:
@@ -343,16 +403,24 @@ class EDCManagementClient:
         if response.status_code == 409:
             return payload.get("@id")
         raise EDCManagementClientError(
-            f"Failed to create contract definition: "
-            f"{response.status_code} {response.text}"
+            f"Failed to create contract definition: " f"{_status(response)}"
         )
 
-    def delete_contract_definition(self, contract_def_id: str) -> bool:
+    def delete_contract_definition(
+        self, contract_def_id: str, strict: bool = False
+    ) -> bool:
+        """True if deleted, False if absent or (unless ``strict``, which
+        raises then) the EDC answered anything else."""
         response = self._request(
             "DELETE",
             f"/v3/contractdefinitions/{contract_def_id}",
             ok_statuses=(200, 204, 404),
         )
+        if strict and response.status_code not in (200, 204, 404):
+            raise EDCManagementClientError(
+                f"Failed to delete contract definition {contract_def_id}: "
+                f"{_status(response)}"
+            )
         return response.status_code in (200, 204)
 
     # ----------------------------------------------------------------- secret
@@ -380,7 +448,7 @@ class EDCManagementClient:
             if response.status_code in (200, 204):
                 return
         raise EDCManagementClientError(
-            f"Failed to put secret {name}: " f"{response.status_code} {response.text}"
+            f"Failed to put secret {name}: " f"{_status(response)}"
         )
 
     def delete_secret(self, name: str) -> bool:

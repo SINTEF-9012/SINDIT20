@@ -11,7 +11,9 @@ Three nodes, chosen to show three things:
 Links: Service --uses--> Chamber, Report --derivedFrom--> Service.
 
 Only the Python standard library is used. Re-running is safe: every node has a
-deterministic URI, and SINDIT's create endpoints replace an existing node.
+deterministic URI, and the seeder sends ``overwrite=true``, so SINDIT's create
+endpoints replace an existing demo node instead of answering 409 (an existing
+S3 property is kept, see below).
 
 Usage:
     python demo/seed_nordic_test_lab.py --api https://sindit2-api.sintef.cloud \
@@ -196,6 +198,7 @@ def seed(api: Api, prefix: str, args) -> None:
             "port": args.mqtt_port,
             "connectionDescription": "Demo broker with simulated climate-chamber data",
         },
+        overwrite="true",
     )
     ok = wait_connected(api, mqtt_uri)
     print(
@@ -210,7 +213,9 @@ def seed(api: Api, prefix: str, args) -> None:
         for slug, name, value, xsd_type, unit in props:
             uri = u(f"{asset_slug}-{slug}")
             api.post(
-                "/kg/asset_property", static_prop(uri, name, value, xsd_type, unit)
+                "/kg/asset_property",
+                static_prop(uri, name, value, xsd_type, unit),
+                overwrite="true",
             )
             refs.append({"uri": uri})
 
@@ -232,7 +237,7 @@ def seed(api: Api, prefix: str, args) -> None:
         }
         if unit:
             payload["propertyUnit"] = {"uri": QUDT + unit}
-        api.post("/kg/streaming_property", payload)
+        api.post("/kg/streaming_property", payload, overwrite="true")
         prop_refs["climate-chamber-cc01"].append({"uri": uri})
         print(f"  mqtt   {name}: topic {topic}, field '{field}'")
 
@@ -275,6 +280,7 @@ def seed(api: Api, prefix: str, args) -> None:
                 "assetDescription": description,
                 "assetProperties": prop_refs.get(slug, []),
             },
+            overwrite="true",
         )
         print(
             f"  asset  {label:<26} ({asset_type}, "

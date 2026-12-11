@@ -1,22 +1,22 @@
 DELETE {
-  GRAPH <[graph_uri]> {
+  GRAPH [graph_uri] {
     ?s ?p ?o .
   }
 }
 WHERE {
   VALUES ?s { [nodes_uri] }
-  GRAPH <[graph_uri]> {
+  GRAPH [graph_uri] {
     ?s ?p ?o .
   }
 }
 
 # DELETE {
-#   GRAPH <[graph_uri]> {
+#   GRAPH [graph_uri] {
 #     ?s ?p ?o .
 #   }
 # }
 # WHERE {
-#   GRAPH <[graph_uri]> {
+#   GRAPH [graph_uri] {
 #     {
 #       VALUES ?s { [nodes_uri] }
 #       ?s ?p ?o .

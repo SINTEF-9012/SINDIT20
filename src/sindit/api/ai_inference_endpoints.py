@@ -20,41 +20,55 @@ POST   /ai_inference/refresh       — reinitialise all invokers in background
 from typing import List
 
 from fastapi import BackgroundTasks, Depends, HTTPException
+from rdflib import URIRef
 
+from sindit.ai_inference.ai_inference_property_invoker import InferenceFailed
 from sindit.ai_inference.setup_ai_inference import (
     initialize_ai_inference,
     invoke_and_update,
     update_inference_property_node,
 )
 from sindit.api.api import app
-from sindit.api.authentication_endpoints import User, get_current_active_user
-from sindit.initialize_kg_connectors import sindit_kg_connector
+from sindit.api.errors import api_error
+from sindit.api.authentication_endpoints import (
+    RequestWorkspace,
+    get_request_workspace,
+)
+from sindit.api.paging import Depth, Limit
+from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
-from sindit.util.log import logger
+from sindit.util.log import log_error, logger
 
 _DEFAULT_DEPTH = 2
 
 
 @app.post("/ai_inference/property", tags=["AI"])
-async def create_ai_inference_property(
+@one_write_per_workspace
+def create_ai_inference_property(
     node: AIInferenceProperty,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Create or replace an ``AIInferenceProperty`` and attach its runtime invoker.
 
-    The invoker is started immediately after the node is saved so
-    predictions begin polling on the next ``updateInterval`` tick.
+    The invoker is attached to its deployment's once the node is saved: its
+    first prediction runs at once, then one every ``updateInterval`` seconds
+    (60 when not set).
     """
     try:
-        result = sindit_kg_connector.save_node(node)
+        result = workspace.kg.save_node(node)
         if result:
+            # From the node as stored when it runs: of two saves, the later
+            # one runs (B6.9); an unnamed (blank) node from the body.
             update_inference_property_node(
-                node, replace=True, username=current_user.username
+                node,
+                replace=True,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
+                reload=isinstance(node.uri, URIRef),
             )
         return {"result": result}
     except Exception as exc:
-        logger.error("Error saving AIInferenceProperty %s: %s", node.uri, exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise api_error(exc, "saving AIInferenceProperty")
 
 
 @app.get(
@@ -64,14 +78,14 @@ async def create_ai_inference_property(
     response_model=AIInferenceProperty,
     summary="Get AI Inference Property",
 )
-async def get_ai_inference_property(
+def get_ai_inference_property(
     node_uri: str,
-    depth: int = _DEFAULT_DEPTH,
-    current_user: User = Depends(get_current_active_user),
+    depth: Depth = _DEFAULT_DEPTH,
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ):
     """Load a single ``AIInferenceProperty`` by URI."""
     try:
-        node = sindit_kg_connector.load_node_by_uri(node_uri, depth=depth)
+        node = workspace.kg.load_node_by_uri(node_uri, depth=depth)
         if not isinstance(node, AIInferenceProperty):
             raise HTTPException(
                 status_code=404,
@@ -81,8 +95,7 @@ async def get_ai_inference_property(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Error loading AIInferenceProperty %s: %s", node_uri, exc)
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise api_error(exc, "loading AIInferenceProperty")
 
 
 @app.get(
@@ -92,51 +105,57 @@ async def get_ai_inference_property(
     response_model=List[AIInferenceProperty],
     summary="Get all AI Inference Properties",
 )
-async def list_ai_inference_properties(
-    depth: int = _DEFAULT_DEPTH,
+def list_ai_inference_properties(
+    depth: Depth = _DEFAULT_DEPTH,
     skip: int = 0,
-    limit: int = 10,
-    current_user: User = Depends(get_current_active_user),
+    limit: Limit = 10,
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> list:
     """List all ``AIInferenceProperty`` nodes (paginated)."""
     try:
-        return sindit_kg_connector.load_nodes_by_class(
+        return workspace.kg.load_nodes_by_class(
             str(AIInferenceProperty.CLASS_URI),
             depth=depth,
             skip=skip,
             limit=limit,
         )
     except Exception as exc:
-        logger.error("Error listing AIInferenceProperty nodes: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise api_error(exc, "listing AIInferenceProperty nodes")
 
 
 @app.post("/ai_inference/invoke", tags=["AI"])
-async def invoke_inference(
+@one_write_per_workspace
+def invoke_inference(
     property_uri: str,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
 ) -> dict:
     """Immediately run one inference step and return the updated value.
 
     Uses the current ``propertyValue`` of each input property in
     ``inputMapping`` as the request payload, then writes the prediction
-    result back to this property's ``propertyValue``.
+    result back to this property's ``propertyValue``. When no result is
+    stored (the model endpoint is not reachable or answers with an error,
+    the property is disabled, ...) it answers with an error status and a
+    generic message, never the stored value (BE-40).
     """
     try:
-        return invoke_and_update(property_uri, username=current_user.username)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        return invoke_and_update(
+            property_uri,
+            username=workspace.user.username,
+            kg_connector=workspace.kg,
+        )
+    except InferenceFailed as exc:
+        # Its message and status are made for the client (B3.11).
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
     except Exception as exc:
-        logger.error("Error invoking inference for %s: %s", property_uri, exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        # Not an inference property: 404; GraphDB down: 503 (BE-32).
+        raise api_error(exc, "invoking inference")
 
 
 @app.post("/ai_inference/refresh", tags=["AI"])
 async def refresh_ai_inference(
     replace: bool = False,
-    current_user: User = Depends(get_current_active_user),
+    workspace: RequestWorkspace = Depends(get_request_workspace),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ) -> dict:
     """Reinitialise all AI inference deployments and properties in the background.
@@ -154,11 +173,12 @@ async def refresh_ai_inference(
             initialize_ai_inference(
                 replace=replace,
                 async_start=True,
-                username=current_user.username,
+                username=workspace.user.username,
+                kg_connector=workspace.kg,
             )
             logger.info("AI inference refresh completed")
         except Exception as exc:
-            logger.error("AI inference refresh failed: %s", exc)
+            log_error("AI inference refresh failed", exc)
 
     background_tasks.add_task(_run)
     return {"message": "AI inference refresh started", "replace": replace}

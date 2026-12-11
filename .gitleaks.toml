@@ -1,9 +1,16 @@
 title = "SINDIT Gitleaks Config"
 
+# Use gitleaks' built-in rules. Without this, a custom config has no rules at
+# all and gitleaks reports nothing.
+[extend]
+useDefault = true
+
+# No file is exempt. The only exception is a SonarQube project badge token
+# (`sqb_`, in the badge links of the top-level README): it only reads badges and
+# is public by design. The pattern is matched against each found secret on its
+# own, so another secret on the same line is still reported.
 [allowlist]
-  description = "SINDIT Stuff"
-  files = [
-    "README.md",
-    "src/sindit/environment_and_configuration/dev_environment_backend.env",
-    "src/sindit/environment_and_configuration/docker_environment_backend.env",
-  ]
+description = "SonarQube project badge tokens"
+regexes = [
+  '''^sqb_[0-9a-f]{40}$''',
+]

@@ -1,0 +1,18 @@
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX samm: <urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#>
+
+# One page of node URIs after [after] (by string order): deleting a node of an
+# earlier page does not move later nodes past the next page.
+SELECT DISTINCT ?node
+WHERE {
+  GRAPH [graph_uri] {
+    # only the classes that can be loaded (BE-60)
+    VALUES ?nodeType { [class_uris] }
+    ?node a ?nodeType .
+    # blank nodes (saved without a uri) cannot be loaded by uri
+    FILTER(isIRI(?node))
+    FILTER(STR(?node) > [after])
+  }
+}
+ORDER BY STR(?node)
+LIMIT [limit]

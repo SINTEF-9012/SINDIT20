@@ -1,4 +1,6 @@
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import numbers
 from typing import Any, ClassVar, List, Union, get_args, get_type_hints
 from uuid import uuid4
 
@@ -7,6 +9,12 @@ from rdflib import RDF, RDFS, XSD, Graph, URIRef
 from rdflib.term import BNode, Literal, Node
 from typing_extensions import Annotated
 import json
+
+
+class UnknownNodeClass(ValueError):
+    """The node has no class the given class mapping can load (or is not in
+    the graph read). The API answers 404 for it, as for a node that is not
+    stored (BE-32)."""
 
 
 class PropertyNotSetException(Exception):
@@ -37,6 +45,139 @@ class URIRefNode(BaseModel):
 
     def __str__(self):
         return f"uri: {self.uri}"
+
+
+_TRUE = {"true", "1", "yes", "on"}
+_FALSE = {"false", "0", "no", "off"}
+
+
+def _to_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE:
+            return True
+        if text in _FALSE:
+            return False
+    elif isinstance(value, bool) or getattr(value, "dtype", None) == "bool":
+        return bool(value)  # also numpy's bool
+    elif isinstance(value, numbers.Number) and value in (0, 1):
+        return bool(value)
+    # Not truthiness: None (SQL NULL), 2 or a list are no booleans.
+    raise ValueError("not a boolean")
+
+
+# Integers with more digits are not converted (they stay text): building
+# one from a short text such as "1e999999999" would take time and memory.
+_MAX_INT_DIGITS = 4000
+_INT_LIMIT = 10**_MAX_INT_DIGITS
+
+
+def _to_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        # The exact integer the float holds (1e23 is not 10**23).
+        if not value.is_integer():  # also inf and nan
+            raise ValueError("not an integer")
+        number = int(value)
+    else:
+        # Exact decimal arithmetic: no rounding through a binary float, and
+        # a fraction is refused, never truncated.
+        try:
+            decimal = Decimal(str(value).strip())
+        except InvalidOperation:
+            raise ValueError("not an integer")
+        if decimal.is_zero():
+            return 0  # adjusted() counts the exponent of "0e4000"
+        if not decimal.is_finite() or decimal.adjusted() >= _MAX_INT_DIGITS:
+            raise ValueError("not an integer")
+        if decimal != decimal.to_integral_value():
+            raise ValueError("not an integer")
+        number = int(decimal)
+    if abs(number) >= _INT_LIMIT:
+        raise ValueError("too many digits")
+    return number
+
+
+def _to_int32(value: Any) -> int:
+    number = _to_int(value)
+    if not -(2**31) <= number < 2**31:
+        raise ValueError("out of the range of xsd:int")
+    return number
+
+
+def _to_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(value)
+
+
+def _to_datetime_stamp(value: Any) -> datetime:
+    stamp = _to_datetime(value)
+    if stamp.tzinfo is None:
+        raise ValueError("xsd:dateTimeStamp needs a time zone")
+    return stamp
+
+
+# The XSD datatypes values are converted to, by exact URI (BE-56).
+_XSD_PARSERS = {
+    str(XSD.string): str,
+    str(XSD.integer): _to_int,
+    str(XSD.int): _to_int32,
+    str(XSD.float): float,
+    str(XSD.double): float,
+    str(XSD.boolean): _to_bool,
+    str(XSD.dateTime): _to_datetime,
+    str(XSD.dateTimeStamp): _to_datetime_stamp,
+}
+# And to Python types (the hints of model fields).
+_PYTHON_PARSERS = {
+    str: str,
+    int: _to_int,
+    float: float,
+    bool: _to_bool,
+    dict: json.loads,
+    datetime: _to_datetime,
+}
+
+
+def mapped_class_uri(g: Graph, ind, uri_class_mapping: dict):
+    """The class to load ``ind`` with: one of its ``rdf:type`` classes in
+    ``g`` that ``uri_class_mapping`` maps; of several, the one whose model
+    extends the models of all the others. None if no class is mapped. The
+    list queries list a node with a mapped class, so it loads whatever the
+    order of its classes (BE-60)."""
+    return most_specific_mapped_class(g.objects(ind, RDF.type), uri_class_mapping)
+
+
+def most_specific_mapped_class(classes, uri_class_mapping: dict):
+    """Of the classes ``classes`` (RDF terms; plain strings are IRIs), the
+    one :func:`mapped_class_uri` chooses, also for ``update_node`` (B6.4):
+    a mapped one whose model extends the models of all the other mapped
+    ones; without one, of the mapped classes no other mapped class extends,
+    the smallest IRI, so the choice does not depend on the order the store
+    returns them in. A literal is never a class."""
+    candidates = sorted(
+        {
+            c
+            for c in (URIRef(c) if type(c) is str else c for c in classes)
+            if isinstance(c, URIRef) and c in uri_class_mapping
+        },
+        key=str,
+    )
+    models = {c: uri_class_mapping[c] for c in candidates}
+    for c in candidates:
+        if all(issubclass(models[c], models[d]) for d in candidates):
+            return c
+    for c in candidates:
+        if not any(
+            models[d] is not models[c] and issubclass(models[d], models[c])
+            for d in candidates
+        ):
+            return c
+    return None
 
 
 class RDFModel(BaseModel):
@@ -96,8 +237,14 @@ class RDFModel(BaseModel):
                 f"mapping in {self.__class__.__name__} class is not defined."
             )
 
-        if hasattr(self, "label"):
-            self.mapping["label"] = RDFS.label
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs):
+        """Every model maps ``label`` to rdfs:label from its definition on, not
+        only once an instance has been created (BE-59): ``update_node`` reads
+        the mapping without creating one first."""
+        super().__pydantic_init_subclass__(**kwargs)
+        if cls.mapping is not None:
+            cls.mapping.setdefault("label", RDFS.label)
 
     """ def assign_constructor_vars(self, local_vars: locals):
         for key, val in local_vars.items():
@@ -257,27 +404,43 @@ class RDFModel(BaseModel):
 
         return new_val
 
+    @staticmethod
     def reverse_to_type(value: Any, value_type_hint: Any) -> Any:
-        # Convert the value to the correct data type
-        # TODO: Should check for other xsd types
-        new_val = str(value)
+        """Convert ``value`` to the type ``value_type_hint`` names: an XSD
+        datatype URI, matched exactly, or a Python type (BE-56). JSON
+        structures (dict, list) are returned unchanged, so they are stored as
+        JSON. A value without a known type, or that does not convert (such as
+        2.5 for an integer), becomes its text."""
+        if isinstance(value, (dict, list, tuple)):
+            return value
+        if isinstance(value_type_hint, type):
+            parse = _PYTHON_PARSERS.get(value_type_hint)
+        else:
+            parse = _XSD_PARSERS.get(str(value_type_hint))
+        if parse is None:
+            return str(value)
         try:
-            if "str" in str(value_type_hint):
-                new_val = str(value)
-            elif "int" in str(value_type_hint):
-                new_val = int(value)
-            elif "float" in str(value_type_hint):
-                new_val = float(value)
-            elif "bool" in str(value_type_hint):
-                new_val = bool(value)
-            elif "dict" in str(value_type_hint):
-                new_val = json.loads(value)
-            elif "datetime" in str(value_type_hint):
-                new_val = datetime.fromisoformat(value)
-            # Add more type conversions if needed
-        except Exception:
-            new_val = str(value)
-        return new_val
+            return parse(value)
+        except (ValueError, TypeError, OverflowError):
+            return str(value)
+
+    @staticmethod
+    def typed_literal(value: Any, data_type: Any) -> Any:
+        """``reverse_to_type(value, data_type)``; a value that converted to
+        the XSD datatype ``data_type`` is returned as a literal of exactly
+        that datatype (an xsd:double stays xsd:double, an xsd:dateTime is not
+        written as xsd:dateTimeStamp). Anything else as ``reverse_to_type``
+        returns it."""
+        converted = RDFModel.reverse_to_type(value, data_type)
+        # The parsers of the other types never return text: text is the
+        # fallback of a value that did not convert.
+        if (
+            data_type is None
+            or str(data_type) not in _XSD_PARSERS
+            or isinstance(converted, (str, dict, list, tuple))
+        ):
+            return converted
+        return Literal(converted, datatype=URIRef(str(data_type)))
 
     def _reverse_attr(value: Any, value_type_hint: Any) -> None:
         new_val = value
@@ -470,7 +633,7 @@ class RDFModel(BaseModel):
             individuals = [node_uri]
             # get class_uri from the graph
             if node_class is None:
-                class_uri = g.value(subject=node_uri, predicate=RDF.type)
+                class_uri = mapped_class_uri(g, node_uri, uri_class_mapping)
                 node_class = uri_class_mapping.get(class_uri)
 
         elif class_uri is not None:
@@ -479,7 +642,7 @@ class RDFModel(BaseModel):
                 node_class = uri_class_mapping.get(class_uri)
 
         if node_class is None:
-            raise ValueError(
+            raise UnknownNodeClass(
                 "Cannot determine node_class from class_uri "
                 "or node_uri. "
                 "Either the class_uri is not defined in the model "
@@ -525,7 +688,7 @@ class RDFModel(BaseModel):
 
         individuals = [ind for ind, _, _ in g.triples((None, RDF.type, None))]
         for ind in individuals:
-            class_uri = g.value(subject=ind, predicate=RDF.type)
+            class_uri = mapped_class_uri(g, ind, uri_class_mapping)
             node_class = uri_class_mapping.get(class_uri)
             if node_class is None:
                 continue
@@ -599,11 +762,8 @@ class RDFModel(BaseModel):
                 RDFModel._set_obj_att(ind_obj, att_name, return_individuals[str(value)])
             else:
                 new_node_uri = value
-                new_node_class_uri = g.value(subject=value, predicate=RDF.type)
-                if (
-                    new_node_class_uri is not None
-                    and new_node_class_uri in uri_class_mapping
-                ):
+                new_node_class_uri = mapped_class_uri(g, value, uri_class_mapping)
+                if new_node_class_uri is not None:
                     new_node_class = uri_class_mapping.get(new_node_class_uri)
                     new_node_class_uri = URIRef(new_node_class_uri)
                     return_individuals = RDFModel.deserialize(

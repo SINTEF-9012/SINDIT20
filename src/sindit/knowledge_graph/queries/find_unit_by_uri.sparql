@@ -1,7 +1,7 @@
 PREFIX samm: <urn:samm:org.eclipse.esmf.samm:meta-model:2.1.0#>
 SELECT distinct ?unit ?symbol ?prefName ?code
 WHERE {
-  BIND(<[unit_uri]> AS ?unit)  # Bind the specific unit IRI to the ?unit variable
+  BIND([unit_uri] AS ?unit)  # Bind the specific unit IRI to the ?unit variable
 
   ?unit a samm:Unit .
 

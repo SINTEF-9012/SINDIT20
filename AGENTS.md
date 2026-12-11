@@ -101,7 +101,7 @@ sindit/
 ├── keycloak/                        # Keycloak configuration
 ├── docker-compose.yaml
 ├── Dockerfile
-├── pyproject.toml                   # Poetry configuration
+├── pyproject.toml                   # Project and dependency configuration (uv)
 └── .gitlab-ci.yml                   # CI/CD pipeline
 ```
 
@@ -113,7 +113,8 @@ The `RDFModel` base class combines Pydantic validation with RDF serialization:
 - Provides `rdf()` method for turtle serialization
 - `deserialize()` for loading from RDF graphs
 - Handles circular references and nested objects
-- Maps Python types to XSD datatypes
+- Maps Python types to XSD datatypes; `reverse_to_type()` converts a value to an XSD datatype matched by exact URI (or a Python type), keeps dicts and lists as they are and falls back to text; `typed_literal()` gives a converted value as a literal of the declared datatype (property value writes in `connectors/connector.py`) (BE-56)
+- Every subclass maps `label` to `rdfs:label` when it is defined (`__pydantic_init_subclass__`), so `update_node` sees it before any instance exists (BE-59)
 
 ### 2. Domain Models (`knowledge_graph/graph_model.py`)
 Core entities representing digital twin concepts:
@@ -161,39 +162,62 @@ Observer pattern implementation for data source integration:
 - `load_nodes_by_class()` - Paginated loading by type
 - `save_node()` - Create/update nodes
 - `delete_node()` - Remove nodes
+- `update_node()` - PATCH: replaces the values of the given keys as stored when the update runs; a nested node with a uri is only linked (its own triples are left alone); a node with several classes is updated as the class loading uses (`mapped_class_uri`: a mapped one, the most specific); writes nothing if the node no longer has that class (BE-35, BE-36, B6.4)
+- `update_node_values()`, `add_node_values()`, `remove_node_values()`, `set_node_flag()`, `set_connection_status()` - Background writers (property values, AI results, connection/deployment/dataspace status) and publish/unpublish (members of a dataspace's published list) write only their own values in one update, never a whole node they loaded, so edits made meanwhile are kept (BE-23). A property value is written only while the data type it was converted with is stored
 - `find_node_by_attribute()` - Advanced search
 - `get_relationships_by_node()` - Load relationships
-- Named graph support via `set_graph_uri()`
+- Named graph support: `for_graph(graph_uri)` returns a connector bound to one workspace graph for its whole life (its `set_graph_uri()` raises). Code that works on a workspace gets such a connector passed to it (`kg_connector`, required on the setup functions). The shared `sindit_kg_connector` is the root: it has no workspace graph, no login changes it, and a workspace query on it raises `NoWorkspaceGraph`; it makes bound connectors and runs the global queries (units, data types, node and relationship types, the named-graph list) (BE-01, decision 26)
 
 ### 6. API Endpoints
 All endpoints require OAuth2 authentication token.
 
+**Errors (BE-32, BE-33):** a route that catches an exception answers `api_error(e, action)` (`api/errors.py`), and `install_error_handlers` (an ASGI middleware inside CORS) gives the same JSON answers for any exception nobody caught: a fixed `detail`; the log has a fixed action label, the status and the exception types (where the innermost was raised), at DEBUG their traceback frames, never the exception texts (they can quote what the caller sent). `NodeExists` 409, `InvalidNode` 422 (the fields, from `update_node`), `InvalidSparqlValue` 422, `NodeNotFound` and `UnknownNodeClass` (`rdf_model.py`) 404, `GraphDBTimeoutError` 504, `GraphDBQueryError` 503, `EDCAssetOwnedElsewhere` 409, `EDCManagementClientError` 502, `requests.RequestException` 503, anything else 500; the cause chain is followed, so a plain `Exception` the KG connector raised while handling a GraphDB error is still 503. `GraphDBPersistenceService.graph_update` raises `GraphDBQueryError` on an HTTP error or no response, as `graph_query` does. `save_node(overwrite=True)` over a node of another class raises `NodeExists(replaceable=False)`. `InferenceFailed` keeps its own status and message (`/ai_inference/invoke`). Keycloak (`authentication/keycloak.py`): refused credentials or tokens (401, 400, 403 from Keycloak) answer a generic 401; an unreachable or failing Keycloak, one that refuses the backend's client (`invalid_client` ...) or accepts a token without a (non-blank) username answers 503; usernames are not logged. The vault routes answer 503 when HashiCorp Vault cannot be reached (`requests.RequestException`, handled before the file-storage `OSError`).
+
 **Knowledge Graph (`/kg/*`):**
 - `GET /kg/nodes` - List all nodes (paginated)
+- `GET /kg/nodes`, `/kg/nodes_by_type`, `/kg/advanced_search_node` and the AI and relationship lists page (`skip`/`limit`) over nodes with a loadable class only (a `VALUES` list from the class mapping, `_class_values` in `kg_connector.py`, checked apart from the requested type), so only the last page is short; `limit` is at most 1000 on every paged list route, `/dataspace` too (`Limit` in `api/paging.py`; a larger one answers FastAPI's 422, not capped: B6.7, decision 36); `depth` at most 5 on those that take one, on `GET /kg/node` and the AI single-node routes (`/ai_inference/property`, `/ai_deployment/deployment`) (`Depth`, same file; defaults unchanged; B6.11, B6.12, decision 37; the callback's ignored `depth` is not bounded); a node without a class in the mapping (also one only of a class extending a mapped one) is not listed, and a node with several classes is loaded with a mapped one, the most specific, of unrelated ones the smallest IRI (`mapped_class_uri` in `rdf_model.py`, also for `/kg/node`, nested nodes and `POST /kg/node`; a literal `rdf:type` is no class) (BE-60)
 - `GET /kg/node` - Get node by URI
-- `POST /kg/asset`, `/kg/connection`, `/kg/timeseries_property`, etc. - Create entities
-- `DELETE /kg/node` - Delete by URI
-- `GET /kg/stream` - SSE streaming for real-time properties
+- `POST /kg/asset`, `/kg/connection`, `/kg/timeseries_property`, etc. - Create entities. They only create (X-01, decision 3): a URI with any triple in the workspace, also of a node sent in full inside the body (not a `{"uri"}` reference), answers 409 and nothing is saved or started, unless `overwrite=true` (query) replaces it. `SINDITKGConnector.check_new` and `save_node(node, overwrite=False)` raise `NodeExists` (`replaceable` false for a node of another class: of several stored classes, the one loading uses; never replaced when its mapped classes belong to more than one of the node, relationship and dataspace mappings: `_replaceable_as`, B6.10); check and write run under the workspace write lock (one backend process per repository); `api/create_only.py` has the parameter and the 409. Same for `POST /dataspace/management`; the AI create routes and `POST /kg/relationship` still replace.
+- `POST /kg/node` - Update a node (PATCH-style). If it changes the stored value of a setting of a connection, property, AI deployment or AI inference property (any key but `label`, descriptions, `propertyName`, `propertySemanticID`, `propertyUnit`, values, status: `_DESCRIPTIVE_KEYS` in `kg_endpoints.py`; `update_node(changed_keys=...)` reports what changed), the node's runtime is rebuilt from the stored node in the caller's workspace, as its create endpoint does (BE-18; an AI node's invoker with `update_deployment_invoker`/`update_inference_property_node`, `replace=True`, `reload=True`, owner's vault, a deployment's properties attached to its new invoker, B6.6; a rebuild that failed after the write is done by the next update of the node, also an unchanged one: `_unrefreshed`); a changed S3 object reference clears the old URL in the same graph update (`clear_when_changed`). Nested nodes in the body are not refreshed. An MQTT property without a topic gets no runtime; a topic filter no attached property uses any more is unsubscribed
+- `DELETE /kg/node` - Delete by URI. An asset (`assetProperties`) or `PropertyCollection` (`collectionProperties`) takes the named properties of a known class it lists, directly or through inline (blank-node) collections at any depth, that no other node of the workspace refers to (`SINDITKGConnector.properties_owned_by`: links and relationships from `referrers`, links from blank nodes and inline AI properties' `inputMapping`s from `inline_links`, named AI `inputMapping`s from `input_mapping_users`; a dataspace's published list and a relationship with another end deleted with it don't count; nodes that only refer to each other go together), each with its own cleanup, and the inline property collections reached that way (`InlineLinks.deleted_with`); other blank nodes stay as they are. All dataspace lists are read once, then every node's runtime is stopped and its offer withdrawn, then one update request deletes everything (`delete_with_owned`: marks the inline nodes with a mark of its own, unmarks those something staying refers to, deletes the named nodes and the marked ones), then the runtimes are stopped again, also when it fails; a failed delete is finished by a retry (BE-72, decision 10)
+- `DELETE /kg/relationship` - Deletes relationships only: 404 for a URI without a class, 422 for a node of another class (`SINDITKGConnector.stored_classes`) or an invalid URI; `SINDITKGConnector.delete_relationship` deletes the relationship's triples and the triples referring to it, only while it has a relationship class (`delete_relationship.sparql`). A relationship has no runtime and is never published, so it has no other cleanup (BE-34)
+- `GET /kg/stream` - A stream of JSON chunks (not SSE), one per new value of a streaming, timeseries or AI inference property
 - `GET /kg/advanced_search_node` - Search with filters
+- The node routes (`/kg/node`, `/kg/nodes`, `/kg/nodes_by_type`, advanced search) answer with one union of every node class, `AnyNode` in `kg_endpoints.py`; a class added to `NodeURIClassMapping` goes there too
+
+**Health:** `GET /health/live` is always 204; `GET /health/ready` (plain `def`) is 204 when GraphDB answers `ASK {}` with a SPARQL JSON `true` within `READY_TIMEOUT` (5 s), else 503 (`SINDITKGConnector.is_ready`, BE-77). At most one probe is in flight (`_ReadyProbe`, a daemon thread; one `requests` call with the `GRAPHDB_TIMEOUT` inactivity timeout, its body read for at most `GRAPHDB_TIMEOUT` in all); a check while an earlier probe still runs answers 503 without starting another. Known limit (decision 28): any peer that keeps the probe busy (response headers trickled forever, or a body that never decodes to a byte) keeps it alive past `GRAPHDB_TIMEOUT` (per-read), and readiness answers 503 meanwhile.
 
 **Workspace (`/workspace/*`):** Multi-tenant workspace management
-**Vault (`/vault/*`):** Secret management
-**Dataspace (`/dataspace/*`):** Data sharing configuration
+- A workspace graph URI is `<KG_NS><graph_name(username)>/<workspace>`; `graph_name` (`authentication/workspace_service.py`) replaces every character other than a letter, digit or `-` with `-`, so distinct usernames can share it. The account that first gets a workspace owns the name (`graph_name_owners`, derived from the registry, no stored field); `WorkspaceService` refuses any other account with `UsernameCollisionError`, checked under the registry lock, and `get_current_active_user` answers 403 on every route (BE-13, decision 5). Logs name refused accounts by `account_ref` (SHA-256 prefix), never by username.
+- The workspace of a request (X-06, decision 12): `get_request_workspace` uses the workspace the `X-Workspace` header names (one of the caller's workspace URIs, stored or effective, matched whole first, else a name as in `/ws/switch`; URIs as sent, then percent-decoded (UTF-8); names decoded only: `WorkspaceService.find_workspace`, which creates nothing and leaves the current workspace), else the current one (`get_current_workspace`). A header naming none of the caller's workspaces answers 403 with one text (`UNKNOWN_WORKSPACE`) whether unknown or another account's. `RequestWorkspace.record` is the stored workspace; `GET /ws/get` returns it. The write lock and the refresh status key on `workspace.uri`, so they follow the header. Every answer has `Vary: X-Workspace` (`VaryOnWorkspace` in `api/network_access.py`).
+**Vault (`/vault/*`):** Secret management. `POST /vault/secret` takes `secret_path` and `secret_value` in the JSON body only; query parameters are ignored (the deprecated query form is removed, BE-71). `DELETE /vault/secret` takes `{"secret_path"}` the same way and deletes from the caller's own vault: 400 for an invalid path (`check_secret_path`), 404 when not stored (`SecretNotFound` from `FsVault` and HashiCorp, which reads the metadata first), deleted even while nodes name it (B6.13, decisions 40-42)
+- Each user has their own vault (`vault_service.get_vault(username)`). Secret paths on a user's nodes (connections, dataspaces, AI deployments) are resolved with `resolve_user_secret(username, path)` from `initialize_vault.py`: the owner's vault only. Without a username it raises `VaultOwnerRequired`; a path not in that vault raises `UnresolvedSecret`, and the connector is not started. A failed dataspace rebuild leaves no connector and marks the dataspace inactive; a failed connection or AI deployment replacement stops the instance it would replace (in the same workspace) and marks it not connected or inactive; its properties wait and are attached again when the connection or deployment is built again (B2.2). A bulk refresh skips the properties of connections it could not build. The global vault (`secret_vault`) holds server secrets (the token signing key) and is never used for user paths. Secret paths follow `check_secret_path` in `common/vault/vault.py` (no empty, `.` or `..` segments, also percent-encoded; no backslash or control character), and usernames naming a vault `check_vault_owner` (one segment); both raise `InvalidSecretPath`. HashiCorp Vault checks every path before a request; the file vault checks on store only, so older keys stay readable. With HashiCorp Vault, a user's `listSecretPaths` lists the user's prefix recursively and returns paths relative to it.
+**Connection refresh (`/connections/refresh`, `/connection/refresh`, `/property/refresh`):** queue a refresh in the caller's current workspace and answer at once. One refresh runs per user and workspace (`_refreshes_running` in `api/connection_endpoints.py`); another of the same user in that workspace answers 409, other users and workspaces are not affected (BE-57). The single-item routes answer 404 before queuing anything unless the URI is a connection (property) of the caller's workspace. `GET /connections/refresh/status` (`{"status": "running"|"idle", "running": bool}`) reports the caller's refresh in their current workspace: running until the connection updates and starts (an MQTT start until the broker's answer is written: `Connector.handshake`; a refused CONNACK sets `isConnected` false) and property updates it queued, or found under way and relied on, have ended. A connector's start stays reserved (`start_lock`) until its handshake has ended, so a refresh meanwhile waits instead of restarting it; connection and property updates stay listed (`_connection_updates`, `_property_updates`) until they and their work have ended, for a refresh that finds them under way (`collect_queued_work` in `setup_connectors`, waited for through future callbacks, no thread held); the client polls it, then reads the nodes again (`isConnected`) (X-05).
+**AI inference (`/ai_inference/*`):** `AIModelInvoker` (one per deployment) polls each attached `AIInferencePropertyInvoker` at the property's `updateInterval` (`update_interval_of`, read again on every poll; default 60 s), not one interval for the deployment (BE-41); polls run in the invoker's pool (`POLL_WORKERS`), without `observers_lock`, one at a time per property. A step that stores no result raises `InferenceFailed` (status code and generic message) when run with `raise_errors` (on-demand `POST /ai_inference/invoke`, which answers that status and returns the result read back under the invoker's `status_lock`) and is only logged in a poll (BE-40).
+**Dataspace (`/dataspace/*`):** Data sharing configuration (EDC)
+- A dataspace belongs to the caller's current workspace: `POST /dataspace/management` stores that workspace in `sinditWorkspaceUri` and ignores a client value. The dataspace routes read and write that workspace's graph (`SINDITKGConnector.for_graph`), as do the dataspace connectors.
+- `GET /dataspace/node` is the EDC data-plane callback. It needs no user token, only the dataspace's callback key (`X-Api-Key`, from the owner's vault at `sinditCallbackKeyPath`). It serves only nodes in the dataspace's published list (`dataspaceAssets`, managed by `POST`/`DELETE /dataspace/publish`) at depth 1, and returns 404 for anything else. `depth` is deprecated and ignored.
+- `GET /dataspace/catalog` returns the dataspace's EDC assets without callback-key fields (`authCode`, `authKey`). EDC error bodies are neither logged nor returned.
+- `POST /dataspace/publish` validates every URI (absolute IRI, node in the workspace) before anything is stored, lists only nodes the EDC accepted, and returns `failed` (URI to reason). It, `DELETE /dataspace/publish`, `POST /dataspace/sync`, `POST /dataspace/test_connection` (it writes `isActive` and may start the connector), `POST /dataspace/management` and `DELETE /dataspace/management` hold the workspace write lock (`@one_write_per_workspace`) before the dataspace lock, and load the workspace's dataspaces only under it (B6.8); an outcome they cannot establish is left to a resync (`reconcile_dataspace`). `DELETE /dataspace/management` does not load the workspace's dataspaces: it stops a registered connector, withdraws the dataspace's offers (`take_down_dataspace`, `DataspaceConnector.withdraw_offers`; a withdraw-only connector with the management key when none runs; agreements never deleted), then deletes the node (BE-20, BE-63).
+- At startup the dataspace connectors of every stored workspace are started (`_start_dataspaces_at_startup` in `api/dataspace_endpoints.py`, `start_all_dataspaces` in `dataspace/setup_dataspace.py`), so the callback works before the owner sends a request (BE-21): in the background, `STARTUP_WORKERS` workspaces at a time (`WorkspaceService.stored_workspaces`, refused accounts left out), each bound with `for_graph`, secrets from the owner's vault, node URIs read page by page after the last one read (`get_uris_by_classes_after.sparql`). A workspace whose nodes cannot be read, or with a dataspace that did not start or whose EDC was not reached or initial sync failed, is tried again after each of `STARTUP_RETRY_DELAYS`; running connectors are kept. A callback that arrives before its workspace's first attempt has ended (without `workspace_uri`: before every workspace's) waits for it (`CALLBACK_STARTUP_WAIT`), then answers 503 with `Retry-After` if it is still starting; without `workspace_uri`, a dataspace URI that several workspaces run is resolved by the callback key, never by registration order, and not at all (503) while a workspace's dataspaces could not be listed or one with that URI did not start (`dataspace_ownership_unknown`). Starting, replacing, syncing, publishing, unpublishing, saving and deleting one dataspace hold its own lock (`dataspace_lock`); the registry lock is never held during I/O; the dataspace routes are sync (`def`), so waiting for that lock does not block the event loop. `GraphDBPersistenceService.graph_query` raises `GraphDBQueryError` on an HTTP error or no response instead of returning the error body. A request loads its workspace's dataspaces as a fallback: again on the next request after a failed node read, after `LAZY_RETRY_INTERVAL` when a dataspace did not start.
+- EDC asset ids are `edc_asset_id(node_uri, dataspace_uri, workspace_uri)` (`dataspace/edc_mapping.py`, decision 4); the contract definition id derives from it. Publishing never updates, and unpublishing never deletes, an existing asset that another dataspace or workspace published (`EDCAssetOwnedElsewhere`). `DataspaceConnector.sync` moves offers under the old node-URI-only ids (`legacy_edc_asset_id`, read by id for listed nodes) to the new ids, only those whose data address names the dataspace and its workspace, and never deletes contract agreements (`delete_asset_unless_agreed`) (README, "Dataspace offers").
+- `DELETE /kg/node` of an asset or property unpublishes it only through the running dataspaces of the caller's workspace whose `dataspaceAssets` list it (`dataspaces_listing_nodes`, read before the delete removes it from the lists; if that read fails, nothing is deleted; `unpublish_node_from_dataspaces`), never through another workspace's (BE-14).
 
 ## Development Guidelines
 
 ### Running Locally
 ```bash
-# Install dependencies
-poetry install
+# Install the locked dependencies
+uv sync --locked --extra test
 
 # Start GraphDB (from GraphDB/ directory)
 bash graphdb_install.sh
 bash graphdb_preload.sh
 bash graphdb_start.sh
 
-# Run API server
-poetry run python src/sindit/run_sindit.py
+# Run API server (from the repository root; any working directory works:
+# query templates and config.cfg are found from the package folder)
+uv run --no-sync python src/sindit/run_sindit.py
 ```
 
 ### Running with Docker
@@ -204,11 +228,11 @@ docker-compose up --build
 ### Running Tests
 ```bash
 # All tests (excluding slow and gitlab_exempt)
-poetry run pytest -m "not slow and not gitlab_exempt"
+uv run --extra test pytest -m "not slow and not gitlab_exempt"
 
 # With coverage
-poetry run coverage run -m pytest -m "not slow and not gitlab_exempt"
-poetry run coverage report
+uv run --extra test coverage run -m pytest -m "not slow and not gitlab_exempt"
+uv run --extra test coverage report
 ```
 
 ### Test Markers
@@ -220,6 +244,7 @@ poetry run coverage report
 - Formatter: Black (line length 88)
 - Import sorting: isort (black profile)
 - Linting: Use existing patterns in codebase
+- Logging (B4.2): log a caught exception with `log_error(message, e, *args)` from `util/log.py` (types, S3/HTTP/PostgreSQL status and where it was raised; frames at DEBUG), never with `{e}`, `logger.exception` or `exc_info`: texts can quote presigned URLs, payloads, queries or credentials. Exceptions whose texts are made for the log subclass `LogSafe` (`UnusableQuery`, `UnresolvedSecret`, `EDCManagementClientError`: request, ids and numeric status, endpoint through `redact_url`). No values, payloads, presigned URLs or `inputMapping` values in log lines; URLs through `redact_url`. No usernames, nor paths that contain one (a user's file vault): name an account by `account_ref` (`util/log.py`), as the user vaults (`FsVault(log_name=...)`, `read_private_file(log_name=...)`) do (B6.2). The image and Compose default is `LOG_LEVEL=INFO`
 
 ## Environment Variables
 
@@ -229,13 +254,19 @@ poetry run coverage report
 - `GRAPHDB_HOST` - GraphDB host
 - `GRAPHDB_PORT` - GraphDB port (default: `7200`)
 - `GRAPHDB_USERNAME`, `GRAPHDB_PASSWORD` - GraphDB credentials
+- `GRAPHDB_TIMEOUT` - Seconds a GraphDB query or update waits to connect, and between parts of the answer (default: `60`; not a limit on the whole call); past it, `GraphDBTimeoutError` (a `GraphDBQueryError`), not retried
+- A GraphDB query or update without a connection is retried 5 times (1 to 16 s apart) and then raises `GraphDBQueryError`; `ClientAPI` sleeps only between attempts and raises the last request error, never returns `None` (BE-26)
+- Startup: importing the API does not contact GraphDB; `run_sindit.py` calls `connect_at_startup()` (`initialize_kg_connectors.py`, `GraphDBPersistenceService.connect`) before it imports the API modules: HTTP 401/403/404 from the repository's health check stop at once, other failures after `CONNECT_ATTEMPTS` (30) attempts `CONNECT_RETRY_DELAY` (10 s) apart, with exit status 1 (BE-76)
 - `LOG_LEVEL` - Logging level (default: `INFO`)
+- `CORS_ALLOWED_ORIGINS` - Comma-separated web origins (`scheme://host[:port]`) that get CORS allow headers, with credentials (default: none; the bundled frontend calls the API from its server-side proxy). `TRUSTED_PROXIES` - Comma-separated IP addresses or CIDR networks whose `X-Forwarded-For`/`-Proto` are used (default: none; uvicorn's own proxy headers are off in `run_sindit.py`). `*`, host names in `TRUSTED_PROXIES` or other invalid entries stop the start (`api/network_access.py`, BE-70)
+- `OUTBOUND_ALLOWED_NETWORKS` - Comma-separated IP addresses, CIDR networks and host names that connections (MQTT, InfluxDB, PostgreSQL, S3), AI `endpointUrl`s and EDC endpoints may reach besides public addresses (default: none, so loopback, private, link-local/metadata, unique-local and other non-global addresses are refused). `util/outbound.py` (BE-69): a host is checked on every address it resolves to, and clients connect to a checked address (urllib3 pools of `requests`/InfluxDB/botocore via `guard_pool_manager`/`checked_pool_classes`, paho `_create_socket_connection`, psycopg2 `hostaddr`); never through a proxy (`CheckedSession` ignores environment proxies, botocore `proxies={}`, paho's proxy unused); `CheckedSession`/`checked_requests` follow redirects only on the same origin (scheme, host, port) to an allowed destination; the AI POST follows none. A refusal raises `DestinationRefused` (LogSafe, no address; 422 in `api/errors.py`): 422 on `POST /kg/connection`, `/ai_deployment/deployment`, `/dataspace/management` and `POST /kg/node` (`host`, `endpointUrl`, `endpoint`; a connection's every `host` with every type it has after the update, the stored values read with `SINDITKGConnector.stored_values`: `_check_patched_host` in `kg_endpoints.py`, B6.5); otherwise the runtime is not built (status not connected/inactive, as for `UnresolvedSecret`; PostgreSQL stops polling), and a refused dataspace counts as settled at startup but keeps workspace-less callbacks for its URI closed (`_refused` in `setup_dataspace`). `*`, `/0` or other invalid entries stop the start (`configure_from_environment` in `api/api.py`). Tests: `src/tests/conftest.py` turns the lookup and policy off except in `test_outbound_policy.py`
 
 ### Authentication
 - `USE_KEYCLOAK` - Enable Keycloak auth (`True`/`False`)
 - `KEYCLOAK_SERVER_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET`
+- `SECRET_KEY` - Token signing key (in-memory auth); if unset, the key stored in the vault at `SECRET_KEY` is used, or generated and stored on first start (never logged)
 - `USER_PATH` - Path to user JSON (in-memory auth)
-- `WORKSPACE_PATH` - Path to workspace JSON
+- `WORKSPACE_PATH` - Path to workspace JSON; in-memory auth keeps refresh-token hashes in `refresh_tokens.json` in the same folder
 
 ### Secret Management
 - `USE_HASHICORP_VAULT` - Enable HashiCorp Vault
@@ -261,18 +292,27 @@ connector = connector_factory.create("influxdb", host=..., port=...)
 `SINDITKGConnector` abstracts SPARQL operations behind a clean interface.
 
 ### 4. Named Graph Isolation
-Multi-tenant support via named graphs - each workspace has its own graph URI.
+Multi-tenant support via named graphs - each workspace has its own graph URI. A route takes `workspace: RequestWorkspace = Depends(get_request_workspace)` (`api/authentication_endpoints.py`) and uses `workspace.kg`, bound to the caller's workspace; runtime objects (connectors, properties, AI invokers, dataspace connectors) get the bound connector of their workspace when they are created (`kg_connector`), so their writes never follow another request's graph. Every route that reads or writes a workspace does this (B2.1a) and passes `workspace.kg` to what it calls or queues: `setup_connectors`, the AI setup functions (`kg_connector`), the `/kg/stream` generator, the dataspace loading. No route calls `set_graph_uri`; `POST /ws/switch` loads the new workspace's dataspaces through `for_graph(<new workspace>)`. Routes that read no workspace (vault, `/ws/get`, `/ws/list`, metamodel, node and relationship types) keep `get_current_active_user`. The runtime registries (`connections`, `properties` in `setup_connectors`, `ai_model_invokers`, `ai_inference_properties` in `setup_ai_inference`, the S3 upload poller) are keyed by `(workspace graph, node URI)` (`registry_key` in `util/runtime_registry.py`, B2.2): the same URI in two workspaces has two runtimes, a property attaches only to a connection of its own workspace, and `DELETE /kg/node` removes only the caller's runtimes (also AI invokers; a deployment without `endpointUrl` has none). Every request that changes a key's runtime (save, refresh, delete, queued start) takes a ticket (`Tickets`); only the newest may install, replace or tear down the runtime or write its status, and a request with `replace=False` does nothing while another is in progress. Updates of one property run one at a time, and so do starts of one connector. Refreshes, recoveries and AI saves read each node again when their update runs (so of two saves the later settings run, B6.9); a node that is not stored raises `NodeNotFound` (a `ValueError`), told apart from a stored node of an unknown class. A replaced connection or deployment invoker is retired (`retire()`, writes nothing afterwards) and stopped, and its properties are rebuilt from the knowledge graph for the new one. The AI registry lock (`_registry_lock` in `setup_ai_inference`) is held only while the registries change: requests of one AI node run one at a time (`Tickets.lock`, `KeyLocks`), reads, vault lookups and starts run outside it, and a replaced or removed invoker is retired (waiting only for a result it is storing) and stopped after it is released, so a slow model endpoint or result write holds up no other AI change. The invokers of one inference property share a store lock (`_store_locks`), so a new one stores after its predecessor; a step checks again before the model call that its invokers are not retired; a property waits as an orphan for the deployment it names before that deployment is read (B6.9). Status writes (`isConnected`, `isActive`) are status-only (`SINDITKGConnector.set_node_flag`) and write nothing for a deleted node. Background work (connector and property threads, AI invokers, dataspace connectors, the stream generator, queued refreshes) writes only through the connector it was given, so a workspace switch changes later requests only. When `setup_connectors` cannot build a connection or its start raises, it sets only the stored status (`SINDITKGConnector.set_connection_status`), as does `Connector.update_connection_status`.
+
+### 5. No Blocking Calls on the Event Loop
+Routes and dependencies that call GraphDB, Keycloak, EDC, a model endpoint or the vault are plain `def` (FastAPI runs them in its thread pool); `async def` only for routes without blocking I/O (`/health/live`, refresh queueing and status, `/users/me/`). Async generators run blocking calls with `run_in_threadpool` (`/kg/stream`). Routes that change a workspace's graph and runtimes (node, connection, property, relationship and AI create/update/delete, `/ai_inference/invoke`, and the dataspace routes that write: management, publish, unpublish, sync, test_connection) are decorated with `@one_write_per_workspace` (`api/workspace_writes.py`): one at a time per workspace, as when they ran on the event loop; a request waiting for its workspace waits on the event loop, not in a worker thread. Clients shared between threads must not keep per-request state: `KeycloakAuthService` keeps one `KeycloakOpenID` per thread (`userinfo` sets the bearer token on its connection headers). BE-24.
 
 ## SPARQL Queries
 Query templates in `knowledge_graph/queries/`:
 - `load_node.sparql`, `load_nodes.sparql`
-- `delete_node.sparql`, `delete_nodes.sparql`
+- `delete_node.sparql`, `delete_nodes.sparql`, `delete_node_values.sparql` (all values of the given predicates, at write time, class-guarded)
+- `update_if_matches.sparql`, `change_node_values.sparql` (targeted value writes of one node, class-guarded)
 - `insert_data.sparql`, `insert_delete.sparql`
-- `get_uris_by_class_uri.sparql`
+- `get_uris_by_class_uri.sparql`, `node_has_triples.sparql` (create-only check)
+- `get_referrers.sparql`, `get_members.sparql`, `get_input_mappings.sparql`, `get_inline_links.sparql` (references to a node, an asset's or collection's named properties, AI input mappings, the links around blank nodes: for the delete of an asset's own properties); `mark_inline_members.sparql`, `prune_inline_marks.sparql`, `delete_marked_inline.sparql` (its inline collections, in the same update)
 - `advanced_search_node.sparql`
 - `find_unit.sparql`, `get_all_units.sparql`
 
+Placeholders are filled with `fill_template()` from `knowledge_graph/sparql_values.py`, and every value goes through `sparql_iri()` (validated absolute IRI) or `sparql_literal()` (escaped string), never through plain string formatting. Advanced search takes an `operator` from a fixed set, not a SPARQL condition.
+
 ## CI/CD Pipeline (GitLab)
+CI and the Docker image install the versions in `uv.lock` (`uv sync --locked`, which fails when the lock does not match `pyproject.toml`; run `uv lock` after changing either). uv itself is pinned to one version in the `Dockerfile` and in `.locked-install` in `.gitlab-ci.yml` (decision 29); upgrade both together. Tag pipelines run `pytest` before the image builds (BE-67).
+
 Stages:
 1. `test` - pytest, coverage
 2. `analysis` - SonarQube
@@ -282,7 +322,7 @@ Stages:
 ## Common Tasks
 
 ### Adding a New Connector Type
-1. Create `connector_<type>.py` extending `Connector`
+1. Create `connector_<type>.py` extending `Connector`; override `check_destination()` and connect only to addresses from `util/outbound.py` (BE-69)
 2. Create `property_<type>.py` extending `Property`
 3. Register with factory: `connector_factory.register_builder()`
 4. Add to `setup_connectors.py` initialization
@@ -291,7 +331,7 @@ Stages:
 1. Create model in `graph_model.py` extending appropriate base
 2. Add to `NodeURIClassMapping`
 3. Add API endpoint in `kg_endpoints.py`
-4. Add to response model unions
+4. Add to the response union `AnyNode` in `kg_endpoints.py` (a test checks it)
 
 ### Adding a New Relationship Type
 1. Create class in `relationship_model.py`
@@ -305,9 +345,10 @@ Stages:
 
 ## API Authentication Flow
 1. `POST /token` with username/password (form data)
-2. Receive JWT access token
+2. Receive JWT access token (in-memory auth: a disabled account gets 401, as for a wrong password; BE-74)
 3. Include `Authorization: Bearer <token>` in subsequent requests
 4. Token validated via `get_current_active_user` dependency
+5. Refresh (X-03, decisions 13, 32-35): `/token` also returns `refresh_token`, `expires_in`, `refresh_expires_in` (optional fields of `Token`). `POST /token/refresh` and `POST /token/logout` take `{"refresh_token"}` in the JSON body (`RefreshTokenRequest`); `AuthService.refresh_access_token` / `logout`. In-memory: `authentication/refresh_tokens.py` (`RefreshTokenStore`): random tokens, SHA-256 hashes only in `refresh_tokens.json` beside `WORKSPACE_PATH` (atomic owner-only writes), 8 h per token, 7 days per sign-in, rotated on each refresh; a spent token used again, or an account disabled or removed, ends the whole sign-in (401). Logout answers 204 for any token. In-memory logout revokes the sign-in's refresh tokens only: an access token (a signed JWT, not recorded) stays valid until it expires, at most 30 minutes (known limit, decision 44). Keycloak: its refresh token and lifetimes passed through (`refresh_token()`, `logout()`); every request checks the access token through `userinfo` (`verify_token`), so once logout has ended the session, new requests with its access tokens are refused (a `/kg/stream` already open is not checked again); refused 401, outage 503; the realm import has `revokeRefreshToken` on
 
 ## External Services
 - **GraphDB** - Port 7200 (RDF triple store)

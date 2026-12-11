@@ -2,14 +2,16 @@ from pathlib import Path
 
 import fastapi
 import tomli
-from fastapi.middleware.cors import CORSMiddleware
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+from sindit.api.errors import install_error_handlers
+from sindit.api.network_access import install_from_environment
 
 from sindit.util.environment_and_configuration import (
     ConfigGroups,
     get_configuration,
     get_environment_variable_bool,
 )
+from sindit.util.outbound import configure_from_environment
 
 description = """This is the API for the SINDIT project.
 It provides access to the knowledge graph and the data stored in it."""
@@ -88,21 +90,26 @@ app = fastapi.FastAPI(
     version=api_version,
     openapi_tags=tags_metadata,
     license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
+    # FastAPI's built-in OpenTelemetry stays off, as before the upgrade (BE-67).
+    telemetry={
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+        "auto_configure": False,
+    },
 )
 
-# Add ProxyHeadersMiddleware so FastAPI sees the correct scheme/host behind Traefik
-# Otherwise, DELETE get into a https > http > https ping pong where auth header is lost
-app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
+# Known errors a route does not catch answer with their status and a fixed
+# message (BE-32).
+install_error_handlers(app)
 
+# Proxy headers are read only from TRUSTED_PROXIES, and CORS allows only
+# CORS_ALLOWED_ORIGINS; both default to none (BE-70). Added after the error
+# handlers, so error answers get CORS headers too.
+install_from_environment(app)
 
-# TODO: This should not be hardcoded
-# TODO: For actual deployment, this needs to be set properly
-origins = ["*"]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "PUT"],
-    allow_headers=["*"],
-)
+# Where connections, AI deployments and dataspaces may connect: public
+# addresses and OUTBOUND_ALLOWED_NETWORKS (BE-69). A malformed value stops
+# the start.
+configure_from_environment()
