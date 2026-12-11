@@ -48,7 +48,7 @@ def loads(monkeypatch):
 
         return recording
 
-    for name in ("load_nodes_by_class", "load_all_nodes"):
+    for name in ("load_nodes_by_class", "load_all_nodes", "find_node_by_attribute"):
         monkeypatch.setattr(connector, name, record(getattr(connector, name)))
 
     def load_node(self, node_uri, depth=1, **kwargs):
@@ -73,8 +73,7 @@ def test_depth_at_the_bound_works(fresh, loads, path):
         assert loads == [MAX_DEPTH]
     else:
         assert response.json() == []
-        # Advanced search loads no node when nothing matches.
-        assert set(loads) <= {MAX_DEPTH}
+        assert set(loads) == {MAX_DEPTH}
 
 
 @pytest.mark.parametrize("path", sorted(BOUNDED_ROUTES))
