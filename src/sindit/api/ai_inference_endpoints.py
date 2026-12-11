@@ -34,7 +34,7 @@ from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     get_request_workspace,
 )
-from sindit.api.paging import Limit
+from sindit.api.paging import Depth, Limit
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty  # noqa: F401
 from sindit.util.log import log_error, logger
@@ -106,7 +106,7 @@ def get_ai_inference_property(
     summary="Get all AI Inference Properties",
 )
 def list_ai_inference_properties(
-    depth: int = _DEFAULT_DEPTH,
+    depth: Depth = _DEFAULT_DEPTH,
     skip: int = 0,
     limit: Limit = 10,
     workspace: RequestWorkspace = Depends(get_request_workspace),
