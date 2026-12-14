@@ -179,6 +179,33 @@ def test_the_asset_stays_when_its_contract_definition_cannot_be_deleted(withdraw
     assert ("DELETE", f"/v3/assets/{ASSET_ID}") not in edc.calls
 
 
+def test_an_offer_read_that_is_no_json_fails_only_that_offer():
+    """A 200 answer to reading one unlisted offer that is not JSON: sync goes
+    on, reports the node and is incomplete, and the error names no body
+    (B3.4c; before: the decoding error ended the whole sync)."""
+    edc = StandInEDC(_offer())
+    get_raw = edc.get_raw
+
+    def garbled(path, **kwargs):
+        response = get_raw(path, **kwargs)
+        if path == f"/v3/assets/{ASSET_ID}":
+            return SimpleNamespace(
+                status_code=200, json=lambda: (_ for _ in ()).throw(ValueError("x"))
+            )
+        return response
+
+    edc.get_raw = garbled
+    connector = _connector(edc)
+
+    summary = connector.sync(SimpleNamespace(dataspaceAssets=[]))
+
+    assert summary["failed"] == {NODE: "EDC unpublish failed"}
+    assert not connector.last_sync_complete
+    assert ASSET_ID in edc.assets and CD_ID in edc.contracts
+    with pytest.raises(EDCManagementClientError, match="not JSON$"):
+        connector.client.get_asset(ASSET_ID)
+
+
 def test_the_client_has_no_agreement_delete():
     for name in ("delete_asset", "delete_agreement", "list_agreements_for_asset"):
         assert not hasattr(EDCManagementClient, name)

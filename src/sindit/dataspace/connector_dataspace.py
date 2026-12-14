@@ -38,7 +38,7 @@ from sindit.dataspace.edc_mapping import (
     legacy_edc_asset_id,
 )
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
-from sindit.knowledge_graph.kg_connector import SINDITKGConnector
+from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import log_error, logger
 
 # Why a node is in the ``failed`` of a publish, unpublish or sync: fixed
@@ -232,14 +232,52 @@ class DataspaceConnector(Connector):
         return asset_belongs_to(asset, self.uri, self.sindit_workspace_uri, strict=True)
 
     def unpublish_node(self, node_uri: str) -> str:
-        """Withdraw the offer of ``node_uri`` if this dataspace node published
-        it in this workspace: its contract definition, then the asset unless
-        a contract agreement references it (agreements are never deleted,
-        decision 11, BE-73). Returns ``deleted``, ``referenced`` (the asset
-        is kept for its agreements, no longer offered), ``absent`` (no asset,
-        or gone meanwhile) or ``elsewhere`` (an asset with its id that another
-        dataspace or workspace published, left alone). A failed EDC request
-        raises ``EDCManagementClientError``."""
+        """Withdraw the offers of ``node_uri`` that this dataspace node
+        published in this workspace, under the current id and the id before
+        decision 4 (an offer a failed move left there): the contract
+        definition, then the asset unless a contract agreement references it
+        (agreements are never deleted, decision 11, BE-73). Returns
+        ``referenced`` if an asset is kept for its agreements (no longer
+        offered), else ``deleted`` if one was deleted, else the current id's
+        ``absent`` (no asset, or gone meanwhile) or ``elsewhere`` (an asset
+        with its id that another dataspace or workspace published, left
+        alone). Both ids are tried; then a failed EDC request raises
+        ``EDCManagementClientError``."""
+        outcomes: list[str | None] = []
+        error: Exception | None = None
+        for withdraw in (self._unpublish_current, self._unpublish_old):
+            try:
+                outcomes.append(withdraw(node_uri))
+            except Exception as e:  # noqa: BLE001 - the other id is still tried
+                error = error or e
+        if error is not None:
+            raise error
+        for outcome in ("referenced", "deleted"):
+            if outcome in outcomes:
+                return outcome
+        return outcomes[0]
+
+    def _unpublish_old(self, node_uri: str) -> str | None:
+        """Withdraw this dataspace node's offer of ``node_uri`` under its id
+        before decision 4, if there is one in this workspace; None if not."""
+        legacy_id = legacy_edc_asset_id(node_uri)
+        existing = self.client.get_asset(legacy_id)
+        if (
+            existing is None
+            or not self._published_here(existing)
+            or not is_legacy_asset(existing)
+        ):
+            return None
+        outcome = self._withdraw_asset(legacy_id)
+        logger.info(
+            "Dataspace %s: old EDC asset %s withdrawn (%s)",
+            self.uri,
+            legacy_id,
+            outcome,
+        )
+        return outcome
+
+    def _unpublish_current(self, node_uri: str) -> str:
         asset_id = self._asset_id(node_uri)
         existing = self.client.get_asset(asset_id)
         if existing is None or not self._published_here(existing):
@@ -291,15 +329,6 @@ class DataspaceConnector(Connector):
         for node_uri in node_uris:
             try:
                 self.unpublish_node(node_uri)
-                legacy_id = legacy_edc_asset_id(node_uri)
-                existing = self.client.get_asset(legacy_id)
-                if (
-                    existing is not None
-                    and self._published_here(existing)
-                    and is_legacy_asset(existing)
-                    and self._retire_legacy_asset(legacy_id, None) is None
-                ):
-                    failed.append(node_uri)
             except Exception as e:  # noqa: BLE001
                 log_error(
                     "Dataspace %s: offer of %s not withdrawn", e, self.uri, node_uri
@@ -413,6 +442,11 @@ class DataspaceConnector(Connector):
                 self.publish_node(node)
                 published += 1
                 published_uris.add(node_uri)
+            except NodeNotFound as e:
+                # Listed, but no longer stored (the loader raises this).
+                log_error("Failed to publish %s during sync", e, node_uri)
+                failed[node_uri] = NOT_FOUND
+                complete = False
             except EDCAssetOwnedElsewhere as e:
                 log_error("Failed to publish %s during sync", e, node_uri)
                 failed[node_uri] = OWNED_ELSEWHERE
@@ -444,12 +478,14 @@ class DataspaceConnector(Connector):
             # Read again by id: only an offer this dataspace node published in
             # this workspace, as it is now, is withdrawn (an inventory record
             # can be stale, and one without a workspace does not count).
-            node_uri = asset_node_uri(remote[asset_id])
             try:
                 current = self.client.get_asset(asset_id)
             except EDCManagementClientError as e:
                 log_error("Failed to read orphan asset %s", e, asset_id)
-                _note(failed, node_uri, UNPUBLISH_FAILED)
+                # Named only if the inventory record is this workspace's: one
+                # without a workspace may be another's (its URI not shown).
+                if self._published_here(remote[asset_id]):
+                    _note(failed, asset_node_uri(remote[asset_id]), UNPUBLISH_FAILED)
                 complete = False
                 continue
             if current is None or not self._published_here(current):

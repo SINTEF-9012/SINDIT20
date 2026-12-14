@@ -2150,6 +2150,34 @@ def test_unpublish_reports_why_a_node_was_not_unpublished(published):
     assert foreign_id in FakeEDC.assets
 
 
+def test_unpublish_withdraws_an_offer_a_failed_move_left_under_the_old_id(
+    published,
+):
+    """A failed move to the new ids left only the old offer: unpublish
+    withdraws it and reports the node unpublished (before: ``not published``
+    while the old offer stayed offered)."""
+    api = published
+    current = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
+    del FakeEDC.assets[current]
+    del FakeEDC.contracts[contract_definition_id_for(current)]
+    old = build_http_asset(
+        AbstractAsset(uri=PUBLISHED),
+        sindit_api_base_url="http://sindit.invalid:9017",
+        dataspace_uri=api.dataspace_uri,
+        workspace_uri=api.workspaces["alice"],
+    )
+    old["@id"] = old["dataAddress"]["name"] = legacy_edc_asset_id(PUBLISHED)
+    FakeEDC.assets[old["@id"]] = old
+    FakeEDC.contracts[contract_definition_id_for(old["@id"])] = {}
+
+    response = _unpublish_response(api, "alice", api.dataspace_uri, [PUBLISHED])
+
+    assert response.status_code == 200, response.text
+    assert response.json()["unpublished"] == [PUBLISHED]
+    assert response.json()["failed"] == {}
+    assert FakeEDC.assets == {} and FakeEDC.contracts == {}
+
+
 def test_unpublish_through_a_dataspace_that_does_not_run(published):
     """The node leaves the list; its offer stays until the dataspace runs
     and syncs, and the response says so (B3.4c; before: no reason)."""
@@ -2190,14 +2218,11 @@ def test_sync_reports_why_a_listed_node_is_not_offered(
     api = published
     asset_id = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
     if case == "missing":
-        real_load = SINDITKGConnector.load_node_by_uri
-
-        def load_node_by_uri(self, node_uri, *args, **kwargs):
-            if str(node_uri) == PUBLISHED:
-                return None
-            return real_load(self, node_uri, *args, **kwargs)
-
-        monkeypatch.setattr(SINDITKGConnector, "load_node_by_uri", load_node_by_uri)
+        # Still listed, its triples gone: the real loader raises NodeNotFound.
+        graph = api.workspaces["alice"]
+        api.kg_service.dataset.update(
+            f"DELETE WHERE {{ GRAPH <{graph}> {{ <{PUBLISHED}> ?p ?o }} }}"
+        )
     elif case == "elsewhere":
         _foreign_offer(api, PUBLISHED)
     else:

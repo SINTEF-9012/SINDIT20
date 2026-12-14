@@ -29,6 +29,15 @@ def _status(response: requests.Response) -> str:
     return f"HTTP {response.status_code}"
 
 
+def _json(response: requests.Response, what: str) -> Any:
+    """The decoded body of a 200 answer; one that is no JSON raises
+    :class:`EDCManagementClientError` naming ``what``, without the body."""
+    try:
+        return response.json()
+    except ValueError:  # requests' JSONDecodeError is one
+        raise EDCManagementClientError(f"{what}: not JSON") from None
+
+
 class EDCManagementClientError(LogSafe, Exception):
     """Raised on any unrecoverable interaction with the EDC Management API.
     Its texts name the request, ids and the numeric status, never what the
@@ -230,7 +239,7 @@ class EDCManagementClient:
             raise EDCManagementClientError(
                 f"Failed to list assets: {_status(response)}"
             )
-        data = response.json()
+        data = _json(response, "Failed to list assets")
         if isinstance(data, list):
             return data
         return data.get("@graph", []) or []
@@ -245,7 +254,7 @@ class EDCManagementClient:
             raise EDCManagementClientError(
                 f"Failed to get asset {asset_id}: " f"{_status(response)}"
             )
-        return response.json()
+        return _json(response, f"Failed to get asset {asset_id}")
 
     def create_asset(
         self,
