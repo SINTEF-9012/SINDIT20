@@ -50,21 +50,44 @@ class RequestWorkspace:
 # account's, so the answer does not tell whether another account has it.
 UNKNOWN_WORKSPACE = "X-Workspace does not name one of this account's workspaces"
 
+XWorkspace = Annotated[
+    str | None,
+    Header(
+        description=(
+            "The workspace this request reads and writes: a workspace "
+            "name as in POST /ws/switch, or a workspace URI of the "
+            "caller. Without it, the current workspace (the last one "
+            "switched to). A value naming none of the caller's "
+            "workspaces answers 403."
+        ),
+    ),
+]
+
+
+def get_request_account(
+    current_user: Annotated[User, Depends(get_current_user)],
+    x_workspace: XWorkspace = None,
+) -> User:
+    """Dependency: the active caller, refused as :func:`get_request_workspace`
+    refuses (400 inactive, 403 for a refused account or an ``X-Workspace``
+    header naming none of the caller's workspaces), but it never creates a
+    workspace: without the header, an account without workspaces gets none
+    (``POST /ws/switch``, B8.2)."""
+    if current_user.disabled:
+        raise HTTPException(status_code=400, detail="Inactive user")
+    try:
+        if x_workspace is None:
+            workspaceService.check_account(current_user)
+        elif workspaceService.find_workspace(current_user, x_workspace) is None:
+            raise HTTPException(status_code=403, detail=UNKNOWN_WORKSPACE)
+    except UsernameCollisionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    return current_user
+
 
 def get_request_workspace(
     current_user: Annotated[User, Depends(get_current_user)],
-    x_workspace: Annotated[
-        str | None,
-        Header(
-            description=(
-                "The workspace this request reads and writes: a workspace "
-                "name as in POST /ws/switch, or a workspace URI of the "
-                "caller. Without it, the current workspace (the last one "
-                "switched to). A value naming none of the caller's "
-                "workspaces answers 403."
-            ),
-        ),
-    ] = None,
+    x_workspace: XWorkspace = None,
 ) -> RequestWorkspace:
     """Dependency: the active caller and the workspace of this request, read
     once per request (FastAPI caches it, so ``get_current_active_user`` in the
