@@ -175,6 +175,20 @@ def _stop_quietly(connector) -> None:
         log_error("Could not stop connector %s", e, connector.uri, level=logging.DEBUG)
 
 
+def stop_all_connectors() -> None:
+    """Stop every registered connector at the app's shutdown (B7.3), each
+    through its own ``stop``: an MQTT client disconnects from its broker once
+    the message it is handling has been written. Retired first, so no status
+    is written (the stored ``isConnected`` stays, and shutdown sends GraphDB
+    nothing); the registries are left as they are, as the process ends.
+    Never raises."""
+    with _registry_lock:
+        running = list(connections.values())
+    for connector in running:
+        _retire(connector)
+        _stop_quietly(connector)
+
+
 def _load_optional(kg: SINDITKGConnector, uri: str):
     """Node ``uri`` of ``kg``'s workspace, or None if it is not stored
     (``NodeNotFound``); other errors, such as a stored node of an unknown

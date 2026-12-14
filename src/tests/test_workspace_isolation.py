@@ -2881,6 +2881,51 @@ def test_every_stored_workspace_starts_its_connections_at_startup(fresh, monkeyp
         _started(api, user)
 
 
+def test_the_app_shutdown_stops_connectors_started_after_a_first_start(
+    fresh, monkeypatch
+):
+    """B7.3: no workspace has a connection at startup; Alice's MQTT
+    connection is created and started by her requests. The app's shutdown
+    stops it through its own ``stop`` (the client disconnects and the network
+    loop ends), writes no status, and leaves no non-daemon thread of it."""
+    api = fresh
+    real_init, real_connect = FakeMQTTClient.__init__, FakeMQTTClient.connect
+
+    def init(client, *args, **kwargs):
+        real_init(client, *args, **kwargs)
+        client.disconnected = threading.Event()
+
+    def connect(client, *args):
+        real_connect(client, *args)
+        client.disconnected.clear()  # a stop before the start disconnected
+
+    def loop_until_disconnected(client):
+        _broker_answers(client)
+        client.disconnected.wait(timeout=MEET_TIMEOUT)
+
+    monkeypatch.setattr(FakeMQTTClient, "__init__", init)
+    monkeypatch.setattr(FakeMQTTClient, "connect", connect)
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", loop_until_disconnected)
+    monkeypatch.setattr(
+        FakeMQTTClient, "disconnect", lambda client: client.disconnected.set()
+    )
+
+    with TestClient(api.app):
+        for user in USERS:
+            _startup_loading_ended(api, user)
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+        connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        assert connector.handshake.result(timeout=MEET_TIMEOUT) is None
+        assert connector.thread.is_alive()
+        assert connector.thread.daemon
+
+    assert connector.client.disconnected.is_set()
+    connector.thread.join(timeout=MEET_TIMEOUT)
+    assert not connector.thread.is_alive()
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
 def test_a_workspace_failing_at_startup_does_not_stop_the_others(
     fresh, monkeypatch, caplog
 ):
