@@ -3050,6 +3050,92 @@ def test_the_startup_loading_stops_at_shutdown(fresh):
     assert _key(api, "alice", PROPERTY) not in api.connectors.properties
 
 
+class _PagedWorkspace:
+    """A workspace graph read page by page. The first page of ``held_class``
+    is full (another would follow) and is returned only once ``release`` is
+    set; any other page has one node (the last page)."""
+
+    def __init__(self, name, held_class=None):
+        self.graph = EX + f"graph-{name}"
+        self.held_class = held_class
+        self.reads = []
+        self.reading = threading.Event()
+        self.release = threading.Event()
+
+    def get_graph_uri(self):
+        return self.graph
+
+    def load_nodes_by_class_after(self, class_uri, after="", limit=50):
+        self.reads.append((class_uri, after))
+        count = 1
+        if class_uri == self.held_class and not after:
+            self.reading.set()
+            if not self.release.wait(timeout=MEET_TIMEOUT):
+                raise TimeoutError("page read never released")
+            count = limit
+        uris = [f"{self.graph}/{len(self.reads)}-{i}" for i in range(count)]
+        return [types.SimpleNamespace(uri=uri) for uri in uris], uris
+
+
+@pytest.mark.parametrize(
+    "held", [Connection.CLASS_URI, AbstractAssetProperty.CLASS_URI]
+)
+def test_a_shutdown_during_a_startup_page_read_stops_the_loading(
+    fresh, monkeypatch, caplog, held
+):
+    """B7.2: the app shuts down while the startup loading of Alice's
+    workspace waits for GraphDB to return a page of connections (or, after
+    the connections, of properties). Once that read returns, none of its
+    nodes is updated, no further page is read, Bob's workspace (not begun,
+    one workspace at a time) is skipped, and the loading returns."""
+    api = fresh
+    monkeypatch.setattr(api.connectors, "STARTUP_WORKERS", 1)
+    updated = {"connections": [], "properties": []}
+
+    def recorder(kind):
+        def update(node, **kwargs):
+            updated[kind].append(node.uri)
+            return object()
+
+        return update
+
+    monkeypatch.setattr(
+        api.connectors, "update_connection_node", recorder("connections")
+    )
+    monkeypatch.setattr(api.connectors, "update_property_node", recorder("properties"))
+    alice, bob = _PagedWorkspace("alice", held), _PagedWorkspace("bob")
+    loads = api.connectors.plan_startup_loading([alice.graph, bob.graph])
+    stop = threading.Event()
+    loading = threading.Thread(
+        target=api.connectors.start_all_connections,
+        args=([("alice", alice), ("bob", bob)],),
+        kwargs={"stop": stop, "loads": loads},
+        daemon=True,
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        loading.start()
+        try:
+            assert alice.reading.wait(timeout=MEET_TIMEOUT)
+            stop.set()  # the shutdown event
+        finally:
+            alice.release.set()
+            loading.join(timeout=MEET_TIMEOUT)
+
+    assert not loading.is_alive()
+    assert all(load.done() for load in loads.values())
+    assert alice.reads[-1] == (held, "")  # no page after the held one
+    assert bob.reads == []
+    assert updated["properties"] == []
+    if held == Connection.CLASS_URI:
+        assert alice.reads == [(Connection.CLASS_URI, "")]
+        assert updated["connections"] == []
+    else:  # the connections were loaded before the shutdown
+        assert alice.reads == [(Connection.CLASS_URI, ""), (held, "")]
+        assert updated["connections"] == [f"{alice.graph}/1-0"]
+    assert "not started" not in caplog.text
+
+
 # Blocking calls (BE-24)
 
 # Routes that stay async: they do no blocking I/O (their dependencies run in
