@@ -3007,7 +3007,7 @@ def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(
     "teardown", ["replace", "failed replacement", "delete", "shutdown"]
 )
 def test_a_retired_connector_stops_when_a_property_cleanup_raises(
-    fresh, monkeypatch, teardown
+    fresh, monkeypatch, caplog, teardown
 ):
     """B7.4: Alice's MQTT connection runs with her property, whose cleanup
     raises when the connector is replaced (new settings), torn down because
@@ -3018,10 +3018,13 @@ def test_a_retired_connector_stops_when_a_property_cleanup_raises(
     api = fresh
     _loop_until_disconnected(monkeypatch)
 
+    cleanups = []
+
     def raising_cleanup():
+        cleanups.append(teardown)
         raise RuntimeError("property cleanup failed")
 
-    with contextlib.ExitStack() as app:
+    with caplog.at_level(logging.ERROR), contextlib.ExitStack() as app:
         if teardown == "shutdown":
             app.enter_context(TestClient(api.app))
             for user in USERS:
@@ -3055,6 +3058,13 @@ def test_a_retired_connector_stops_when_a_property_cleanup_raises(
             # The cleanup's error still reaches the caller, as before.
             assert response.status_code == 500
 
+    assert cleanups == [teardown]
+    if teardown == "shutdown":
+        assert any(
+            record.getMessage().startswith(f"Could not stop connector {CONNECTION}")
+            and "RuntimeError" in record.getMessage()
+            for record in caplog.records
+        )
     assert api.connectors.connections.get(_key(api, "alice", CONNECTION)) is not old
     assert old.client.disconnected.is_set()
     old.thread.join(timeout=MEET_TIMEOUT)
