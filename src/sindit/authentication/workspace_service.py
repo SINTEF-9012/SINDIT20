@@ -276,6 +276,13 @@ class WorkspaceService:
             )
         raise UsernameCollisionError()
 
+    def check_account(self, user: User) -> None:
+        """Raise :class:`UsernameCollisionError` if the account is refused
+        (another account owns its graph name); reads and creates nothing
+        else."""
+        with self._lock:
+            self._check_graph_name(user.username)
+
     def create_workspace(
         self, user: User, workspace_name: str, create_only: bool = False
     ) -> Workspace:

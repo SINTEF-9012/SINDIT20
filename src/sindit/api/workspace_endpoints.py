@@ -6,6 +6,7 @@ from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     User,
     get_current_active_user,
+    get_request_account,
     get_request_workspace,
 )
 from sindit.dataspace.setup_dataspace import load_dataspaces_for_current_graph
@@ -127,7 +128,7 @@ def switch_workspace(
         description="Only create: a name the account already uses answers 409, "
         "and nothing is created or switched (B8.2). Default: switch to it.",
     ),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(get_request_account),
 ):
     """
     Switch to a workspace, creating it if the account has none of that name:
@@ -139,6 +140,11 @@ def switch_workspace(
     (B8.2).
     """
     try:
+        if not create_only:
+            # As before B8.2, when the login dependency read the current
+            # workspace: an account without workspaces gets DefaultWorkspace
+            # too. A create-only request creates only the one it names.
+            workspaceService.get_current_workspace(current_user)
         new_workspace = workspaceService.create_workspace(
             current_user, workspace_name, create_only=create_only
         )
