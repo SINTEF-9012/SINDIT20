@@ -37,13 +37,16 @@ from sindit.dataspace.edc_mapping import (
     is_legacy_asset,
     legacy_edc_asset_id,
 )
+from sindit.common.semantic_knowledge_graph.rdf_model import UnknownNodeClass
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
+from sindit.knowledge_graph.graph_model import AbstractAsset, AbstractAssetProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import log_error, logger
 
 # Why a node is in the ``failed`` of a publish, unpublish or sync: fixed
 # texts, never an EDC body or exception text (B3.4c).
 NOT_FOUND = "not found"
+NOT_PUBLISHABLE = "not publishable"
 NOT_PUBLISHED = "not published"
 OWNED_ELSEWHERE = "owned by another dataspace or workspace"
 AGREEMENTS_KEPT = "agreements kept"
@@ -57,6 +60,23 @@ UNPUBLISH_REASONS = {
     "absent": NOT_PUBLISHED,
     "elsewhere": OWNED_ELSEWHERE,
 }
+
+# The classes a dataspace offers and its callback serves: assets and their
+# data, the frontend's publish dialog's list (FE-35). Subclasses count as the
+# class mapping loads them: ``AbstractAssetProperty`` covers DatabaseProperty,
+# TimeseriesProperty, StreamingProperty, S3ObjectProperty, File,
+# PropertyCollection and AIInferenceProperty. Never a Connection (its settings
+# name credentials), a dataspace, an AI deployment or the graph root (B8.3).
+PUBLISHABLE_CLASSES = (AbstractAsset, AbstractAssetProperty)
+
+
+class NotPublishable(ValueError):
+    """A node of a class a dataspace does not offer (``PUBLISHABLE_CLASSES``)."""
+
+
+def is_publishable(node: Any) -> bool:
+    """True if ``node`` (as loaded) is of a class a dataspace offers."""
+    return isinstance(node, PUBLISHABLE_CLASSES)
 
 
 class DataspaceConnector(Connector):
@@ -195,13 +215,16 @@ class DataspaceConnector(Connector):
         (:func:`edc_asset_id`). An existing asset with that id is updated only
         if it was published by this dataspace node in this workspace;
         otherwise ``EDCAssetOwnedElsewhere`` is raised (BE-15). A connector
-        without a workspace publishes nothing (``ValueError``).
+        without a workspace publishes nothing (``ValueError``), nor does a
+        node of a class not in ``PUBLISHABLE_CLASSES`` (``NotPublishable``).
         """
         if not self.sindit_workspace_uri:
             raise ValueError(
                 f"Dataspace {self.uri} has no workspace; its EDC ids would be "
                 "shared with other workspaces"
             )
+        if not is_publishable(node):
+            raise NotPublishable(f"Node of class {type(node).__name__}")
         asset_payload = build_http_asset(
             node,
             sindit_api_base_url=self.sindit_api_base_url,
@@ -243,6 +266,21 @@ class DataspaceConnector(Connector):
         with its id that another dataspace or workspace published, left
         alone). Both ids are tried; then a failed EDC request raises
         ``EDCManagementClientError``."""
+        outcomes, error = self._unpublish_both(node_uri)
+        if error is not None:
+            raise error
+        for outcome in ("referenced", "deleted"):
+            if outcome in outcomes:
+                return outcome
+        return outcomes[0]
+
+    def _unpublish_both(
+        self, node_uri: str
+    ) -> tuple[list[str | None], Exception | None]:
+        """Withdraw the offers of ``node_uri`` under the current id, then the
+        old one (``unpublish_node``). Returns the outcome of each id that
+        did not fail (the old id's ``None`` if it has no offer here) and the
+        first error."""
         outcomes: list[str | None] = []
         error: Exception | None = None
         for withdraw in (self._unpublish_current, self._unpublish_old):
@@ -250,12 +288,7 @@ class DataspaceConnector(Connector):
                 outcomes.append(withdraw(node_uri))
             except Exception as e:  # noqa: BLE001 - the other id is still tried
                 error = error or e
-        if error is not None:
-            raise error
-        for outcome in ("referenced", "deleted"):
-            if outcome in outcomes:
-                return outcome
-        return outcomes[0]
+        return outcomes, error
 
     def _unpublish_old(self, node_uri: str) -> str | None:
         """Withdraw this dataspace node's offer of ``node_uri`` under its id
@@ -383,14 +416,20 @@ class DataspaceConnector(Connector):
           and this workspace are touched; others (also those without a
           workspace) are left. Nothing is done twice, so every sync can run
           it (see README, "Dataspace offers").
+        - A listed node of a class not in ``PUBLISHABLE_CLASSES`` (or one
+          the node model cannot load) is not published: its offers under
+          both ids are withdrawn as an unlisted node's are, and it stays
+          listed (B8.3).
         A connector without a workspace changes nothing (``ValueError``).
         Returns a summary for the API response: counts, and in ``failed``
         the reason per node URI whose offer is not as listed (a listed node
-        ``not found``, ``owned by another dataspace or workspace``, ``EDC
-        publish failed``, ``old offer not withdrawn``; an unlisted node
-        ``agreements kept`` or ``EDC unpublish failed``). Errors are logged
-        and leave ``last_sync_complete`` False (an asset that another
-        dataspace or workspace owns does not: syncing again cannot change it).
+        ``not found``, ``not publishable``, ``owned by another dataspace or
+        workspace``, ``EDC publish failed``, ``old offer not withdrawn``; an
+        unlisted node ``agreements kept`` or ``EDC unpublish failed``, as is
+        a listed node that is not publishable whose withdrawal failed).
+        Errors are logged and leave ``last_sync_complete`` False (an asset
+        that another dataspace or workspace owns does not: syncing again
+        cannot change it).
         """
         if not self.sindit_workspace_uri:
             raise ValueError(
@@ -426,6 +465,7 @@ class DataspaceConnector(Connector):
         published = 0
         failed: dict[str, str] = {}
         published_uris: set[str] = set()
+        not_publishable: list[str] = []
         for asset_id, node_uri in local_asset_ids.items():
             try:
                 node = (
@@ -439,6 +479,9 @@ class DataspaceConnector(Connector):
                     )
                     failed[node_uri] = NOT_FOUND
                     continue
+                if not is_publishable(node):
+                    not_publishable.append(node_uri)
+                    continue
                 self.publish_node(node)
                 published += 1
                 published_uris.add(node_uri)
@@ -447,6 +490,9 @@ class DataspaceConnector(Connector):
                 log_error("Failed to publish %s during sync", e, node_uri)
                 failed[node_uri] = NOT_FOUND
                 complete = False
+            except UnknownNodeClass:
+                # Stored, but of a class the node model cannot load.
+                not_publishable.append(node_uri)
             except EDCAssetOwnedElsewhere as e:
                 log_error("Failed to publish %s during sync", e, node_uri)
                 failed[node_uri] = OWNED_ELSEWHERE
@@ -474,6 +520,19 @@ class DataspaceConnector(Connector):
                     complete = False
 
         removed = 0
+        # Listed from before, of a class no dataspace offers (B8.3): withdrawn
+        # as an unlisted node's offer is, by id; it stays listed.
+        for node_uri in not_publishable:
+            outcomes, error = self._unpublish_both(node_uri)
+            # Each id's asset deleted counts, also when the other id failed.
+            removed += outcomes.count("deleted")
+            if error is not None:
+                log_error("Failed to withdraw the offer of %s", error, node_uri)
+                failed[node_uri] = UNPUBLISH_FAILED
+                complete = False
+            else:
+                failed[node_uri] = NOT_PUBLISHABLE
+
         for asset_id in remote_ids - set(local_asset_ids) - set(legacy_asset_ids):
             # Read again by id: only an offer this dataspace node published in
             # this workspace, as it is now, is withdrawn (an inventory record
