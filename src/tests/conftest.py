@@ -10,6 +10,7 @@ as it is, as before the policy. The policy's own tests turn it back on
 
 import os
 import socket
+import sys
 
 import pytest
 
@@ -37,3 +38,13 @@ def _workspace_files_in_tmp(monkeypatch, tmp_path):
     have set its own) gets a temporary folder, not the package's."""
     if "WORKSPACE_PATH" not in os.environ:
         monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path / "workspace.json"))
+
+
+@pytest.fixture(autouse=True)
+def _connector_starts_allowed():
+    """An app shutdown in an earlier test (leaving a ``TestClient`` block)
+    stops connector starts until the next app startup (B7.3): each test
+    starts with them allowed."""
+    setup = sys.modules.get("sindit.connectors.setup_connectors")
+    if setup is not None:
+        setup.allow_connector_starts()

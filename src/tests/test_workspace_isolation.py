@@ -2881,22 +2881,20 @@ def test_every_stored_workspace_starts_its_connections_at_startup(fresh, monkeyp
         _started(api, user)
 
 
-def test_the_app_shutdown_stops_connectors_started_after_a_first_start(
-    fresh, monkeypatch
-):
-    """B7.3: no workspace has a connection at startup; Alice's MQTT
-    connection is created and started by her requests. The app's shutdown
-    stops it through its own ``stop`` (the client disconnects and the network
-    loop ends), writes no status, and leaves no non-daemon thread of it."""
-    api = fresh
+def _loop_until_disconnected(monkeypatch):
+    """Fake MQTT clients whose network loop delivers the broker's acceptance
+    and runs until ``disconnect`` (``client.disconnected``), as paho's does
+    while connected; ``client.connects`` counts the connects."""
     real_init, real_connect = FakeMQTTClient.__init__, FakeMQTTClient.connect
 
     def init(client, *args, **kwargs):
         real_init(client, *args, **kwargs)
         client.disconnected = threading.Event()
+        client.connects = 0
 
     def connect(client, *args):
         real_connect(client, *args)
+        client.connects += 1
         client.disconnected.clear()  # a stop before the start disconnected
 
     def loop_until_disconnected(client):
@@ -2909,6 +2907,17 @@ def test_the_app_shutdown_stops_connectors_started_after_a_first_start(
     monkeypatch.setattr(
         FakeMQTTClient, "disconnect", lambda client: client.disconnected.set()
     )
+
+
+def test_the_app_shutdown_stops_connectors_started_after_a_first_start(
+    fresh, monkeypatch
+):
+    """B7.3: no workspace has a connection at startup; Alice's MQTT
+    connection is created and started by her requests. The app's shutdown
+    stops it through its own ``stop`` (the client disconnects and the network
+    loop ends), writes no status, and leaves no non-daemon thread of it."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
 
     with TestClient(api.app):
         for user in USERS:
@@ -2924,6 +2933,66 @@ def test_the_app_shutdown_stops_connectors_started_after_a_first_start(
     connector.thread.join(timeout=MEET_TIMEOUT)
     assert not connector.thread.is_alive()
     assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_start_queued_at_shutdown_starts_nothing(fresh, monkeypatch):
+    """!77 round 2: a connector start still queued when the app shuts down
+    does not run afterwards; the next app start allows starts again."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+
+    with TestClient(api.app):
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    pool.drain()
+
+    assert connector.client.connects == 0
+    assert connector.thread is None
+
+    with TestClient(api.app):
+        _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+        pool.drain()
+        running = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        assert running.handshake.result(timeout=MEET_TIMEOUT) is None
+        assert running.thread.is_alive()
+
+
+def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(
+    fresh, monkeypatch
+):
+    """!77 round 2: a start that is connecting when the app shuts down
+    connects after the shutdown's stop; its connector is stopped again when
+    the start returns, and writes no status."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    connecting, connect = threading.Event(), threading.Event()
+    counted_connect = FakeMQTTClient.connect
+
+    def slow_connect(client, *args):
+        connecting.set()
+        assert connect.wait(timeout=MEET_TIMEOUT)
+        counted_connect(client, *args)
+
+    with TestClient(api.app):
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        monkeypatch.setattr(FakeMQTTClient, "connect", slow_connect)
+        start = threading.Thread(target=pool.drain, daemon=True)
+        start.start()
+        assert connecting.wait(timeout=MEET_TIMEOUT)
+    connect.set()
+    start.join(timeout=MEET_TIMEOUT)
+
+    assert not start.is_alive()
+    assert connector.client.connects == 1
+    assert connector.client.disconnected.is_set()
+    connector.thread.join(timeout=MEET_TIMEOUT)
+    assert not connector.thread.is_alive()
+    assert _node(api, "alice", CONNECTION).isConnected is not False
 
 
 def test_a_workspace_failing_at_startup_does_not_stop_the_others(
@@ -2946,21 +3015,24 @@ def test_a_workspace_failing_at_startup_does_not_stop_the_others(
 
     monkeypatch.setattr(api.kg_service, "graph_query", failing_in_one_graph)
 
+    # The app runs until the end: after its shutdown no connector starts.
     with caplog.at_level(logging.INFO), TestClient(api.app):
         for user in USERS:
             _startup_loading_ended(api, user)
 
-    _started(api, "bob")
-    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
-    failures = [r.getMessage() for r in caplog.records if "startup" in r.getMessage()]
-    assert any(account_ref("alice") in line for line in failures), failures
-    assert not any("alice" in line for line in caplog.messages)
-    assert "something internal" not in caplog.text
+        _started(api, "bob")
+        assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+        failures = [
+            r.getMessage() for r in caplog.records if "startup" in r.getMessage()
+        ]
+        assert any(account_ref("alice") in line for line in failures), failures
+        assert not any("alice" in line for line in caplog.messages)
+        assert "something internal" not in caplog.text
 
-    monkeypatch.setattr(api.kg_service, "graph_query", real)
-    response = _refresh(api, "alice", "/connections/refresh")
-    assert response.status_code == 200, response.text
-    _started(api, "alice")
+        monkeypatch.setattr(api.kg_service, "graph_query", real)
+        response = _refresh(api, "alice", "/connections/refresh")
+        assert response.status_code == 200, response.text
+        _started(api, "alice")
 
 
 def test_a_refresh_during_the_startup_loading_does_not_start_twice(fresh, monkeypatch):

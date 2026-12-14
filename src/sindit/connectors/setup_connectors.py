@@ -175,14 +175,27 @@ def _stop_quietly(connector) -> None:
         log_error("Could not stop connector %s", e, connector.uri, level=logging.DEBUG)
 
 
+# Set by the app's shutdown, cleared by its startup (B7.3): no connector
+# starts meanwhile.
+_shut_down = threading.Event()
+
+
+def allow_connector_starts() -> None:
+    """Let connectors start again (the app's startup)."""
+    _shut_down.clear()
+
+
 def stop_all_connectors() -> None:
     """Stop every registered connector at the app's shutdown (B7.3), each
     through its own ``stop``: an MQTT client disconnects from its broker once
     the message it is handling has been written. Retired first, so no status
     is written (the stored ``isConnected`` stays, and shutdown sends GraphDB
     nothing); the registries are left as they are, as the process ends.
-    Never raises."""
+    From now on no connector starts (``_start_and_check``), and one whose
+    start was under way is stopped again when its start returns. Never
+    raises."""
     with _registry_lock:
+        _shut_down.set()
         running = list(connections.values())
     for connector in running:
         _retire(connector)
@@ -850,6 +863,9 @@ def _start_connector_sync(key, connector: Connector):
 
 
 def _start_and_check(key, connector: Connector):
+    with _registry_lock:
+        if _shut_down.is_set():
+            return  # the app has shut down (B7.3)
     try:
         # Stop the connector first to ensure a fresh start
         try:
@@ -867,7 +883,7 @@ def _start_and_check(key, connector: Connector):
         log_error("Error starting connector %s", e, connector.uri)
         _mark_start_failed(key, connector)
     with _registry_lock:
-        current = connections.get(key) is connector
+        current = connections.get(key) is connector and not _shut_down.is_set()
     if not current:
         _stop_quietly(connector)
 

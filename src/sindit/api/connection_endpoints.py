@@ -1,4 +1,5 @@
 from sindit.connectors.setup_connectors import (
+    allow_connector_starts,
     collect_queued_work,
     initialize_connections_and_properties,
     plan_startup_loading,
@@ -51,6 +52,7 @@ def _start_connections_at_startup() -> None:
     """
     global _startup_stop
     _startup_stop.set()  # an earlier app start's loading, if any
+    allow_connector_starts()  # stopped by an earlier app's shutdown, if any
     _startup_stop = stop = threading.Event()
     workspaces = []
     try:
