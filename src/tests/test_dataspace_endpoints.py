@@ -2045,6 +2045,61 @@ def test_publish_lists_only_what_the_edc_accepted(fresh, monkeypatch, running):
     assert _listed(api, "alice", dataspace_uri) == {PUBLISHED}
 
 
+def _unpublish_response(api, user, dataspace_uri, node_uris):
+    return api.client.request(
+        "DELETE",
+        "/dataspace/publish",
+        params={"uri": dataspace_uri},
+        json={"node_uris": node_uris},
+        headers=_auth(api, user),
+    )
+
+
+def test_unpublish_keeps_an_asset_with_a_contract_agreement(published):
+    """Decision 11 (BE-73): the contract definition goes, the asset stays for
+    the agreement and is not listed as unpublished."""
+    api = published
+    asset_id = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
+    FakeEDC.agreed.add(asset_id)
+
+    response = _unpublish_response(api, "alice", api.dataspace_uri, [PUBLISHED])
+
+    assert response.status_code == 200
+    assert response.json()["unpublished"] == []
+    assert asset_id in FakeEDC.assets
+    assert contract_definition_id_for(asset_id) not in FakeEDC.contracts
+
+
+def test_a_failed_withdrawal_does_not_stop_the_others(published, monkeypatch):
+    """The first node's contract definition cannot be deleted: the second
+    node's offer is still withdrawn, then the request answers the error."""
+    api = published
+    _publish(api, "alice", api.dataspace_uri, [UNPUBLISHED])
+    first, second = (
+        edc_asset_id(u, api.dataspace_uri, api.workspaces["alice"])
+        for u in (PUBLISHED, UNPUBLISHED)
+    )
+    real = FakeEDC.delete_contract_definition
+
+    def delete_contract_definition(self, cd_id, strict=False):
+        if cd_id == contract_definition_id_for(first):
+            raise EDCManagementClientError("Failed to delete: HTTP 500")
+        return real(self, cd_id, strict)
+
+    monkeypatch.setattr(
+        FakeEDC, "delete_contract_definition", delete_contract_definition
+    )
+
+    response = _unpublish_response(
+        api, "alice", api.dataspace_uri, [PUBLISHED, UNPUBLISHED]
+    )
+
+    assert response.status_code == 502
+    assert first in FakeEDC.assets
+    assert second not in FakeEDC.assets
+    assert _listed(api, "alice", api.dataspace_uri) == set()
+
+
 def test_publish_to_a_dataspace_that_does_not_run_stores_nothing(fresh):
     api = fresh
     dataspace_uri = EX + "not-running"

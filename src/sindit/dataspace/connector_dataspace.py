@@ -322,9 +322,10 @@ class DataspaceConnector(Connector):
           lost its in-memory store).
         - Re-publishes every locally listed node (the static API key never
           changes so this mainly serves to reconcile the EDC catalog).
-        - Removes any asset this node published in the EDC that isn't
-          listed: its contract definition, then the asset unless a contract
-          agreement references it (agreements are never deleted, decision 11).
+        - Removes any asset this node published in this workspace (read
+          again by id) in the EDC that isn't listed: its contract definition,
+          then the asset unless a contract agreement references it
+          (agreements are never deleted, decision 11).
         - Moves offers published under the id scheme before decision 4
           (:func:`legacy_edc_asset_id`) to the current ids: once a listed
           node is published under its current id, its old asset (read by id)
@@ -412,14 +413,22 @@ class DataspaceConnector(Connector):
 
         removed = 0
         for asset_id in remote_ids - set(local_asset_ids) - set(legacy_asset_ids):
-            asset = remote[asset_id]
-            if is_legacy_asset(asset):
-                # Old offer of a node no longer listed: never delete its
-                # agreements, and only with a verified owner.
-                if self._published_here(asset):
-                    outcome = self._retire_legacy_asset(asset_id, None)
-                    removed += outcome == "deleted"
-                    complete = complete and outcome is not None
+            # Read again by id: only an offer this dataspace node published in
+            # this workspace, as it is now, is withdrawn (an inventory record
+            # can be stale, and one without a workspace does not count).
+            try:
+                current = self.client.get_asset(asset_id)
+            except EDCManagementClientError as e:
+                log_error("Failed to read orphan asset %s", e, asset_id)
+                complete = False
+                continue
+            if current is None or not self._published_here(current):
+                continue
+            if is_legacy_asset(current):
+                # Old offer of a node no longer listed.
+                outcome = self._retire_legacy_asset(asset_id, None)
+                removed += outcome == "deleted"
+                complete = complete and outcome is not None
                 continue
             try:
                 # Contract definition, then the asset unless an agreement

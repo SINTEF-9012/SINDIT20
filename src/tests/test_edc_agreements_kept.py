@@ -11,6 +11,7 @@ EDC that records every request.
 """
 
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 
@@ -123,31 +124,38 @@ def _unpublish(connector):
 
 
 def _sync(connector):
-    # The node is no longer listed: sync removes its offer.
-    connector.sync(SimpleNamespace(dataspaceAssets=[]))
+    """The node is no longer listed: sync removes its offer. Returns the
+    number of assets it removed."""
+    summary = connector.sync(SimpleNamespace(dataspaceAssets=[]))
     assert connector.last_sync_complete
-    return None
+    return summary["removed"]
 
 
-@pytest.mark.parametrize("withdraw", [_unpublish, _sync], ids=["unpublish", "sync"])
-def test_an_asset_with_an_agreement_is_kept_without_its_offer(withdraw):
+@pytest.mark.parametrize(
+    "withdraw, expected",
+    [(_unpublish, "referenced"), (_sync, 0)],
+    ids=["unpublish", "sync"],
+)
+def test_an_asset_with_an_agreement_is_kept_without_its_offer(withdraw, expected):
     edc = StandInEDC(_offer(), agreed=[ASSET_ID])
 
-    outcome = withdraw(_connector(edc))
+    assert withdraw(_connector(edc)) == expected
 
-    assert outcome in (None, "referenced")
     assert ASSET_ID in edc.assets
     assert CD_ID not in edc.contracts
     assert edc.agreement_requests() == []
 
 
-@pytest.mark.parametrize("withdraw", [_unpublish, _sync], ids=["unpublish", "sync"])
-def test_an_asset_without_an_agreement_is_deleted(withdraw):
+@pytest.mark.parametrize(
+    "withdraw, expected",
+    [(_unpublish, "deleted"), (_sync, 1)],
+    ids=["unpublish", "sync"],
+)
+def test_an_asset_without_an_agreement_is_deleted(withdraw, expected):
     edc = StandInEDC(_offer())
 
-    outcome = withdraw(_connector(edc))
+    assert withdraw(_connector(edc)) == expected
 
-    assert outcome in (None, "deleted")
     assert edc.assets == {} and edc.contracts == {}
     assert edc.agreement_requests() == []
 
@@ -174,3 +182,32 @@ def test_the_asset_stays_when_its_contract_definition_cannot_be_deleted(withdraw
 def test_the_client_has_no_agreement_delete():
     for name in ("delete_asset", "delete_agreement", "list_agreements_for_asset"):
         assert not hasattr(EDCManagementClient, name)
+
+
+@pytest.mark.parametrize("change", ["gone", "other workspace", "no workspace"])
+def test_sync_withdraws_an_unlisted_offer_only_as_it_is_now(change):
+    """Sync reads an unlisted offer again by id before withdrawing it: one
+    that is gone, or now names another workspace or none, is left alone."""
+    offer = _offer()
+    edc = StandInEDC(offer)
+    get_raw = edc.get_raw
+
+    def changed(path, **kwargs):
+        response = get_raw(path, **kwargs)
+        if change == "gone":
+            return _response(404)
+        current = response.json()
+        query = current["dataAddress"]["queryParams"]
+        workspace = NS + "other-workspace" if change == "other workspace" else ""
+        current["dataAddress"]["queryParams"] = query.replace(
+            quote(WS, safe=""), quote(workspace, safe="")
+        )
+        assert current["dataAddress"]["queryParams"] != query
+        return _response(200, current)
+
+    edc.get_raw = changed
+
+    assert _sync(_connector(edc)) == 0
+
+    assert edc.assets == {ASSET_ID: offer}
+    assert CD_ID in edc.contracts
