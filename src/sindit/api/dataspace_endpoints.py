@@ -21,12 +21,14 @@ from sindit.common.semantic_knowledge_graph.rdf_model import (
     URIRefNode,
 )
 from sindit.dataspace.connector_dataspace import (
+    NOT_PUBLISHABLE,
     NOT_RUNNING,
     OWNED_ELSEWHERE,
     PUBLISH_FAILED,
     UNPUBLISH_FAILED,
     UNPUBLISH_REASONS,
     _extract_node_uris,
+    is_publishable,
 )
 from sindit.dataspace.edc_client import EDCAssetOwnedElsewhere
 from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
@@ -401,8 +403,9 @@ def publish_nodes_to_dataspace(
     one that failed and was not listed before is withdrawn. The response
     lists the URIs ``requested``, those ``published``, and per URI that was
     not published the reason, in ``failed`` (``"invalid URI"``, ``"not
-    found"``, ``"not publishable"`` for a node of a class that cannot be
-    loaded, ``"dataspace not running"``, ``"owned by another dataspace or
+    found"``, ``"not publishable"`` for a node of a class a dataspace does
+    not offer (``PUBLISHABLE_CLASSES``: assets and properties; also one that
+    cannot be loaded), ``"dataspace not running"``, ``"owned by another dataspace or
     workspace"`` when the node's EDC asset is another dataspace's or
     workspace's, or ``"EDC publish failed"``).
 
@@ -633,9 +636,11 @@ def dataspace_node_callback(
     header whose value is stored in the SINDIT vault at the path given by
     ``sinditCallbackKeyPath`` on the :class:`DataspaceManagement` node.
 
-    Only nodes in the dataspace's published list (``dataspaceAssets``) are
-    served, at a fixed depth (``CALLBACK_NODE_DEPTH``); any other node, a node
-    after it is unpublished and a listed node that no longer exists get 404;
+    Only nodes in the dataspace's published list (``dataspaceAssets``) of a
+    class a dataspace offers (``PUBLISHABLE_CLASSES``) are served, at a fixed
+    depth (``CALLBACK_NODE_DEPTH``); any other node, a node after it is
+    unpublished, a listed node of another class (listed before B8.3) and a
+    listed node that no longer exists get 404;
     a failed knowledge-graph query gets 503. ``depth`` (which published
     assets still send) stays accepted but is ignored and deprecated. The node
     is read from the dataspace's own workspace without changing the graph
@@ -695,7 +700,8 @@ def dataspace_node_callback(
         lambda: workspace_kg.load_node_by_uri(node_uri, depth=CALLBACK_NODE_DEPTH),
         f"node {node_uri}",
     )
-    if node is None:
+    # A node listed before only these classes were published (B8.3).
+    if node is None or not is_publishable(node):
         raise not_found
     return node
 
@@ -791,10 +797,13 @@ def _nodes_to_publish(ws: RequestWorkspace, node_uris: list[str]):
             continue
         except _NODE_ABSENT_ERRORS:
             # Stored, but of a class the node model cannot load.
-            failed[node_uri] = "not publishable"
+            failed[node_uri] = NOT_PUBLISHABLE
             continue
         if node is None:
             failed[node_uri] = "not found"
+        elif not is_publishable(node):
+            # Loaded, but not an asset or property: never offered (B8.3).
+            failed[node_uri] = NOT_PUBLISHABLE
         else:
             nodes[node_uri] = node
     return nodes, failed
