@@ -3103,15 +3103,27 @@ def test_a_shutdown_during_a_startup_page_read_stops_the_loading(
         api.connectors, "update_connection_node", recorder("connections")
     )
     monkeypatch.setattr(api.connectors, "update_property_node", recorder("properties"))
+    entered = []
+    initialize = api.connectors.initialize_connections_and_properties
+
+    def recorded(**kwargs):
+        entered.append(kwargs["kg_connector"].get_graph_uri())
+        return initialize(**kwargs)
+
+    monkeypatch.setattr(
+        api.connectors, "initialize_connections_and_properties", recorded
+    )
     alice, bob = _PagedWorkspace("alice", held), _PagedWorkspace("bob")
     loads = api.connectors.plan_startup_loading([alice.graph, bob.graph])
-    stop = threading.Event()
-    loading = threading.Thread(
-        target=api.connectors.start_all_connections,
-        args=([("alice", alice), ("bob", bob)],),
-        kwargs={"stop": stop, "loads": loads},
-        daemon=True,
-    )
+    stop, returned = threading.Event(), threading.Event()
+
+    def start_all():
+        api.connectors.start_all_connections(
+            [("alice", alice), ("bob", bob)], stop=stop, loads=loads
+        )
+        returned.set()  # not reached if it raised
+
+    loading = threading.Thread(target=start_all, daemon=True)
 
     with caplog.at_level(logging.DEBUG):
         loading.start()
@@ -3123,7 +3135,9 @@ def test_a_shutdown_during_a_startup_page_read_stops_the_loading(
             loading.join(timeout=MEET_TIMEOUT)
 
     assert not loading.is_alive()
+    assert returned.is_set()
     assert all(load.done() for load in loads.values())
+    assert entered == [alice.graph]  # Bob's workspace is skipped
     assert alice.reads[-1] == (held, "")  # no page after the held one
     assert bob.reads == []
     assert updated["properties"] == []
