@@ -1,5 +1,6 @@
-from fastapi import Depends
+from fastapi import Depends, HTTPException, Query
 from sindit.authentication.models import Workspace
+from sindit.authentication.workspace_service import WorkspaceExists
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
@@ -13,6 +14,8 @@ from sindit.dataspace.setup_dataspace import load_dataspaces_for_current_graph
 from sindit.api.api import app
 from sindit.api.errors import api_error
 from sindit.initialize_authentication import workspaceService
+
+WORKSPACE_EXISTS = "A workspace with this name already exists"
 
 
 @app.get(
@@ -109,19 +112,36 @@ def get_workspaces(
                 }
             },
         },
+        409: {
+            "description": "With create_only: the account already has a "
+            "workspace of this name; nothing is created and the current "
+            "workspace stays",
+            "content": {"application/json": {"example": {"detail": WORKSPACE_EXISTS}}},
+        },
     },
 )
 def switch_workspace(
     workspace_name: str,
+    create_only: bool = Query(
+        default=False,
+        description="Only create: a name the account already uses answers 409, "
+        "and nothing is created or switched (B8.2). Default: switch to it.",
+    ),
     current_user: User = Depends(get_current_active_user),
 ):
     """
-    Switch to a new workspace: it becomes the current workspace, which
-    requests without an X-Workspace header use (requests with one use the
-    workspace it names).
+    Switch to a workspace, creating it if the account has none of that name:
+    it becomes the current workspace, which requests without an X-Workspace
+    header use (requests with one use the workspace it names).
+
+    With ``create_only=true`` a name the account already uses answers 409 and
+    neither creates nor switches; the check and the creation are one step
+    (B8.2).
     """
     try:
-        new_workspace = workspaceService.create_workspace(current_user, workspace_name)
+        new_workspace = workspaceService.create_workspace(
+            current_user, workspace_name, create_only=create_only
+        )
         # The dataspaces of the workspace switched to, read through a
         # connector bound to it (BE-01). Later
         # requests read the new workspace from the registry.
@@ -134,5 +154,8 @@ def switch_workspace(
         # TODO: switching to a new workspace should also
         # stop/clean up all connections and properties
 
+    except WorkspaceExists:
+        # A fixed text, not logged: neither the name nor the account (B4.2).
+        raise HTTPException(status_code=409, detail=WORKSPACE_EXISTS)
     except Exception as e:
         raise api_error(e, "setting workspace")

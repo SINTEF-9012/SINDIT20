@@ -52,6 +52,14 @@ class UsernameCollisionError(Exception):
         )
 
 
+class WorkspaceExists(Exception):
+    """A create-only ``create_workspace`` found the account already using the
+    name (B8.2). The message names neither the workspace nor the account."""
+
+    def __init__(self):
+        super().__init__("A workspace with this name already exists")
+
+
 def graph_name(username: str) -> str:
     """The part of *username*'s workspace graph URIs that names the user: every
     character other than a letter, a digit or ``-`` becomes ``-``.
@@ -268,17 +276,25 @@ class WorkspaceService:
             )
         raise UsernameCollisionError()
 
-    def create_workspace(self, user: User, workspace_name: str) -> Workspace:
+    def create_workspace(
+        self, user: User, workspace_name: str, create_only: bool = False
+    ) -> Workspace:
         """Make *workspace_name* the user's current workspace, creating it if
-        needed. Raises :class:`UsernameCollisionError` if the account is
-        refused (another account owns its graph name)."""
+        needed. With *create_only*, a name the user already has (as
+        :func:`workspace_key` reads it) raises :class:`WorkspaceExists` and
+        nothing changes; the check and the creation run under the registry
+        lock, so of two such calls for one name only one creates it (B8.2).
+        Raises :class:`UsernameCollisionError` if the account is refused
+        (another account owns its graph name)."""
         with self._lock:
             self._check_graph_name(user.username)
+            workspace_name = workspace_key(workspace_name)
+            if create_only and workspace_name in self.workspaces.get(user.username, {}):
+                raise WorkspaceExists()
             workspaces = copy.deepcopy(self.workspaces)
             if user.username not in workspaces:
                 workspaces[user.username] = {}
 
-            workspace_name = workspace_key(workspace_name)
             username = graph_name(user.username)
 
             # Set the new workspace as default, unset other workspaces as default
