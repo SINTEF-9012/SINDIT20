@@ -87,6 +87,25 @@ class SecretNotFound(LookupError):
         super().__init__("No secret is stored at this path")
 
 
+class SecretExists(Exception):
+    """A create-only store found a secret at the path (B8.1). The message
+    names neither the path nor the vault's owner."""
+
+    def __init__(self):
+        super().__init__("A secret is already stored at this path")
+
+
+# What KV v2 answers (400) when a check-and-set write does not match.
+_CAS_MISMATCH = "check-and-set parameter did not match the current version"
+
+
+def _is_cas_mismatch(error: "hvac.exceptions.InvalidRequest") -> bool:
+    errors = error.errors
+    if isinstance(errors, str):
+        errors = [errors]
+    return any(_CAS_MISMATCH in str(message) for message in errors or ())
+
+
 class VaultFileError(RuntimeError):
     """A file vault exists but cannot be read or parsed.
 
@@ -117,12 +136,15 @@ class Vault:
         """
         pass
 
-    def storeSecret(self, secretPath, secretValue) -> bool:
+    def storeSecret(self, secretPath, secretValue, create_only=False) -> bool:
         """
         Store a secret in the vault
         :param secretPath: The path to the secret
         :param secretValue: The value of the secret
+        :param create_only: Store only if nothing is stored at the path; the
+            check and the write are one step (B8.1)
         :return: True if the secret was stored successfully, False otherwise
+        :raises SecretExists: with *create_only*, if a secret is stored there
         """
         pass
 
@@ -201,10 +223,12 @@ class FsVault(Vault):
             secret = self.configs.get(secretPath)
         return secret.data if secret else None
 
-    def storeSecret(self, secretPath, secretValue) -> bool:
+    def storeSecret(self, secretPath, secretValue, create_only=False) -> bool:
         check_secret_path(secretPath)
         with self._lock:
             previous = self.configs.get(secretPath)
+            if create_only and previous is not None:
+                raise SecretExists()
             self.configs[secretPath] = secretValue
             try:
                 self._save()
@@ -266,11 +290,21 @@ class HashiCorpVault(Vault):
             return None
         return response["data"]["data"]["value"]
 
-    def storeSecret(self, secretPath, secretValue) -> bool:
+    def storeSecret(self, secretPath, secretValue, create_only=False) -> bool:
+        """With *create_only*, a check-and-set write with ``cas=0``: KV
+        refuses it when the path has metadata (what LIST shows, also a path
+        whose versions are only soft-deleted), so the check and the write are
+        one step in Vault, for every backend process (B8.1)."""
         check_secret_path(secretPath)
-        self.client.secrets.kv.v2.create_or_update_secret(
-            path=secretPath, secret=dict(value=secretValue)
-        )
+        options = {"cas": 0} if create_only else {}
+        try:
+            self.client.secrets.kv.v2.create_or_update_secret(
+                path=secretPath, secret=dict(value=secretValue), **options
+            )
+        except hvac.exceptions.InvalidRequest as error:
+            if create_only and _is_cas_mismatch(error):
+                raise SecretExists() from None
+            raise
         return True
 
     def deleteSecret(self, secretPath) -> bool:
@@ -357,8 +391,10 @@ class UserScopedHashiCorpVault(Vault):
     def resolveSecret(self, secretPath) -> str:
         return self._base.resolveSecret(self._scoped(secretPath))
 
-    def storeSecret(self, secretPath, secretValue) -> bool:
-        return self._base.storeSecret(self._scoped(secretPath), secretValue)
+    def storeSecret(self, secretPath, secretValue, create_only=False) -> bool:
+        return self._base.storeSecret(
+            self._scoped(secretPath), secretValue, create_only=create_only
+        )
 
     def deleteSecret(self, secretPath) -> bool:
         return self._base.deleteSecret(self._scoped(secretPath))

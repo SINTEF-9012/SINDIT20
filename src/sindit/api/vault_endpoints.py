@@ -1,8 +1,9 @@
 import requests
 from fastapi import Body, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sindit.common.vault.vault import (
     InvalidSecretPath,
+    SecretExists,
     SecretNotFound,
     VaultFileError,
     check_secret_path,
@@ -28,9 +29,17 @@ def _storage_error(action: str, error: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail="Vault storage error")
 
 
+SECRET_EXISTS = "A secret is already stored at this path"
+
+
 class StoreSecretRequest(BaseModel):
     secret_path: str
     secret_value: str
+    create_only: bool = Field(
+        default=False,
+        description="Store only if no secret is stored at the path: an "
+        "existing one answers 409 and is kept (B8.1). Default: replace it.",
+    )
 
 
 @app.post(
@@ -49,7 +58,18 @@ class StoreSecretRequest(BaseModel):
                 }
             },
         },
+        409: {
+            "description": "With create_only: a secret is already stored at "
+            "this path; it is kept",
+            "content": {"application/json": {"example": {"detail": SECRET_EXISTS}}},
+        },
         500: STORAGE_ERROR,
+        503: {
+            "description": "HashiCorp Vault cannot be reached",
+            "content": {
+                "application/json": {"example": {"detail": SERVICE_UNAVAILABLE}}
+            },
+        },
     },
 )
 def store_secret(
@@ -63,13 +83,20 @@ def store_secret(
     query-parameter form is removed (BE-71): URLs end up in access logs and
     proxies, which exposed the secret. Query parameters are ignored; without
     the body the answer is 422.
+
+    With ``"create_only": true`` a path that already holds a secret answers
+    409 and the secret is kept; the check and the write are one step (B8.1).
+    Without it, a stored secret is replaced.
     """
     secret_path, secret_value = payload.secret_path, payload.secret_value
     try:
         result = vault_service.get_vault(current_user.username).storeSecret(
-            secret_path, secret_value
+            secret_path, secret_value, create_only=payload.create_only
         )
         return {"result": result}
+    except SecretExists:
+        # A fixed text, not logged: neither the path nor the account (B4.2).
+        raise HTTPException(status_code=409, detail=SECRET_EXISTS)
     except requests.RequestException as e:
         # HashiCorp Vault not reachable (an OSError too): 503 (BE-32).
         raise api_error(e, "storing a secret")
