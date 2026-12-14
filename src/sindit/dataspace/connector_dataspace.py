@@ -266,6 +266,21 @@ class DataspaceConnector(Connector):
         with its id that another dataspace or workspace published, left
         alone). Both ids are tried; then a failed EDC request raises
         ``EDCManagementClientError``."""
+        outcomes, error = self._unpublish_both(node_uri)
+        if error is not None:
+            raise error
+        for outcome in ("referenced", "deleted"):
+            if outcome in outcomes:
+                return outcome
+        return outcomes[0]
+
+    def _unpublish_both(
+        self, node_uri: str
+    ) -> tuple[list[str | None], Exception | None]:
+        """Withdraw the offers of ``node_uri`` under the current id, then the
+        old one (``unpublish_node``). Returns the outcome of each id that
+        did not fail (the old id's ``None`` if it has no offer here) and the
+        first error."""
         outcomes: list[str | None] = []
         error: Exception | None = None
         for withdraw in (self._unpublish_current, self._unpublish_old):
@@ -273,12 +288,7 @@ class DataspaceConnector(Connector):
                 outcomes.append(withdraw(node_uri))
             except Exception as e:  # noqa: BLE001 - the other id is still tried
                 error = error or e
-        if error is not None:
-            raise error
-        for outcome in ("referenced", "deleted"):
-            if outcome in outcomes:
-                return outcome
-        return outcomes[0]
+        return outcomes, error
 
     def _unpublish_old(self, node_uri: str) -> str | None:
         """Withdraw this dataspace node's offer of ``node_uri`` under its id
@@ -513,15 +523,15 @@ class DataspaceConnector(Connector):
         # Listed from before, of a class no dataspace offers (B8.3): withdrawn
         # as an unlisted node's offer is, by id; it stays listed.
         for node_uri in not_publishable:
-            try:
-                outcome = self.unpublish_node(node_uri)
-            except Exception as e:  # noqa: BLE001
-                log_error("Failed to withdraw the offer of %s", e, node_uri)
+            outcomes, error = self._unpublish_both(node_uri)
+            # Each id's asset deleted counts, also when the other id failed.
+            removed += outcomes.count("deleted")
+            if error is not None:
+                log_error("Failed to withdraw the offer of %s", error, node_uri)
                 failed[node_uri] = UNPUBLISH_FAILED
                 complete = False
-                continue
-            removed += outcome == "deleted"
-            failed[node_uri] = NOT_PUBLISHABLE
+            else:
+                failed[node_uri] = NOT_PUBLISHABLE
 
         for asset_id in remote_ids - set(local_asset_ids) - set(legacy_asset_ids):
             # Read again by id: only an offer this dataspace node published in

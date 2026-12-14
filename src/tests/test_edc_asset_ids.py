@@ -31,6 +31,7 @@ from sindit.dataspace.edc_mapping import (
     edc_asset_id,
     legacy_edc_asset_id,
 )
+from sindit.knowledge_graph.graph_model import AbstractAsset
 
 NS = "http://example.org/test#"
 DS_A, WS_A = NS + "dataspace-a", NS + "workspace-a"
@@ -53,7 +54,7 @@ def _asset(node_uri, dataspace_uri, workspace_uri=None, asset_id=None):
 
 def _connector(dataspace_uri=DS_A, workspace_uri=WS_A, client=None):
     def load(uri):
-        return None if uri == MISSING else SimpleNamespace(uri=uri)
+        return None if uri == MISSING else AbstractAsset(uri=uri)
 
     connector = DataspaceConnector(
         endpoint="http://edc.invalid/management",
@@ -118,7 +119,7 @@ def test_a_connector_without_a_workspace_changes_nothing():
     connector = _connector(workspace_uri=None, client=edc)
 
     with pytest.raises(ValueError):
-        connector.publish_node(SimpleNamespace(uri=NODE))
+        connector.publish_node(AbstractAsset(uri=NODE))
     for listing in (_listing(), _listing(NODE)):
         with pytest.raises(ValueError):
             connector.sync(listing)
@@ -176,7 +177,7 @@ def test_publish_does_not_overwrite_an_asset_published_elsewhere(owner):
     connector = _connector(client=client)
 
     with pytest.raises(EDCAssetOwnedElsewhere):
-        connector.publish_node(SimpleNamespace(uri=NODE))
+        connector.publish_node(AbstractAsset(uri=NODE))
 
     assert client._client.puts == []
 
@@ -188,7 +189,7 @@ def test_publish_does_not_update_an_asset_that_is_gone_after_the_conflict():
     connector = _connector(client=client)
 
     with pytest.raises(EDCManagementClientError):
-        connector.publish_node(SimpleNamespace(uri=NODE))
+        connector.publish_node(AbstractAsset(uri=NODE))
 
     assert client._client.gets
     assert client._client.puts == []
@@ -224,7 +225,7 @@ def test_publish_updates_its_own_asset():
     client.create_contract_definition = lambda payload: payload["@id"]
     connector = _connector(client=client)
 
-    assert connector.publish_node(SimpleNamespace(uri=NODE)) == asset_id
+    assert connector.publish_node(AbstractAsset(uri=NODE)) == asset_id
     (put,) = client._client.puts
     assert put["@id"] == asset_id
 
@@ -494,7 +495,7 @@ def test_unpublish_leaves_an_asset_published_elsewhere():
     edc = InMemoryEDC(foreign)
     connector = _connector(client=edc)
     with pytest.raises(EDCAssetOwnedElsewhere):
-        connector.publish_node(SimpleNamespace(uri=NODE))
+        connector.publish_node(AbstractAsset(uri=NODE))
 
     assert connector.unpublish_node(NODE) == "elsewhere"
 
@@ -504,7 +505,7 @@ def test_unpublish_leaves_an_asset_published_elsewhere():
 
 def test_unpublish_deletes_its_own_offer():
     connector = _connector(client=InMemoryEDC())
-    connector.publish_node(SimpleNamespace(uri=NODE))
+    connector.publish_node(AbstractAsset(uri=NODE))
 
     assert connector.unpublish_node(NODE) == "deleted"
 
@@ -520,8 +521,8 @@ def test_withdraw_removes_only_its_own_offers_and_keeps_agreements():
     and the old id go; an asset with a contract agreement stays, no longer
     offered; offers of another dataspace or workspace stay."""
     connector = _connector(client=InMemoryEDC())
-    connector.publish_node(SimpleNamespace(uri=NODE))
-    connector.publish_node(SimpleNamespace(uri=OTHER_NODE))
+    connector.publish_node(AbstractAsset(uri=NODE))
+    connector.publish_node(AbstractAsset(uri=OTHER_NODE))
     edc = connector.client
     agreed = edc_asset_id(OTHER_NODE, DS_A, WS_A)
     edc.agreements.add(agreed)
@@ -542,8 +543,8 @@ def test_withdraw_removes_only_its_own_offers_and_keeps_agreements():
 @pytest.mark.parametrize("failing", ["contract", "asset", "old asset"])
 def test_withdraw_reports_offers_it_could_not_remove(failing):
     connector = _connector(client=InMemoryEDC())
-    connector.publish_node(SimpleNamespace(uri=NODE))
-    connector.publish_node(SimpleNamespace(uri=OTHER_NODE))
+    connector.publish_node(AbstractAsset(uri=NODE))
+    connector.publish_node(AbstractAsset(uri=OTHER_NODE))
     edc = connector.client
     edc._add(_legacy(NODE, DS_A, WS_A))
     asset_id = edc_asset_id(NODE, DS_A, WS_A)

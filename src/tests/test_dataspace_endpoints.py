@@ -3034,35 +3034,64 @@ def test_each_publishable_class_is_published_and_served(published, cls):
     assert served.status_code == 200
 
 
-def _list_connection_from_before(api):
-    """CONNECTION listed on Alice's dataspace and offered, as a publish
-    before B8.3 left it."""
-    kg = _in_graph(api, api.workspaces["alice"])
-    kg.save_node(Connection(uri=CONNECTION, type="mqtt", host="broker.invalid"))
-    kg.add_node_values(
-        DataspaceManagement(
-            uri=api.dataspace_uri, dataspaceAssets=[URIRefNode(uri=CONNECTION)]
-        ),
-        ["dataspaceAssets"],
-    )
+def _offer_from_before(api, node_uri, legacy=False):
+    """An offer of ``node_uri`` by Alice's dataspace, under its current id or
+    its id before decision 4."""
     offer = build_http_asset(
-        Connection(uri=CONNECTION),
+        types.SimpleNamespace(uri=node_uri),
         sindit_api_base_url="http://sindit.invalid:9017",
         dataspace_uri=api.dataspace_uri,
         workspace_uri=api.workspaces["alice"],
     )
+    if legacy:
+        offer["@id"] = offer["dataAddress"]["name"] = legacy_edc_asset_id(node_uri)
     FakeEDC.assets[offer["@id"]] = offer
     contract_id = contract_definition_id_for(offer["@id"])
     FakeEDC.contracts[contract_id] = {"@id": contract_id}
     return offer["@id"]
 
 
-@pytest.mark.parametrize("case", ["withdrawn", "EDC unpublish failed"])
-def test_sync_withdraws_a_listed_node_of_another_class(published, monkeypatch, case):
-    """Before: sync published every listed node again, a Connection too."""
+def _list_from_before(api, node_uri):
+    """``node_uri`` on Alice's published list, as a publish before B8.3
+    left it."""
+    _in_graph(api, api.workspaces["alice"]).add_node_values(
+        DataspaceManagement(
+            uri=api.dataspace_uri, dataspaceAssets=[URIRefNode(uri=node_uri)]
+        ),
+        ["dataspaceAssets"],
+    )
+
+
+def _list_connection_from_before(api):
+    """CONNECTION listed on Alice's dataspace and offered."""
+    _in_graph(api, api.workspaces["alice"]).save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="broker.invalid")
+    )
+    _list_from_before(api, CONNECTION)
+    return _offer_from_before(api, CONNECTION)
+
+
+@pytest.mark.parametrize(
+    "case, reason, removed",
+    [
+        ("current id", "not publishable", 1),
+        ("both ids", "not publishable", 2),
+        ("old id agreed", "not publishable", 1),
+        ("current id fails", "EDC unpublish failed", 1),
+    ],
+)
+def test_sync_withdraws_a_listed_node_of_another_class(
+    published, monkeypatch, case, reason, removed
+):
+    """Before: sync published every listed node again, a Connection too.
+    Each id's deleted asset counts in ``removed``."""
     api = published
     asset_id = _list_connection_from_before(api)
-    if case != "withdrawn":
+    if case != "current id":
+        old_id = _offer_from_before(api, CONNECTION, legacy=True)
+    if case == "old id agreed":
+        FakeEDC.agreed.add(old_id)
+    if case == "current id fails":
         real = FakeEDC.delete_contract_definition
 
         def delete_contract_definition(self, cd_id, strict=False):
@@ -3076,22 +3105,41 @@ def test_sync_withdraws_a_listed_node_of_another_class(published, monkeypatch, c
 
     result = _sync_response(api, "alice", api.dataspace_uri)
 
-    if case == "withdrawn":
-        assert result["failed"] == {CONNECTION: "not publishable"}
+    assert result["failed"] == {CONNECTION: reason}
+    assert result["removed"] == removed
+    assert result["published"] == 1
+    connector = api.registry[f"{api.workspaces['alice']}::{api.dataspace_uri}"]
+    if case == "current id fails":
+        assert asset_id in FakeEDC.assets
+        assert connector.last_sync_complete is False
+    else:
         assert asset_id not in FakeEDC.assets
         assert contract_definition_id_for(asset_id) not in FakeEDC.contracts
-        assert result["removed"] == 1
-    else:
-        assert result["failed"] == {CONNECTION: "EDC unpublish failed"}
-        assert (
-            api.registry[
-                f"{api.workspaces['alice']}::{api.dataspace_uri}"
-            ].last_sync_complete
-            is False
-        )
-    assert result["published"] == 1
+    if case == "old id agreed":
+        assert old_id in FakeEDC.assets
+        assert contract_definition_id_for(old_id) not in FakeEDC.contracts
     # It stays listed: the owner removes it with an unpublish.
     assert _listed(api, "alice", api.dataspace_uri) == {PUBLISHED, CONNECTION}
+
+
+def test_sync_withdraws_a_listed_node_of_a_class_it_cannot_load(published):
+    """A listed node stored with a class the node model does not load (here
+    another dataspace) is withdrawn as not publishable, not reported as
+    missing or as a failed publish."""
+    api = published
+    other = EX + "other-dataspace"
+    _create_dataspace(api, "alice", other)
+    _list_from_before(api, other)
+    asset_id = _offer_from_before(api, other)
+
+    result = _sync_response(api, "alice", api.dataspace_uri)
+
+    assert result["failed"] == {other: "not publishable"}
+    assert result["removed"] == 1
+    assert asset_id not in FakeEDC.assets
+    assert _listed(api, "alice", api.dataspace_uri) == {PUBLISHED, other}
+    connector = api.registry[f"{api.workspaces['alice']}::{api.dataspace_uri}"]
+    assert connector.last_sync_complete is True
 
 
 def test_callback_refuses_a_listed_node_of_another_class(published):

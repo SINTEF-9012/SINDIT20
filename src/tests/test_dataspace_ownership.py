@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from sindit.dataspace.connector_dataspace import DataspaceConnector
 from sindit.dataspace.edc_mapping import asset_belongs_to, build_http_asset
+from sindit.knowledge_graph.graph_model import AbstractAsset
 
 NS = "http://sindit.sintef.no/2.0#sindit/"
 DS_A, WS_A = NS + "sintef-dataspace", NS + "NordicTestLab"
@@ -84,7 +85,7 @@ def test_sync_removes_only_own_orphans():
     other_nodes = asset(NS + "location1", DS_B, WS_B)
     edc = FakeEDC([mine_listed, mine_orphan, other_nodes])
 
-    kg = SimpleNamespace(load_node_by_uri=lambda uri: SimpleNamespace(uri=uri))
+    kg = SimpleNamespace(load_node_by_uri=lambda uri: AbstractAsset(uri=uri))
     connector = DataspaceConnector(
         endpoint="http://edc/management",
         sindit_api_base_url="http://sindit-2:9017",
