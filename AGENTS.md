@@ -315,9 +315,7 @@ CI and the Docker image install the versions in `uv.lock` (`uv sync --locked`, w
 
 Stages:
 1. `test` - pytest, coverage
-2. `analysis` - SonarQube
-3. `build` - Docker images (sindit, sindit-graphdb)
-4. `deploy` - Push to GitHub mirror
+2. `build` - Docker images (sindit, sindit-graphdb, sindit-keycloak), push to GitHub mirror
 
 ## Common Tasks
 
