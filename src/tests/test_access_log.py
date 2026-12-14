@@ -7,9 +7,10 @@ The lines keep the client address, method, path, HTTP version and status,
 without the query.
 
 The requests go through a real uvicorn server (its HTTP protocol builds the
-access-log record) on a free port of 127.0.0.1, configured with uvicorn's
-default logging as ``run_sindit.py`` runs it; the app is a stand-in that
-answers 204, so nothing else is needed.
+access-log record) on a free port of 127.0.0.1; the app is a stand-in that
+answers 204, so nothing else is needed. uvicorn's default logging config
+(``dictConfig``, as ``run_sindit.py`` runs it) closes every handler of the
+process, so it runs in a fresh interpreter only.
 """
 
 import http.client
@@ -48,9 +49,9 @@ class _Lines(logging.Handler):
 
 @pytest.fixture
 def access_lines():
-    """Starts uvicorn on a free port with its default logging config (which
-    reconfigures the uvicorn loggers, as when the backend starts) and yields
-    ``request(method, target) -> line``; restores the loggers afterwards."""
+    """Starts uvicorn on a free port, without its logging config (which
+    would close pytest's handlers), and yields ``request(method, target) ->
+    line``; restores the loggers afterwards."""
     saved = {
         name: (
             logging.getLogger(name).handlers[:],
@@ -67,10 +68,13 @@ def access_lines():
         http="h11",
         lifespan="off",
         access_log=True,
+        log_config=None,
     )
     lines = _Lines()
     access = logging.getLogger("uvicorn.access")
     access.addHandler(lines)
+    access.setLevel(logging.INFO)
+    access.propagate = False
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -153,18 +157,33 @@ def test_a_request_without_a_query_is_logged_as_before(access_lines, method, tar
 
 def test_the_app_module_installs_the_filter():
     """Importing the app installs it, so it holds however the app is served
-    (``run_sindit.py`` or ``uvicorn sindit.api.api:app``), and only once.
-    In a fresh interpreter, where nothing has installed it yet."""
+    (``run_sindit.py`` or ``uvicorn sindit.api.api:app``), only once, and
+    uvicorn's default logging config keeps it: the line written to stdout
+    has no query. In a fresh interpreter, where nothing has installed it."""
     script = (
-        "import logging, sindit.api.api\n"
+        "import logging, sys, uvicorn\n"
+        "import sindit.api.api\n"
         "from sindit.util.log import AccessLogWithoutQuery,"
         " install_access_log_filter\n"
+        "access = logging.getLogger('uvicorn.access')\n"
+        "def count():\n"
+        "    return sum(isinstance(f, AccessLogWithoutQuery)"
+        " for f in access.filters)\n"
+        "print('imported', count())\n"
         "install_access_log_filter()\n"
-        "print(sum(isinstance(f, AccessLogWithoutQuery)"
-        " for f in logging.getLogger('uvicorn.access').filters))\n"
+        "print('installed', count())\n"
+        "uvicorn.Config(sindit.api.api.app)  # applies uvicorn's LOGGING_CONFIG\n"
+        "print('configured', count())\n"
+        "sys.stdout.flush()\n"
+        "access.info('%s - \"%s %s HTTP/%s\" %d', '127.0.0.1:1', 'POST',"
+        " '/ws/switch?workspace_name=a-user-name-ws', '1.1', 204)\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
     )
     assert result.returncode == 0, result.stderr[-2000:]
-    assert result.stdout.strip().splitlines()[-1] == "1"
+    lines = result.stdout.strip().splitlines()
+    assert lines[-4:-1] == ["imported 1", "installed 1", "configured 1"], lines
+    assert lines[-1].endswith(
+        '127.0.0.1:1 - "POST /ws/switch HTTP/1.1" 204 No Content'
+    ), lines[-1]
