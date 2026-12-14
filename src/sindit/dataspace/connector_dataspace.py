@@ -382,7 +382,7 @@ class DataspaceConnector(Connector):
                 complete = False
 
         # Old ids of listed nodes are read by id, not from the inventory
-        # (which may be one page only); a node's old offer goes only once its
+        # (which may have failed); a node's old offer goes only once its
         # current one is published.
         for legacy_id, node_uri in legacy_asset_ids.items():
             if node_uri not in published_uris or legacy_id in local_asset_ids:

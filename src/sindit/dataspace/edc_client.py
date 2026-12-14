@@ -11,6 +11,7 @@ so that retry / logging behaviour stays consistent with the rest of SINDIT.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Callable
 
@@ -178,13 +179,47 @@ class EDCManagementClient:
 
     # ----------------------------------------------------------------- assets
 
+    # Assets read per request; the EDC answers at most its default (50) to a
+    # query without a limit, so the listing pages (BE-64).
+    LIST_PAGE_SIZE = 50
+
     def list_assets(self, query: dict[str, Any] | None = None) -> list[dict]:
+        """Every asset matching ``query`` (a QuerySpec's other fields), read
+        page by page (``offset``/``limit``) until a short page (BE-64). An
+        asset on two pages (the inventory changed meanwhile) is listed once;
+        a full page with no new asset (an EDC that ignores ``offset``)
+        raises :class:`EDCManagementClientError` rather than loop."""
+        assets: dict[str, dict] = {}
+        offset = 0
+        while True:
+            page = self._list_assets_page(query, offset, self.LIST_PAGE_SIZE)
+            new = 0
+            for asset in page:
+                key = asset.get("@id") if isinstance(asset, dict) else None
+                if not isinstance(key, str):
+                    key = json.dumps(asset, sort_keys=True, default=str)
+                if key not in assets:
+                    assets[key] = asset
+                    new += 1
+            if len(page) < self.LIST_PAGE_SIZE:
+                return list(assets.values())
+            if new == 0:
+                raise EDCManagementClientError(
+                    f"Failed to list assets: page at offset {offset} repeats "
+                    "earlier assets"
+                )
+            offset += len(page)
+
+    def _list_assets_page(
+        self, query: dict[str, Any] | None, offset: int, limit: int
+    ) -> list:
         body = {
             "@context": dict(self.DEFAULT_CONTEXT),
             "@type": "QuerySpec",
         }
         if query:
             body.update(query)
+        body.update(offset=offset, limit=limit)
         response = self._request(
             "POST", "/v3/assets/request", json_body=body, ok_statuses=(200,)
         )
