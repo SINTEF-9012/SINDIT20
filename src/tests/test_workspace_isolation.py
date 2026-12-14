@@ -4083,6 +4083,62 @@ def test_a_changed_topic_is_unsubscribed_unless_another_property_uses_it(
     assert TOPIC not in api.connector.client.subscribed
 
 
+# Deleting a streaming property (GitLab issue #5, B7.5): ``DELETE /kg/node``
+# detaches it, and its topic filter is unsubscribed unless another property
+# of the connection still uses it.
+
+
+def test_deleting_a_streaming_property_unsubscribes_its_topic(streaming):
+    """Alice deletes her only property on TOPIC: her connection unsubscribes
+    it and keeps running. Bob's property with the same URI keeps its
+    subscription."""
+    api = streaming
+    bob_connector = api.connectors.connections[_key(api, "bob", CONNECTION)]
+
+    _delete(api, "alice", PROPERTY)
+
+    assert TOPIC not in api.connector.client.subscribed
+    assert PROPERTY not in api.connector._observers
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is api.connector
+    assert not api.connector.retired
+    assert TOPIC in bob_connector.client.subscribed
+    assert bob_connector._observers[PROPERTY] is api.bob_prop
+
+
+def test_deleting_a_streaming_property_keeps_a_topic_another_property_uses(
+    streaming,
+):
+    """Another property of the connection on the same topic keeps the
+    subscription and still gets values; the deleted one gets none."""
+    api = streaming
+    other = {**_streaming_property("other"), "uri": EX + "other-temperature"}
+    _post(api, "alice", "/kg/streaming_property", other)
+
+    _delete(api, "alice", PROPERTY)
+
+    assert TOPIC in api.connector.client.subscribed
+    assert list(api.connector._observers) == [other["uri"]]
+    _deliver_on(api.connector, TOPIC, {"temperature": 5})
+    assert str(_node(api, "alice", other["uri"]).propertyValue) == "5"
+    assert _triples(api, "alice", PROPERTY) == set()
+    assert api.prop.value is None
+
+
+def test_a_message_after_the_delete_writes_nothing_for_the_property(streaming):
+    """A message on the deleted property's topic that still arrives (sent
+    before the unsubscription took effect) neither updates the detached
+    property nor stores anything under its URI."""
+    api = streaming
+
+    _delete(api, "alice", PROPERTY)
+    _deliver_on(api.connector, TOPIC, {"temperature": 7})
+
+    assert api.prop.value is None and api.prop.connector is None
+    assert _triples(api, "alice", PROPERTY) == set()
+    assert not _in_workspace(api, "alice", PROPERTY)
+
+
 def test_a_failed_subscription_leaves_no_observer():
     """A property whose subscription raises is not left attached, so a
     property with the same URI can be attached later."""
