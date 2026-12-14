@@ -185,7 +185,8 @@ class EDCManagementClient:
 
     def list_assets(self, query: dict[str, Any] | None = None) -> list[dict]:
         """Every asset matching ``query`` (a QuerySpec's other fields), read
-        page by page (``offset``/``limit``) until a short page (BE-64). An
+        page by page (``offset``/``limit``, ordered by id) until a short page
+        (BE-64). An
         asset on two pages (the inventory changed meanwhile) is listed once;
         a full page with no new asset (an EDC that ignores ``offset``)
         raises :class:`EDCManagementClientError` rather than loop."""
@@ -219,7 +220,9 @@ class EDCManagementClient:
         }
         if query:
             body.update(query)
-        body.update(offset=offset, limit=limit)
+        # Ordered by id, so pages neither overlap nor skip (EDC's SQL store
+        # orders by the asset id column, the in-memory one by the id field).
+        body.update(offset=offset, limit=limit, sortField="id", sortOrder="ASC")
         response = self._request(
             "POST", "/v3/assets/request", json_body=body, ok_statuses=(200,)
         )

@@ -26,12 +26,20 @@ class PagingEDC:
         self.ignore_offset = ignore_offset
         self.bodies = []
 
+    def _ordered(self, query):
+        """Sorted by id when asked; otherwise in an order that differs on
+        every request (a store without ORDER BY may do so)."""
+        if (query.get("sortField"), query.get("sortOrder")) == ("id", "ASC"):
+            return sorted(self.assets, key=lambda a: a["@id"])
+        shift = len(self.bodies) * 7 % max(len(self.assets), 1)
+        return self.assets[shift:] + self.assets[:shift]
+
     def post(self, path, json=None, **kwargs):
         assert path == "/v3/assets/request"
         self.bodies.append(json)
         offset = 0 if self.ignore_offset else json.get("offset", 0)
         limit = json.get("limit", EDC_DEFAULT_LIMIT)
-        page = self.assets[offset : offset + limit]
+        page = self._ordered(json)[offset : offset + limit]
         return SimpleNamespace(status_code=200, json=lambda: list(page))
 
 
@@ -48,12 +56,13 @@ def test_the_listing_returns_every_asset(count):
 
     listed = _client(edc).list_assets()
 
-    assert [a["@id"] for a in listed] == [a["@id"] for a in edc.assets]
+    assert [a["@id"] for a in listed] == sorted(a["@id"] for a in edc.assets)
     limit = EDCManagementClient.LIST_PAGE_SIZE
     assert [b["offset"] for b in edc.bodies] == list(
         range(0, count // limit * limit + 1, limit)
     )
     assert {b["limit"] for b in edc.bodies} == {limit}
+    assert all(b["sortField"] == "id" and b["sortOrder"] == "ASC" for b in edc.bodies)
 
 
 def test_the_query_is_kept_on_every_page():
@@ -76,7 +85,7 @@ def test_an_asset_moved_onto_the_next_page_is_listed_once():
     def post_then_insert(path, json=None, **kwargs):
         response = post(path, json=json, **kwargs)
         if len(edc.bodies) == 1:
-            edc.assets.insert(0, {"@id": "sindit-new"})
+            edc.assets.insert(0, {"@id": "sindit-0000a"})
         return response
 
     edc.post = post_then_insert
