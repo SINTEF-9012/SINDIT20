@@ -3003,6 +3003,64 @@ def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(
         assert _node(api, "alice", CONNECTION).isConnected is not False
 
 
+@pytest.mark.parametrize(
+    "teardown", ["replace", "failed replacement", "delete", "shutdown"]
+)
+def test_a_retired_connector_stops_when_a_property_cleanup_raises(
+    fresh, monkeypatch, teardown
+):
+    """B7.4: Alice's MQTT connection runs with her property, whose cleanup
+    raises when the connector is replaced (new settings), torn down because
+    its replacement cannot be built (a secret not in her vault), deleted, or
+    stopped at the app's shutdown. The old connector, no longer registered,
+    still disconnects from its broker; the request still fails (the shutdown
+    logs the error)."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
+
+    def raising_cleanup():
+        raise RuntimeError("property cleanup failed")
+
+    with contextlib.ExitStack() as app:
+        if teardown == "shutdown":
+            app.enter_context(TestClient(api.app))
+            for user in USERS:
+                _startup_loading_ended(api, user)
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+        old = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        assert old.handshake.result(timeout=MEET_TIMEOUT) is None
+        prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+        assert prop.connector is old
+        monkeypatch.setattr(prop, "cleanup", raising_cleanup)
+
+        if teardown == "replace":
+            body = _mqtt_connection("alice-new.invalid")
+        elif teardown == "failed replacement":
+            body = _mqtt_connection(
+                "alice.invalid", username="sensor", passwordPath="b74/not-stored"
+            )
+        if teardown in ("replace", "failed replacement"):
+            response = api.client.post(
+                "/kg/connection",
+                json=body,
+                params={"overwrite": "true"},
+                headers=_auth(api, "alice"),
+            )
+        elif teardown == "delete":
+            response = api.client.delete(
+                "/kg/node", params={"node_uri": CONNECTION}, headers=_auth(api, "alice")
+            )
+        if teardown != "shutdown":
+            # The cleanup's error still reaches the caller, as before.
+            assert response.status_code == 500
+
+    assert api.connectors.connections.get(_key(api, "alice", CONNECTION)) is not old
+    assert old.client.disconnected.is_set()
+    old.thread.join(timeout=MEET_TIMEOUT)
+    assert not old.thread.is_alive()
+
+
 def test_a_workspace_failing_at_startup_does_not_stop_the_others(
     fresh, monkeypatch, caplog
 ):

@@ -402,8 +402,12 @@ def remove_connection_node(
     if connection is None:
         return False
 
-    _release_observers(connection)
-    _stop_quietly(connection)
+    try:
+        _release_observers(connection)
+    finally:
+        # Also when a property's cleanup raises: it is no longer registered,
+        # so nothing else would stop it (B7.4).
+        _stop_quietly(connection)
     connection.cleanup()
     return True
 
@@ -433,16 +437,21 @@ def _retire_connector(connection_key: tuple[str, str], old: Connector) -> None:
     retired), and keep its properties as orphans of the connection: they are
     rebuilt from the knowledge graph when the connection is built in that
     workspace (decision 21, B2.2). Rebuilding, instead of moving the
-    property objects, also fits a connection whose type changed."""
-    released = _release_observers(old)
-    with _registry_lock:
-        for prop in released:
-            prop_key = (connection_key[0], str(prop.uri))
-            if properties.get(prop_key) is prop:
-                del properties[prop_key]
-            # Also one still being built: it settles this entry itself.
-            _orphaned_properties[prop_key] = connection_key[1]
-    _stop_quietly(old)
+    property objects, also fits a connection whose type changed. ``old`` is
+    stopped also when that cleanup raises (B7.4): it is no longer
+    registered, so nothing else would stop it; the error still reaches the
+    caller."""
+    try:
+        released = _release_observers(old)
+        with _registry_lock:
+            for prop in released:
+                prop_key = (connection_key[0], str(prop.uri))
+                if properties.get(prop_key) is prop:
+                    del properties[prop_key]
+                # Also one still being built: it settles this entry itself.
+                _orphaned_properties[prop_key] = connection_key[1]
+    finally:
+        _stop_quietly(old)
 
 
 def _restore_orphans(
