@@ -2112,19 +2112,41 @@ def test_a_failed_withdrawal_does_not_stop_the_others(published, monkeypatch, ca
     assert _listed(api, "alice", api.dataspace_uri) == set()
 
 
-def _foreign_offer(api, node_uri):
+def _foreign_offer(api, node_uri, owner="workspace"):
     """An asset at Alice's id for ``node_uri`` whose data address names
-    another workspace."""
+    another workspace (``owner="dataspace"``: another dataspace)."""
     asset = build_http_asset(
         AbstractAsset(uri=node_uri),
         sindit_api_base_url="http://sindit.invalid:9017",
-        dataspace_uri=api.dataspace_uri,
-        workspace_uri=api.workspaces["bob"],
+        dataspace_uri=(
+            EX + "other-dataspace" if owner == "dataspace" else api.dataspace_uri
+        ),
+        workspace_uri=api.workspaces["bob" if owner == "workspace" else "alice"],
     )
     asset_id = edc_asset_id(node_uri, api.dataspace_uri, api.workspaces["alice"])
     asset["@id"] = asset["dataAddress"]["name"] = asset_id
     FakeEDC.assets[asset_id] = asset
     return asset_id
+
+
+@pytest.mark.parametrize("owner", ["dataspace", "workspace"])
+def test_publish_reports_an_asset_owned_elsewhere(published, owner):
+    """B3.4e: before, publish reported ``EDC publish failed`` here, while
+    sync and unpublish reported the owner; the asset stays, nothing is
+    listed."""
+    api = published
+    foreign_id = _foreign_offer(api, UNPUBLISHED, owner)
+    foreign = FakeEDC.assets[foreign_id]
+
+    result = _publish_response(api, "alice", api.dataspace_uri, [UNPUBLISHED])
+
+    assert result == {
+        "requested": [UNPUBLISHED],
+        "published": [],
+        "failed": {UNPUBLISHED: "owned by another dataspace or workspace"},
+    }
+    assert FakeEDC.assets[foreign_id] == foreign
+    assert _listed(api, "alice", api.dataspace_uri) == {PUBLISHED}
 
 
 def test_unpublish_reports_why_a_node_was_not_unpublished(published):
