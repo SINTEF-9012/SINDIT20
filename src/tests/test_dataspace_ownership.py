@@ -100,4 +100,10 @@ def test_sync_removes_only_own_orphans():
 
     assert edc.deleted_assets == [mine_orphan["@id"]]
     assert other_nodes["@id"] in edc.assets
-    assert summary == {"local": 1, "remote": 2, "published": 1, "removed": 1}
+    assert summary == {
+        "local": 1,
+        "remote": 2,
+        "published": 1,
+        "removed": 1,
+        "failed": {},
+    }

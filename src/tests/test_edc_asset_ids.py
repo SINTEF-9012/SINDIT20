@@ -387,7 +387,8 @@ def test_an_old_asset_with_a_contract_agreement_is_kept_but_not_offered():
     edc = InMemoryEDC(old, agreements=[old["@id"]])
     connector = _connector(client=edc)
 
-    connector.sync(_listing(NODE))
+    # Offered under its new id: not a failure (B3.4c).
+    assert connector.sync(_listing(NODE))["failed"] == {}
 
     assert edc.assets[old["@id"]] == old
     assert contract_definition_id_for(old["@id"]) not in edc.contracts
@@ -397,7 +398,7 @@ def test_an_old_asset_with_a_contract_agreement_is_kept_but_not_offered():
     connector.sync(_listing(NODE))
     assert edc.snapshot() == before
 
-    connector.sync(_listing())
+    assert connector.sync(_listing())["failed"] == {NODE: "agreements kept"}
     assert edc.assets == {old["@id"]: old}
     assert edc.agreements == {old["@id"]}
 
@@ -413,17 +414,51 @@ def test_a_failed_move_keeps_the_old_asset_and_is_retried(failing, caplog):
     edc.failing.add(cd_id if failing == "contract" else old["@id"])
     connector = _connector(client=edc)
 
-    connector.sync(_listing(NODE))
+    summary = connector.sync(_listing(NODE))
 
+    assert summary["failed"] == {NODE: "old offer not withdrawn"}
     assert old["@id"] in edc.assets
     assert (cd_id in edc.contracts) == (failing == "contract")
     assert "incomplete" in caplog.text
     assert "agreements" not in caplog.text
 
     edc.failing.clear()
-    connector.sync(_listing(NODE))
+    assert connector.sync(_listing(NODE))["failed"] == {}
     assert old["@id"] not in edc.assets
     assert cd_id not in edc.contracts
+
+
+@pytest.mark.parametrize("failing", ["current", "old"])
+def test_an_edc_failure_is_reported_over_agreements_kept(failing):
+    """An unlisted node with offers under both ids: one is kept for an
+    agreement, the other cannot be withdrawn. The node is reported as
+    failed, whichever offer sync handles first (B3.4c)."""
+    current, old = _asset(NODE, DS_A, WS_A), _legacy(NODE, DS_A, WS_A)
+    broken, agreed = (current, old) if failing == "current" else (old, current)
+    edc = InMemoryEDC(current, old, agreements=[agreed["@id"]])
+    edc.failing.add(contract_definition_id_for(broken["@id"]))
+
+    summary = _connector(client=edc).sync(_listing())
+
+    assert summary["failed"] == {NODE: "EDC unpublish failed"}
+    assert current["@id"] in edc.assets and old["@id"] in edc.assets
+
+
+def test_a_failed_read_names_no_node_of_an_offer_without_a_workspace():
+    """An unlisted old offer without a workspace (it may be another
+    workspace's) whose read fails: sync is incomplete, but its node URI is
+    not reported (B3.4c)."""
+    old = _legacy(NODE, DS_A)
+    edc = InMemoryEDC(old)
+
+    def get_asset(asset_id):
+        raise EDCManagementClientError(f"Failed to get asset {asset_id}: HTTP 500")
+
+    edc.get_asset = get_asset
+    connector = _connector(client=edc)
+
+    assert connector.sync(_listing())["failed"] == {}
+    assert not connector.last_sync_complete
 
 
 def test_an_old_offer_stays_until_its_new_offer_is_published():
@@ -432,8 +467,9 @@ def test_an_old_offer_stays_until_its_new_offer_is_published():
     old = _legacy(MISSING, DS_A, WS_A)
     edc = InMemoryEDC(old)
 
-    _connector(client=edc).sync(_listing(MISSING))
+    summary = _connector(client=edc).sync(_listing(MISSING))
 
+    assert summary["failed"] == {MISSING: "not found"}
     assert _offered(edc, old["@id"])
     assert edc_asset_id(MISSING, DS_A, WS_A) not in edc.assets
 

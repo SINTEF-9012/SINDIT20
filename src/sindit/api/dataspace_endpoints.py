@@ -20,7 +20,13 @@ from sindit.common.semantic_knowledge_graph.rdf_model import (
     UnknownNodeClass,
     URIRefNode,
 )
-from sindit.dataspace.connector_dataspace import _extract_node_uris
+from sindit.dataspace.connector_dataspace import (
+    NOT_RUNNING,
+    PUBLISH_FAILED,
+    UNPUBLISH_FAILED,
+    UNPUBLISH_REASONS,
+    _extract_node_uris,
+)
 from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
@@ -430,13 +436,13 @@ def publish_nodes_to_dataspace(
             published: list[str] = []
             for node_uri, node in nodes.items():
                 if connector is None:
-                    failed[node_uri] = "dataspace not running"
+                    failed[node_uri] = NOT_RUNNING
                     continue
                 try:
                     connector.publish_node(node)
                 except Exception as e:  # noqa: BLE001
                     log_error("Dataspace %s: publishing %s failed", e, uri, node_uri)
-                    failed[node_uri] = "EDC publish failed"
+                    failed[node_uri] = PUBLISH_FAILED
                     if node_uri not in listed:
                         # The asset may have been created without its
                         # contract definition: not offered, and not listed.
@@ -463,7 +469,13 @@ def unpublish_nodes_from_dataspace(
 ) -> dict:
     """Remove nodes from ``dataspaceAssets`` and unpublish from EDC.
 
-    Runs after other writes in the workspace (B6.8)."""
+    The response lists the URIs ``requested``, those whose EDC asset was
+    deleted in ``unpublished``, and per other URI the reason in ``failed``
+    (``"not published"``, ``"agreements kept"`` for an asset a contract
+    agreement references, which is no longer offered, ``"owned by another
+    dataspace or workspace"``, ``"dataspace not running"`` or ``"EDC
+    unpublish failed"``); 200 also when some or all fail, as for publish
+    (B3.4c). Runs after other writes in the workspace (B6.8)."""
     ws = workspace
     # Under the write lock: loading may start a connector, which writes
     # its status and syncs its offers (B6.8).
@@ -492,21 +504,28 @@ def unpublish_nodes_from_dataspace(
             _key = _connector_key(ws.uri, str(ds_node.uri))
             connector = dataspace_connectors.get(_key)
             unpublished: list[str] = []
-            failure: Exception | None = None
-            if connector is not None:
-                for node_uri in payload.node_uris:
-                    # An asset kept for its agreements is not listed here
-                    # (decision 11). A failure does not stop the other
-                    # nodes' withdrawals; the first is answered afterwards.
-                    try:
-                        if connector.unpublish_node(node_uri) == "deleted":
-                            unpublished.append(node_uri)
-                    except Exception as e:  # noqa: BLE001
-                        log_error("Offer of a node not withdrawn", e)
-                        failure = failure or e
-            if failure is not None:
-                raise failure
-            return {"requested": payload.node_uris, "unpublished": unpublished}
+            failed: dict[str, str] = {}
+            for node_uri in dict.fromkeys(payload.node_uris):
+                if connector is None:
+                    failed[node_uri] = NOT_RUNNING
+                    continue
+                # An asset kept for its agreements is not unpublished
+                # (decision 11). A failure does not stop the other nodes.
+                try:
+                    outcome = connector.unpublish_node(node_uri)
+                except Exception as e:  # noqa: BLE001
+                    log_error("Offer of a node not withdrawn", e)
+                    failed[node_uri] = UNPUBLISH_FAILED
+                    continue
+                if outcome == "deleted":
+                    unpublished.append(node_uri)
+                else:
+                    failed[node_uri] = UNPUBLISH_REASONS[outcome]
+            return {
+                "requested": payload.node_uris,
+                "unpublished": unpublished,
+                "failed": failed,
+            }
         except Exception as e:
             raise api_error(e, "unpublishing from dataspace")
 
@@ -519,8 +538,11 @@ def sync_dataspace(
 ) -> dict:
     """Reconcile the EDC catalog with this dataspace's ``dataspaceAssets``.
 
-    Runs after other writes in the workspace, so it lists the nodes as a
-    publish, unpublish or node delete under way leaves them (B6.8)."""
+    Answers the counts ``local``, ``remote``, ``published`` and ``removed``,
+    and in ``failed`` the reason per node URI whose offer is not as listed
+    (``DataspaceConnector.sync``, B3.4c). Runs after other writes in the
+    workspace, so it lists the nodes as a publish, unpublish or node delete
+    under way leaves them (B6.8)."""
     ws = workspace
     # Under the write lock: loading may start a connector, which writes
     # its status and syncs its offers (B6.8).

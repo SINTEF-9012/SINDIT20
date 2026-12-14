@@ -2066,13 +2066,16 @@ def test_unpublish_keeps_an_asset_with_a_contract_agreement(published):
 
     assert response.status_code == 200
     assert response.json()["unpublished"] == []
+    assert response.json()["failed"] == {PUBLISHED: "agreements kept"}
     assert asset_id in FakeEDC.assets
     assert contract_definition_id_for(asset_id) not in FakeEDC.contracts
 
 
 def test_a_failed_withdrawal_does_not_stop_the_others(published, monkeypatch, caplog):
     """The first node's contract definition cannot be deleted: the second
-    node's offer is still withdrawn, then the request answers the error."""
+    node's offer is still withdrawn, and the first is reported in ``failed``
+    (B3.4c; before: the request answered 502 and nothing told which node
+    failed)."""
     api = published
     _publish(api, "alice", api.dataspace_uri, [UNPUBLISHED])
     first, second = (
@@ -2095,12 +2098,181 @@ def test_a_failed_withdrawal_does_not_stop_the_others(published, monkeypatch, ca
             api, "alice", api.dataspace_uri, [PUBLISHED, UNPUBLISHED]
         )
 
-    assert response.status_code == 502
-    # The URI a caller sent is not logged (B4.2).
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "requested": [PUBLISHED, UNPUBLISHED],
+        "unpublished": [UNPUBLISHED],
+        "failed": {PUBLISHED: "EDC unpublish failed"},
+    }
+    # The URI a caller sent is not logged (B4.2), nor the EDC's text.
     assert PUBLISHED not in caplog.text
+    assert "HTTP 500" not in response.text
     assert first in FakeEDC.assets
     assert second not in FakeEDC.assets
     assert _listed(api, "alice", api.dataspace_uri) == set()
+
+
+def _foreign_offer(api, node_uri):
+    """An asset at Alice's id for ``node_uri`` whose data address names
+    another workspace."""
+    asset = build_http_asset(
+        AbstractAsset(uri=node_uri),
+        sindit_api_base_url="http://sindit.invalid:9017",
+        dataspace_uri=api.dataspace_uri,
+        workspace_uri=api.workspaces["bob"],
+    )
+    asset_id = edc_asset_id(node_uri, api.dataspace_uri, api.workspaces["alice"])
+    asset["@id"] = asset["dataAddress"]["name"] = asset_id
+    FakeEDC.assets[asset_id] = asset
+    return asset_id
+
+
+def test_unpublish_reports_why_a_node_was_not_unpublished(published):
+    """B3.4c: each URI that was not unpublished has a fixed reason; a URI
+    sent twice is tried once."""
+    api = published
+    foreign = EX + "foreign"
+    foreign_id = _foreign_offer(api, foreign)
+
+    response = _unpublish_response(
+        api, "alice", api.dataspace_uri, [PUBLISHED, UNPUBLISHED, foreign, PUBLISHED]
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "requested": [PUBLISHED, UNPUBLISHED, foreign, PUBLISHED],
+        "unpublished": [PUBLISHED],
+        "failed": {
+            UNPUBLISHED: "not published",
+            foreign: "owned by another dataspace or workspace",
+        },
+    }
+    assert foreign_id in FakeEDC.assets
+
+
+def test_unpublish_withdraws_an_offer_a_failed_move_left_under_the_old_id(
+    published,
+):
+    """A failed move to the new ids left only the old offer: unpublish
+    withdraws it and reports the node unpublished (before: ``not published``
+    while the old offer stayed offered)."""
+    api = published
+    current = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
+    del FakeEDC.assets[current]
+    del FakeEDC.contracts[contract_definition_id_for(current)]
+    old = build_http_asset(
+        AbstractAsset(uri=PUBLISHED),
+        sindit_api_base_url="http://sindit.invalid:9017",
+        dataspace_uri=api.dataspace_uri,
+        workspace_uri=api.workspaces["alice"],
+    )
+    old["@id"] = old["dataAddress"]["name"] = legacy_edc_asset_id(PUBLISHED)
+    FakeEDC.assets[old["@id"]] = old
+    FakeEDC.contracts[contract_definition_id_for(old["@id"])] = {}
+
+    response = _unpublish_response(api, "alice", api.dataspace_uri, [PUBLISHED])
+
+    assert response.status_code == 200, response.text
+    assert response.json()["unpublished"] == [PUBLISHED]
+    assert response.json()["failed"] == {}
+    assert FakeEDC.assets == {} and FakeEDC.contracts == {}
+
+
+def test_unpublish_through_a_dataspace_that_does_not_run(published):
+    """The node leaves the list; its offer stays until the dataspace runs
+    and syncs, and the response says so (B3.4c; before: no reason)."""
+    api = published
+    api.registry.clear()
+    asset_id = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
+
+    response = _unpublish_response(api, "alice", api.dataspace_uri, [PUBLISHED])
+
+    assert response.status_code == 200, response.text
+    assert response.json()["unpublished"] == []
+    assert response.json()["failed"] == {PUBLISHED: "dataspace not running"}
+    assert _listed(api, "alice", api.dataspace_uri) == set()
+    assert asset_id in FakeEDC.assets
+
+
+def _sync_response(api, user, dataspace_uri):
+    response = api.client.post(
+        "/dataspace/sync", params={"uri": dataspace_uri}, headers=_auth(api, user)
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("missing", "not found"),
+        ("elsewhere", "owned by another dataspace or workspace"),
+        ("edc error", "EDC publish failed"),
+    ],
+)
+def test_sync_reports_why_a_listed_node_is_not_offered(
+    published, monkeypatch, case, reason
+):
+    """B3.4c: a listed node that sync could not publish has a fixed reason,
+    never the EDC's text."""
+    api = published
+    asset_id = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])
+    if case == "missing":
+        # Still listed, its triples gone: the real loader raises NodeNotFound.
+        graph = api.workspaces["alice"]
+        api.kg_service.dataset.update(
+            f"DELETE WHERE {{ GRAPH <{graph}> {{ <{PUBLISHED}> ?p ?o }} }}"
+        )
+    elif case == "elsewhere":
+        _foreign_offer(api, PUBLISHED)
+    else:
+        real_create = FakeEDC.create_asset
+
+        def create_asset(self, payload, may_replace=None):
+            if payload["@id"] == asset_id:
+                raise EDCManagementClientError("Failed to create asset: HTTP 500")
+            return real_create(self, payload, may_replace)
+
+        monkeypatch.setattr(FakeEDC, "create_asset", create_asset)
+
+    result = _sync_response(api, "alice", api.dataspace_uri)
+
+    assert result["failed"] == {PUBLISHED: reason}
+    assert result["published"] == 0
+
+
+@pytest.mark.parametrize("case", ["agreements kept", "EDC unpublish failed"])
+def test_sync_reports_why_an_unlisted_offer_stays(published, monkeypatch, case):
+    """B3.4c: an offer of a node no longer listed that sync did not delete
+    is reported by node URI: kept for an agreement, or the EDC failed."""
+    api = published
+    offer = build_http_asset(
+        AbstractAsset(uri=UNPUBLISHED),
+        sindit_api_base_url="http://sindit.invalid:9017",
+        dataspace_uri=api.dataspace_uri,
+        workspace_uri=api.workspaces["alice"],
+    )
+    FakeEDC.assets[offer["@id"]] = offer
+    if case == "agreements kept":
+        FakeEDC.agreed.add(offer["@id"])
+    else:
+        real = FakeEDC.delete_contract_definition
+
+        def delete_contract_definition(self, cd_id, strict=False):
+            if cd_id == contract_definition_id_for(offer["@id"]):
+                raise EDCManagementClientError("Failed to delete: HTTP 500")
+            return real(self, cd_id, strict)
+
+        monkeypatch.setattr(
+            FakeEDC, "delete_contract_definition", delete_contract_definition
+        )
+
+    result = _sync_response(api, "alice", api.dataspace_uri)
+
+    assert result["failed"] == {UNPUBLISHED: case}
+    assert result["published"] == 1
+    assert result["removed"] == 0
+    assert offer["@id"] in FakeEDC.assets
 
 
 def test_publish_to_a_dataspace_that_does_not_run_stores_nothing(fresh):
