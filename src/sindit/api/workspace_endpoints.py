@@ -1,6 +1,9 @@
 from fastapi import Depends, HTTPException, Query
 from sindit.authentication.models import Workspace
-from sindit.authentication.workspace_service import WorkspaceExists
+from sindit.authentication.workspace_service import (
+    UsernameCollisionError,
+    WorkspaceExists,
+)
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
@@ -163,5 +166,9 @@ def switch_workspace(
     except WorkspaceExists:
         # A fixed text, not logged: neither the name nor the account (B4.2).
         raise HTTPException(status_code=409, detail=WORKSPACE_EXISTS)
+    except UsernameCollisionError as e:
+        # Another account took the graph name after the login dependency
+        # checked it (concurrent first requests): refused as there (BE-13).
+        raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
         raise api_error(e, "setting workspace")

@@ -114,14 +114,14 @@ def test_service_concurrent_create_only_creates_once(registry_path):
     service = WorkspaceService()
     real_write = workspace_module.write_private_file
     writing, asked = threading.Event(), threading.Event()
+    overlapped = []
     service._lock = WatchedLock(service._lock, asked)
     outcomes = {}
 
     def held_write(path, data):
         if threading.current_thread() is service._lock.owner:
             writing.set()
-            asked.wait(5)
-            threading.Event().wait(0.05)  # let the second block on the lock
+            overlapped.append(asked.wait(5))
         real_write(path, data)
 
     def create(name):
@@ -143,7 +143,7 @@ def test_service_concurrent_create_only_creates_once(registry_path):
         second.join(10)
     finally:
         workspace_module.write_private_file = real_write
-    assert asked.is_set()  # they did overlap
+    assert overlapped == [True]  # the other asked while the write was held
     assert outcomes == {"first": "created", "second": "exists"}
     assert list(json.loads(registry_path.read_text())["alice"]) == ["Plant"]
 
@@ -323,6 +323,31 @@ def test_route_refused_account_is_403_and_creates_nothing(new_account, create_on
     assert new_account.loads == []
 
 
+@pytest.mark.parametrize("create_only", ["true", "false"])
+def test_route_account_refused_after_the_login_check_is_403(
+    new_account, monkeypatch, create_only
+):
+    """Concurrent first requests of two accounts with one graph name: the
+    other account's first workspace is stored after this request's login
+    check passed, so the registry refuses it when it creates; 403, not 500."""
+    owner = new_account.user["name"] + ".x"  # maps to the same graph name
+    new_account.user["name"] += "_x"
+    check = new_account.workspaces.check_account
+
+    def check_then_other_account_first(user):
+        check(user)
+        new_account.workspaces.create_workspace(User(username=owner), "Home")
+
+    monkeypatch.setattr(
+        new_account.workspaces, "check_account", check_then_other_account_first
+    )
+    response = switch(new_account, "Plant", create_only=create_only)
+    assert response.status_code == 403
+    assert "different username" in response.json()["detail"]
+    assert _registry(new_account) is None
+    assert new_account.loads == []
+
+
 @pytest.mark.parametrize("params", [{}, {"create_only": "false"}])
 def test_route_without_create_only_switches_as_before(routes, params):
     switch(routes, "Plant")
@@ -338,14 +363,13 @@ def test_route_concurrent_create_only_gives_one_200_and_one_409(routes, monkeypa
     """The first registry write is held until the other request has asked for
     the registry lock, so the two overlap."""
     real_write = workspace_module.write_private_file
-    asked = threading.Event()
+    asked, overlapped = threading.Event(), []
     lock = WatchedLock(routes.workspaces._lock, asked)
 
     def held_write(path, data):
         if lock.owner is None:
             lock.owner = threading.current_thread()
-            asked.wait(5)
-            threading.Event().wait(0.05)  # let the other block on the lock
+            overlapped.append(asked.wait(5))
         real_write(path, data)
 
     monkeypatch.setattr(routes.workspaces, "_lock", lock)
@@ -362,7 +386,7 @@ def test_route_concurrent_create_only_gives_one_200_and_one_409(routes, monkeypa
         thread.start()
     for thread in threads:
         thread.join(timeout=10)
-    assert asked.is_set()  # they did overlap
+    assert overlapped == [True]  # the other asked while the write was held
     assert sorted(statuses) == [200, 409]
     assert list(_stored(routes)) == ["Home", "Plant"]
     assert _current(routes.workspaces, routes.user["name"]) == "Plant"
