@@ -213,14 +213,14 @@ class DataspaceConnector(Connector):
         workspace (an asset without a workspace does not count)."""
         return asset_belongs_to(asset, self.uri, self.sindit_workspace_uri, strict=True)
 
-    def unpublish_node(self, node_uri: str, keep_agreements: bool = False) -> bool:
-        """Delete the offer of ``node_uri`` if this dataspace node published
-        it in this workspace; an asset with its id that anyone else
-        published, or none, is left alone (False).
-
-        With ``keep_agreements``, contract agreements are never deleted: an
-        asset one references keeps existing without its contract definition
-        (no longer offered; False), and a failed contract-definition delete
+    def unpublish_node(self, node_uri: str) -> str:
+        """Withdraw the offer of ``node_uri`` if this dataspace node published
+        it in this workspace: its contract definition, then the asset unless
+        a contract agreement references it (agreements are never deleted,
+        decision 11, BE-73). Returns ``deleted``, ``referenced`` (the asset
+        is kept for its agreements, no longer offered), ``absent`` (no asset,
+        or gone meanwhile) or ``elsewhere`` (an asset with its id that another
+        dataspace or workspace published, left alone). A failed EDC request
         raises ``EDCManagementClientError``."""
         asset_id = self._asset_id(node_uri)
         existing = self.client.get_asset(asset_id)
@@ -232,23 +232,34 @@ class DataspaceConnector(Connector):
                 asset_id,
                 "absent" if existing is None else "published elsewhere",
             )
-            return False
-        cd_id = contract_definition_id_for(asset_id)
-        if keep_agreements:
-            cd_deleted = self.client.delete_contract_definition(cd_id, strict=True)
-            outcome = self.client.delete_asset_unless_agreed(asset_id)
-            asset_deleted = outcome == "deleted"
-        else:
-            cd_deleted = self.client.delete_contract_definition(cd_id)
-            asset_deleted = self.client.delete_asset(asset_id)
+            return "absent" if existing is None else "elsewhere"
+        outcome = self._withdraw_asset(asset_id)
         logger.info(
-            "Unpublished SINDIT node %s " "(asset=%s, cd_deleted=%s, asset_deleted=%s)",
+            "Unpublished SINDIT node %s from dataspace %s (asset=%s, %s)",
             node_uri,
+            self.uri,
             asset_id,
-            cd_deleted,
-            asset_deleted,
+            outcome,
         )
-        return asset_deleted
+        return outcome
+
+    def _withdraw_asset(self, asset_id: str) -> str:
+        """Delete the contract definition of ``asset_id`` (strictly), then
+        the asset unless a contract agreement references it; never deletes
+        agreements (decision 11). Returns the asset's outcome (``deleted``,
+        ``absent``, ``referenced``); raises ``EDCManagementClientError``."""
+        self.client.delete_contract_definition(
+            contract_definition_id_for(asset_id), strict=True
+        )
+        outcome = self.client.delete_asset_unless_agreed(asset_id)
+        if outcome == "referenced":
+            logger.info(
+                "Dataspace %s: kept EDC asset %s for its contract agreements; "
+                "it is no longer offered",
+                self.uri,
+                asset_id,
+            )
+        return outcome
 
     def withdraw_offers(self, node_uris: Iterable[str]) -> list[str]:
         """Withdraw this dataspace node's offers of ``node_uris`` in this
@@ -256,12 +267,12 @@ class DataspaceConnector(Connector):
         a dataspace that is deleted, BE-20). Offers published by another
         dataspace node or workspace are left alone, and contract agreements
         are never deleted: an asset one references is kept, no longer
-        offered (decision 11 is open). Returns the URIs whose offers may
+        offered (decision 11). Returns the URIs whose offers may
         still be in the EDC because an EDC request failed."""
         failed = []
         for node_uri in node_uris:
             try:
-                self.unpublish_node(node_uri, keep_agreements=True)
+                self.unpublish_node(node_uri)
                 legacy_id = legacy_edc_asset_id(node_uri)
                 existing = self.client.get_asset(legacy_id)
                 if (
@@ -311,7 +322,9 @@ class DataspaceConnector(Connector):
           lost its in-memory store).
         - Re-publishes every locally listed node (the static API key never
           changes so this mainly serves to reconcile the EDC catalog).
-        - Removes any SINDIT-prefixed asset in the EDC that isn't listed.
+        - Removes any asset this node published in the EDC that isn't
+          listed: its contract definition, then the asset unless a contract
+          agreement references it (agreements are never deleted, decision 11).
         - Moves offers published under the id scheme before decision 4
           (:func:`legacy_edc_asset_id`) to the current ids: once a listed
           node is published under its current id, its old asset (read by id)
@@ -409,11 +422,9 @@ class DataspaceConnector(Connector):
                     complete = complete and outcome is not None
                 continue
             try:
-                self.client.delete_contract_definition(
-                    contract_definition_id_for(asset_id)
-                )
-                if self.client.delete_asset(asset_id):
-                    removed += 1
+                # Contract definition, then the asset unless an agreement
+                # references it (decision 11, BE-73).
+                removed += self._withdraw_asset(asset_id) == "deleted"
             except EDCManagementClientError as e:
                 log_error("Failed to remove orphan asset %s", e, asset_id)
                 complete = False
@@ -431,14 +442,11 @@ class DataspaceConnector(Connector):
     def _retire_legacy_asset(self, asset_id: str, node_uri: str | None) -> str | None:
         """Remove an offer under its pre-decision-4 id: its contract
         definition, then the asset unless a contract agreement references it
-        (agreements are never deleted here; decision 11 is open). Returns the
-        asset's outcome (``deleted``, ``absent``, ``referenced``), or None if
-        the EDC failed: then the asset stays and the next sync tries again."""
+        (agreements are never deleted, decision 11). Returns the asset's
+        outcome (``deleted``, ``absent``, ``referenced``), or None if the EDC
+        failed: then the asset stays and the next sync tries again."""
         try:
-            self.client.delete_contract_definition(
-                contract_definition_id_for(asset_id), strict=True
-            )
-            outcome = self.client.delete_asset_unless_agreed(asset_id)
+            outcome = self._withdraw_asset(asset_id)
         except EDCManagementClientError as e:
             log_error(
                 "Dataspace %s: moving old EDC asset %s is incomplete, retried "
@@ -448,14 +456,7 @@ class DataspaceConnector(Connector):
                 asset_id,
             )
             return None
-        if outcome == "referenced":
-            logger.info(
-                "Dataspace %s: kept old EDC asset %s for its contract "
-                "agreements; it is no longer offered",
-                self.uri,
-                asset_id,
-            )
-        else:
+        if outcome != "referenced":  # a kept asset is logged when kept
             logger.info(
                 "Dataspace %s: old EDC asset %s %s (now %s)",
                 self.uri,

@@ -122,7 +122,7 @@ def test_a_connector_without_a_workspace_changes_nothing():
     for listing in (_listing(), _listing(NODE)):
         with pytest.raises(ValueError):
             connector.sync(listing)
-    assert connector.unpublish_node(OTHER_NODE) is False
+    assert connector.unpublish_node(OTHER_NODE) == "elsewhere"
 
     assert edc.snapshot() == before
 
@@ -241,7 +241,6 @@ class InMemoryEDC:
     def __init__(self, *assets, agreements=(), page=None):
         self.assets, self.contracts = {}, {}
         self.agreements = set(agreements)
-        self.deleted_agreements = []
         self.failing = set()
         self.page = page
         for asset in assets:
@@ -294,13 +293,6 @@ class InMemoryEDC:
         if asset_id in self.agreements:
             return "referenced"
         return "deleted" if self.assets.pop(asset_id, None) else "absent"
-
-    def delete_asset(self, asset_id):
-        self._fail(asset_id)
-        if asset_id in self.agreements:
-            self.agreements.discard(asset_id)
-            self.deleted_agreements.append(asset_id)
-        return self.assets.pop(asset_id, None) is not None
 
     def snapshot(self):
         return json.dumps([self.assets, self.contracts, sorted(self.agreements)])
@@ -388,8 +380,8 @@ def test_sync_leaves_an_old_offer_another_workspace_wrote_last():
 
 
 def test_an_old_asset_with_a_contract_agreement_is_kept_but_not_offered():
-    """A partner's agreement on the old asset is not deleted (decision 11 is
-    open), also after the node is unpublished: the asset stays, without its
+    """A partner's agreement on the old asset is not deleted (decision 11),
+    also after the node is unpublished: the asset stays, without its
     contract definition; the node is offered under its new id."""
     old = _legacy(NODE, DS_A, WS_A)
     edc = InMemoryEDC(old, agreements=[old["@id"]])
@@ -408,7 +400,6 @@ def test_an_old_asset_with_a_contract_agreement_is_kept_but_not_offered():
     connector.sync(_listing())
     assert edc.assets == {old["@id"]: old}
     assert edc.agreements == {old["@id"]}
-    assert edc.deleted_agreements == []
 
 
 @pytest.mark.parametrize("failing", ["contract", "asset"])
@@ -469,7 +460,7 @@ def test_unpublish_leaves_an_asset_published_elsewhere():
     with pytest.raises(EDCAssetOwnedElsewhere):
         connector.publish_node(SimpleNamespace(uri=NODE))
 
-    assert connector.unpublish_node(NODE) is False
+    assert connector.unpublish_node(NODE) == "elsewhere"
 
     assert _offered(edc, foreign["@id"])
     assert edc.assets[foreign["@id"]] == foreign
@@ -479,7 +470,7 @@ def test_unpublish_deletes_its_own_offer():
     connector = _connector(client=InMemoryEDC())
     connector.publish_node(SimpleNamespace(uri=NODE))
 
-    assert connector.unpublish_node(NODE) is True
+    assert connector.unpublish_node(NODE) == "deleted"
 
     assert connector.client.assets == {}
     assert connector.client.contracts == {}
@@ -510,7 +501,6 @@ def test_withdraw_removes_only_its_own_offers_and_keeps_agreements():
     assert set(edc.assets) == {agreed} | {a["@id"] for a in foreign}
     assert not _offered(edc, agreed)
     assert all(_offered(edc, a["@id"]) for a in foreign)
-    assert edc.deleted_agreements == []
 
 
 @pytest.mark.parametrize("failing", ["contract", "asset", "old asset"])

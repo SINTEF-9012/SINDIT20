@@ -148,13 +148,6 @@ class FakeEDC:
         FakeEDC.deleted_at.append((self.endpoint, cd_id))
         return FakeEDC.contracts.pop(cd_id, None) is not None
 
-    def delete_asset(self, asset_id):
-        # The real client deletes the agreements of an asset that has some.
-        assert asset_id not in FakeEDC.agreed, "an agreement would be deleted"
-        FakeEDC.deleted.append(asset_id)
-        FakeEDC.deleted_at.append((self.endpoint, asset_id))
-        return FakeEDC.assets.pop(asset_id, None) is not None
-
     def delete_asset_unless_agreed(self, asset_id):
         if asset_id in FakeEDC.agreed:
             return "referenced"
@@ -1943,7 +1936,7 @@ def test_delete_on_a_cold_registry_withdraws_only_its_own_offers(fresh, old_offe
 
 
 def test_delete_keeps_an_asset_with_a_contract_agreement(published):
-    """Agreements are never deleted (decision 11 is open): the asset stays,
+    """Agreements are never deleted (decision 11): the asset stays,
     no longer offered."""
     api = published
     asset_id = edc_asset_id(PUBLISHED, api.dataspace_uri, api.workspaces["alice"])

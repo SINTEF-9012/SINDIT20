@@ -494,7 +494,9 @@ def unpublish_nodes_from_dataspace(
             unpublished: list[str] = []
             if connector is not None:
                 for node_uri in payload.node_uris:
-                    if connector.unpublish_node(node_uri):
+                    # An asset kept for its agreements is not listed here
+                    # (decision 11).
+                    if connector.unpublish_node(node_uri) == "deleted":
                         unpublished.append(node_uri)
             return {"requested": payload.node_uris, "unpublished": unpublished}
         except Exception as e:
