@@ -492,10 +492,20 @@ def unpublish_nodes_from_dataspace(
             _key = _connector_key(ws.uri, str(ds_node.uri))
             connector = dataspace_connectors.get(_key)
             unpublished: list[str] = []
+            failure: Exception | None = None
             if connector is not None:
                 for node_uri in payload.node_uris:
-                    if connector.unpublish_node(node_uri):
-                        unpublished.append(node_uri)
+                    # An asset kept for its agreements is not listed here
+                    # (decision 11). A failure does not stop the other
+                    # nodes' withdrawals; the first is answered afterwards.
+                    try:
+                        if connector.unpublish_node(node_uri) == "deleted":
+                            unpublished.append(node_uri)
+                    except Exception as e:  # noqa: BLE001
+                        log_error("Offer of a node not withdrawn", e)
+                        failure = failure or e
+            if failure is not None:
+                raise failure
             return {"requested": payload.node_uris, "unpublished": unpublished}
         except Exception as e:
             raise api_error(e, "unpublishing from dataspace")

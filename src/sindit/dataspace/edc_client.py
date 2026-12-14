@@ -11,6 +11,7 @@ so that retry / logging behaviour stays consistent with the rest of SINDIT.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Callable
 
@@ -178,13 +179,50 @@ class EDCManagementClient:
 
     # ----------------------------------------------------------------- assets
 
+    # Assets read per request; the EDC answers at most its default (50) to a
+    # query without a limit, so the listing pages (BE-64).
+    LIST_PAGE_SIZE = 50
+
     def list_assets(self, query: dict[str, Any] | None = None) -> list[dict]:
+        """Every asset matching ``query`` (a QuerySpec's other fields), read
+        page by page (``offset``/``limit``, ordered by id) until a short page
+        (BE-64). An
+        asset on two pages (the inventory changed meanwhile) is listed once;
+        a full page with no new asset (an EDC that ignores ``offset``)
+        raises :class:`EDCManagementClientError` rather than loop."""
+        assets: dict[str, dict] = {}
+        offset = 0
+        while True:
+            page = self._list_assets_page(query, offset, self.LIST_PAGE_SIZE)
+            new = 0
+            for asset in page:
+                key = asset.get("@id") if isinstance(asset, dict) else None
+                if not isinstance(key, str):
+                    key = json.dumps(asset, sort_keys=True, default=str)
+                if key not in assets:
+                    assets[key] = asset
+                    new += 1
+            if len(page) < self.LIST_PAGE_SIZE:
+                return list(assets.values())
+            if new == 0:
+                raise EDCManagementClientError(
+                    f"Failed to list assets: page at offset {offset} repeats "
+                    "earlier assets"
+                )
+            offset += len(page)
+
+    def _list_assets_page(
+        self, query: dict[str, Any] | None, offset: int, limit: int
+    ) -> list:
         body = {
             "@context": dict(self.DEFAULT_CONTEXT),
             "@type": "QuerySpec",
         }
         if query:
             body.update(query)
+        # Ordered by id, so pages neither overlap nor skip (EDC's SQL store
+        # orders by the asset id column, the in-memory one by the id field).
+        body.update(offset=offset, limit=limit, sortField="id", sortOrder="ASC")
         response = self._request(
             "POST", "/v3/assets/request", json_body=body, ok_statuses=(200,)
         )
@@ -262,8 +300,9 @@ class EDCManagementClient:
 
     def delete_asset_unless_agreed(self, asset_id: str) -> str:
         """Delete an asset unless a contract agreement references it; never
-        deletes agreements. Returns ``"deleted"``, ``"absent"`` or
-        ``"referenced"`` (kept); raises on any other answer."""
+        deletes agreements (decision 11: EDC answers 409 for an asset under
+        an agreement and has no agreement delete). Returns ``"deleted"``,
+        ``"absent"`` or ``"referenced"`` (kept); raises on any other answer."""
         response = self._request(
             "DELETE", f"/v3/assets/{asset_id}", ok_statuses=(200, 204, 404, 409)
         )
@@ -273,92 +312,6 @@ class EDCManagementClient:
                 f"Failed to delete asset {asset_id}: {_status(response)}"
             )
         return outcome[response.status_code]
-
-    def delete_asset(self, asset_id: str) -> bool:
-        response = self._request(
-            "DELETE", f"/v3/assets/{asset_id}", ok_statuses=(200, 204, 404, 409)
-        )
-        if response.status_code == 409:
-            # Asset is locked by one or more contract agreements. Delete them
-            # first, then retry.
-            agreements = self.list_agreements_for_asset(asset_id)
-            if not agreements:
-                logger.warning(
-                    "EDC asset %s blocked by agreement(s) but none found via query; "
-                    "asset will remain.",
-                    asset_id,
-                )
-                return False
-            for agreement in agreements:
-                agreement_id = agreement.get("@id")
-                if agreement_id:
-                    self.delete_agreement(agreement_id)
-            # Retry deletion now that agreements are gone.
-            retry = self._request(
-                "DELETE", f"/v3/assets/{asset_id}", ok_statuses=(200, 204, 404, 409)
-            )
-            if retry.status_code not in (200, 204):
-                logger.warning(
-                    "EDC asset %s still could not be deleted after removing %d "
-                    "agreement(s): %s",
-                    asset_id,
-                    len(agreements),
-                    _status(retry),
-                )
-                return False
-            return True
-        return response.status_code in (200, 204)
-
-    # -------------------------------------------------------- contract agreements
-
-    def list_agreements_for_asset(self, asset_id: str) -> list[dict]:
-        """Return all contract agreements whose ``assetId`` matches ``asset_id``."""
-        body = {
-            "@context": dict(self.DEFAULT_CONTEXT),
-            "@type": "QuerySpec",
-            "filterExpression": [
-                {
-                    "@type": "Criterion",
-                    "operandLeft": "assetId",
-                    "operator": "=",
-                    "operandRight": asset_id,
-                }
-            ],
-        }
-        try:
-            response = self._request(
-                "POST",
-                "/v3/contractagreements/request",
-                json_body=body,
-                ok_statuses=(200,),
-            )
-            if response.status_code != 200:
-                return []
-            data = response.json()
-            return data if isinstance(data, list) else data.get("@graph", []) or []
-        except EDCManagementClientError as e:
-            log_error(
-                "Failed to list agreements for asset %s",
-                e,
-                asset_id,
-                level=logging.WARNING,
-            )
-            return []
-
-    def delete_agreement(self, agreement_id: str) -> bool:
-        """Delete a contract agreement by id. Returns True on success."""
-        try:
-            response = self._request(
-                "DELETE",
-                f"/v3/contractagreements/{agreement_id}",
-                ok_statuses=(200, 204, 404),
-            )
-            return response.status_code in (200, 204)
-        except EDCManagementClientError as e:
-            log_error(
-                "Failed to delete agreement %s", e, agreement_id, level=logging.WARNING
-            )
-            return False
 
     # --------------------------------------------------------------- policies
 

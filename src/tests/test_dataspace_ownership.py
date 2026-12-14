@@ -73,10 +73,9 @@ class FakeEDC:
         self.deleted_cds.append(cd_id)
         return True
 
-    def delete_asset(self, asset_id):
+    def delete_asset_unless_agreed(self, asset_id):
         self.deleted_assets.append(asset_id)
-        self.assets.pop(asset_id, None)
-        return True
+        return "deleted" if self.assets.pop(asset_id, None) else "absent"
 
 
 def test_sync_removes_only_own_orphans():
