@@ -2959,9 +2959,7 @@ def test_a_start_queued_at_shutdown_starts_nothing(fresh, monkeypatch):
         assert running.thread.is_alive()
 
 
-def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(
-    fresh, monkeypatch
-):
+def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(fresh, monkeypatch):
     """!77 round 2: a start that is connecting when the app shuts down
     connects after the shutdown's stop; its connector is stopped again when
     the start returns, and writes no status."""
