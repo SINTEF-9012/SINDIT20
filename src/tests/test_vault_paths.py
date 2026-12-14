@@ -75,6 +75,8 @@ class FakeKV:
     def __init__(self):
         self.data = {}
         self.calls = []
+        # KV checks and writes a check-and-set write as one step.
+        self.lock = threading.Lock()
 
     def read_secret_version(self, path, raise_on_deleted_version=None):
         self.calls.append(("read", path))
@@ -82,9 +84,14 @@ class FakeKV:
             raise hvac.exceptions.InvalidPath()
         return {"data": {"data": {"value": self.data[path]}}}
 
-    def create_or_update_secret(self, path, secret):
-        self.calls.append(("write", path))
-        self.data[path] = secret["value"]
+    def create_or_update_secret(self, path, secret, cas=None):
+        self.calls.append(("write", path) if cas is None else ("write", path, cas))
+        with self.lock:
+            if cas is not None and cas != (1 if path in self.data else 0):
+                raise hvac.exceptions.InvalidRequest(
+                    errors=["check-and-set parameter did not match the current version"]
+                )
+            self.data[path] = secret["value"]
 
     def read_secret_metadata(self, path):
         self.calls.append(("metadata", path))
@@ -904,6 +911,195 @@ def test_delete_route_never_logs_the_path_or_the_username(routes, caplog, path, 
         assert all(text not in m for m in messages)
 
 
+# ------------------------------------- create-only POST /vault/secret (B8.1)
+
+EXISTS = {"detail": "A secret is already stored at this path"}
+
+
+def store(routes, path, value, **body):
+    return routes.client.post(
+        "/vault/secret", json={"secret_path": path, "secret_value": value, **body}
+    )
+
+
+def test_file_vault_create_only_stores_a_free_path_and_keeps_a_stored_one(tmp_path):
+    vault = FsVault(str(tmp_path / "vault.properties"))
+    assert vault.storeSecret("conn/pass", "first", create_only=True) is True
+    before = (tmp_path / "vault.properties").read_bytes()
+    with pytest.raises(vault_module.SecretExists) as raised:
+        vault.storeSecret("conn/pass", "second", create_only=True)
+    assert "conn/pass" not in str(raised.value)
+    assert vault.resolveSecret("conn/pass") == "first"
+    assert (tmp_path / "vault.properties").read_bytes() == before
+    assert FsVault(str(tmp_path / "vault.properties")).resolveSecret("conn/pass") == (
+        "first"
+    )
+    vault.storeSecret("conn/pass", "replaced")
+    assert vault.resolveSecret("conn/pass") == "replaced"
+
+
+def test_file_vault_concurrent_create_only_stores_one(tmp_path):
+    """Each store's look-up waits until the other store has looked up too (or
+    0.5 s): with the check inside the vault's lock, the second store waits for
+    the lock and finds the first one's secret; a check outside it would let
+    both find the path free and both store."""
+    vault = FsVault(str(tmp_path / "vault.properties"))
+    get = vault.configs.get
+    both_looked, lookups = threading.Event(), []
+
+    def slow_get(key, *args):
+        result = get(key, *args)
+        lookups.append(key)
+        if len(lookups) == 2:
+            both_looked.set()
+        both_looked.wait(timeout=0.5)
+        return result
+
+    vault.configs.get = slow_get
+    outcomes = []
+
+    def create(value):
+        try:
+            vault.storeSecret("conn/pass", value, create_only=True)
+            outcomes.append(("stored", value))
+        except vault_module.SecretExists:
+            outcomes.append(("exists", value))
+
+    threads = [threading.Thread(target=create, args=(v,)) for v in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert sorted(outcome for outcome, _ in outcomes) == ["exists", "stored"]
+    stored = next(value for outcome, value in outcomes if outcome == "stored")
+    reopened = FsVault(str(tmp_path / "vault.properties"))
+    assert reopened.resolveSecret("conn/pass") == stored
+
+
+def test_hashicorp_create_only_is_a_check_and_set_write(hashicorp, kv):
+    alice = hashicorp.get_vault("alice")
+    assert alice.storeSecret("new/secret", "v", create_only=True) is True
+    with pytest.raises(vault_module.SecretExists):
+        alice.storeSecret("key", "other", create_only=True)
+    assert kv.data["alice/key"] == "alice-key"
+    alice.storeSecret("key", "replaced")
+    assert kv.data["alice/key"] == "replaced"
+    # One request each, no read before the write; cas only with create_only.
+    assert kv.calls == [
+        ("write", "alice/new/secret", 0),
+        ("write", "alice/key", 0),
+        ("write", "alice/key"),
+    ]
+
+
+def test_hashicorp_create_only_passes_other_invalid_requests_on(
+    hashicorp, kv, monkeypatch
+):
+    def refuse(path, secret, cas=None):
+        raise hvac.exceptions.InvalidRequest(errors=["invalid data"])
+
+    monkeypatch.setattr(kv, "create_or_update_secret", refuse)
+    with pytest.raises(hvac.exceptions.InvalidRequest):
+        hashicorp.get_vault("alice").storeSecret("new/secret", "v", create_only=True)
+
+
+@pytest.fixture(params=["hashicorp", "file"])
+def both_vaults(request):
+    """The routes with HashiCorp Vault, then with the file vault; each with
+    ``alice``'s ``conn/pass`` stored. ``stored(path)`` reads her secret."""
+    if request.param == "file":
+        routes = request.getfixturevalue("fs_routes")
+        routes.stored = routes.fs.get_vault("alice").resolveSecret
+    else:
+        routes = request.getfixturevalue("routes")
+        routes.stored = lambda path: routes.kv.data.get(f"alice/{path}")
+    return routes
+
+
+def test_store_route_create_only_stores_a_free_path(both_vaults):
+    response = store(both_vaults, "new/secret", "v", create_only=True)
+    assert response.status_code == 200
+    assert response.json() == {"result": True}
+    assert both_vaults.stored("new/secret") == "v"
+
+
+def test_store_route_create_only_keeps_a_stored_secret_with_409(both_vaults):
+    response = store(both_vaults, "conn/pass", "other", create_only=True)
+    assert response.status_code == 409
+    assert response.json() == EXISTS
+    assert both_vaults.stored("conn/pass") == "alice-conn"
+
+
+@pytest.mark.parametrize("body", [{}, {"create_only": False}])
+def test_store_route_without_create_only_still_replaces(both_vaults, body):
+    response = store(both_vaults, "conn/pass", "replaced", **body)
+    assert response.status_code == 200
+    assert both_vaults.stored("conn/pass") == "replaced"
+
+
+def test_store_route_concurrent_create_only_gives_one_200_and_one_409(both_vaults):
+    barrier = threading.Barrier(2)
+    statuses = []
+
+    def create(value):
+        barrier.wait(timeout=5)
+        response = store(both_vaults, "race/secret", value, create_only=True)
+        statuses.append((response.status_code, value))
+
+    threads = [threading.Thread(target=create, args=(v,)) for v in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert sorted(status for status, _ in statuses) == [200, 409]
+    stored = next(value for status, value in statuses if status == 200)
+    assert both_vaults.stored("race/secret") == stored
+
+
+def test_store_route_create_only_keeps_the_other_answers(routes, monkeypatch):
+    assert store(routes, "../bob/conn/pass", "v", create_only=True).status_code == (400)
+    assert routes.kv.calls == []
+
+    def unreachable(path, secret, cas=None):
+        raise requests.ConnectionError("vault.internal:8200")
+
+    monkeypatch.setattr(routes.kv, "create_or_update_secret", unreachable)
+    response = store(routes, "new/secret", "v", create_only=True)
+    assert response.status_code == 503
+    assert "vault.internal" not in response.text
+
+
+def test_file_vault_store_route_create_only_write_error_is_500(
+    fs_routes, monkeypatch, tmp_path
+):
+    def refuse(path, content):
+        raise OSError(28, "No space left on device", path)
+
+    monkeypatch.setattr(vault_module, "write_private_file", refuse)
+    response = store(fs_routes, "new/secret", "v", create_only=True)
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Vault storage error"}
+    assert fs_routes.fs.get_vault("alice").resolveSecret("new/secret") is None
+
+
+def test_store_route_409_logs_neither_the_path_nor_the_username(both_vaults, caplog):
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        response = store(both_vaults, "conn/pass", "other-value", create_only=True)
+    assert response.status_code == 409
+    messages = [r.getMessage() for r in caplog.records if r.name.startswith("sindit")]
+    for text in ("conn/pass", "other-value", "alice"):
+        assert all(text not in m for m in messages)
+
+
+def test_store_route_documents_create_only_and_the_409(routes):
+    spec = routes.client.get("/openapi.json").json()
+    store_spec = spec["paths"]["/vault/secret"]["post"]
+    example = store_spec["responses"]["409"]["content"]["application/json"]
+    assert example["example"] == EXISTS
+    fields = spec["components"]["schemas"]["StoreSecretRequest"]["properties"]
+    assert fields["create_only"]["default"] is False
+
+
 # ------------------------------------------------- opt-in: a dev Vault server
 
 DEV_VAULT_URL = os.environ.get("SINDIT_TEST_VAULT_URL")
@@ -937,6 +1133,8 @@ def test_listing_against_a_dev_vault():
         with pytest.raises(ValueError):
             service.get_vault(owner).resolveSecret(f"../{neighbour}/key")
         assert service.get_vault(owner).resolveSecret("no/such") is None
+        with pytest.raises(vault_module.SecretExists):
+            service.get_vault(owner).storeSecret("key", "other", create_only=True)
     finally:
         for user, paths in stored.items():
             for path in paths:
