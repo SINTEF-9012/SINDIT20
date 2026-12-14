@@ -21,6 +21,7 @@ with temporary user, workspace and vault files.
 """
 
 import asyncio
+import copy
 import importlib
 import json
 import logging
@@ -2136,7 +2137,7 @@ def test_publish_reports_an_asset_owned_elsewhere(published, owner):
     listed."""
     api = published
     foreign_id = _foreign_offer(api, UNPUBLISHED, owner)
-    foreign = FakeEDC.assets[foreign_id]
+    foreign = copy.deepcopy(FakeEDC.assets[foreign_id])
 
     result = _publish_response(api, "alice", api.dataspace_uri, [UNPUBLISHED])
 
