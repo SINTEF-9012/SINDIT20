@@ -4088,12 +4088,19 @@ def test_a_changed_topic_is_unsubscribed_unless_another_property_uses_it(
 # of the connection still uses it.
 
 
-def test_deleting_a_streaming_property_unsubscribes_its_topic(streaming):
+def test_deleting_a_streaming_property_unsubscribes_its_topic(
+    streaming, monkeypatch
+):
     """Alice deletes her only property on TOPIC: her connection unsubscribes
     it and keeps running. Bob's property with the same URI keeps its
     subscription."""
     api = streaming
     bob_connector = api.connectors.connections[_key(api, "bob", CONNECTION)]
+    disconnects = []
+    monkeypatch.setattr(
+        api.connector.client, "disconnect", lambda: disconnects.append(True)
+    )
+    assert TOPIC in api.connector.client.subscribed
 
     _delete(api, "alice", PROPERTY)
 
@@ -4101,7 +4108,7 @@ def test_deleting_a_streaming_property_unsubscribes_its_topic(streaming):
     assert PROPERTY not in api.connector._observers
     assert _key(api, "alice", PROPERTY) not in api.connectors.properties
     assert api.connectors.connections[_key(api, "alice", CONNECTION)] is api.connector
-    assert not api.connector.retired
+    assert not api.connector.retired and disconnects == []
     assert TOPIC in bob_connector.client.subscribed
     assert bob_connector._observers[PROPERTY] is api.bob_prop
 
