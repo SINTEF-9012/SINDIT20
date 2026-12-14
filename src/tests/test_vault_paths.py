@@ -960,20 +960,20 @@ def test_file_vault_concurrent_create_only_stores_one(tmp_path):
 
     def create(value):
         try:
-            outcomes.append(vault.storeSecret("conn/pass", value, create_only=True))
+            vault.storeSecret("conn/pass", value, create_only=True)
+            outcomes.append(("stored", value))
         except vault_module.SecretExists:
-            outcomes.append("exists")
+            outcomes.append(("exists", value))
 
     threads = [threading.Thread(target=create, args=(v,)) for v in ("a", "b")]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=5)
-    assert sorted(outcomes, key=str) == [True, "exists"]
-    assert FsVault(str(tmp_path / "vault.properties")).resolveSecret("conn/pass") in (
-        "a",
-        "b",
-    )
+    assert sorted(outcome for outcome, _ in outcomes) == ["exists", "stored"]
+    stored = next(value for outcome, value in outcomes if outcome == "stored")
+    reopened = FsVault(str(tmp_path / "vault.properties"))
+    assert reopened.resolveSecret("conn/pass") == stored
 
 
 def test_hashicorp_create_only_is_a_check_and_set_write(hashicorp, kv):
@@ -1043,15 +1043,17 @@ def test_store_route_concurrent_create_only_gives_one_200_and_one_409(both_vault
 
     def create(value):
         barrier.wait(timeout=5)
-        statuses.append(store(both_vaults, "race/secret", value, create_only=True))
+        response = store(both_vaults, "race/secret", value, create_only=True)
+        statuses.append((response.status_code, value))
 
     threads = [threading.Thread(target=create, args=(v,)) for v in ("a", "b")]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=10)
-    assert sorted(r.status_code for r in statuses) == [200, 409]
-    assert both_vaults.stored("race/secret") in ("a", "b")
+    assert sorted(status for status, _ in statuses) == [200, 409]
+    stored = next(value for status, value in statuses if status == 200)
+    assert both_vaults.stored("race/secret") == stored
 
 
 def test_store_route_create_only_keeps_the_other_answers(routes, monkeypatch):

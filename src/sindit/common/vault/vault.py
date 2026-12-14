@@ -292,8 +292,8 @@ class HashiCorpVault(Vault):
 
     def storeSecret(self, secretPath, secretValue, create_only=False) -> bool:
         """With *create_only*, a check-and-set write with ``cas=0``: KV
-        refuses it when the path has metadata (what LIST shows, also a path
-        whose versions are only soft-deleted), so the check and the write are
+        refuses it once a version has been written at the path (also one only
+        soft-deleted, which LIST still shows), so the check and the write are
         one step in Vault, for every backend process (B8.1)."""
         check_secret_path(secretPath)
         options = {"cas": 0} if create_only else {}
