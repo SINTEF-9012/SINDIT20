@@ -1,10 +1,15 @@
 from sindit.connectors.setup_connectors import (
     collect_queued_work,
     initialize_connections_and_properties,
+    plan_startup_loading,
     refresh_connection,
     refresh_property,
+    start_all_connections,
+    startup_loading,
     when_all_ended,
 )
+from sindit.initialize_authentication import workspaceService
+from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
 
@@ -16,6 +21,7 @@ from sindit.api.authentication_endpoints import (
 )
 from fastapi import Depends, BackgroundTasks, HTTPException
 from fastapi.concurrency import run_in_threadpool
+import asyncio
 import threading
 
 # The refreshes running, one per caller and workspace: (username, workspace
@@ -24,6 +30,58 @@ import threading
 # (BE-57).
 _refreshes_running: set[tuple[str, str]] = set()
 _refresh_lock = threading.Lock()
+
+
+# Set to stop the startup loading of the current app start (B7.1).
+_startup_stop = threading.Event()
+
+
+def _start_connections_at_startup() -> None:
+    """Start the connections and properties of every stored workspace when
+    the app starts, so their values update after a restart before the owner
+    signs in (B7.1).
+
+    The workspaces are read here (refused accounts left out); their
+    connections are loaded in the background (``start_all_connections``: a
+    few workspaces at a time, each bound to its workspace graph, secrets from
+    its owner's vault), so startup does not wait for GraphDB, the vault or a
+    broker. One that fails is logged and left to the refresh routes. A
+    refresh of a workspace whose startup loading runs waits for it.
+    """
+    global _startup_stop
+    _startup_stop.set()  # an earlier app start's loading, if any
+    _startup_stop = stop = threading.Event()
+    workspaces = []
+    try:
+        stored = workspaceService.stored_workspaces()
+    except Exception as e:  # noqa: BLE001
+        log_error("Connections not started at startup", e)
+        stored = []
+    for username, workspace_uri in stored:
+        try:
+            kg = sindit_kg_connector.for_graph(workspace_uri.strip())
+        except Exception as e:  # noqa: BLE001
+            log_error("Connections of a stored workspace not started", e)
+            continue
+        workspaces.append((username, kg))
+    loads = plan_startup_loading(kg.get_graph_uri() for _, kg in workspaces)
+    threading.Thread(
+        target=start_all_connections,
+        args=(workspaces,),
+        kwargs={"stop": stop, "loads": loads},
+        name="connection-startup",
+        daemon=True,
+    ).start()
+    logger.info("Starting the connections of %d workspace(s)", len(workspaces))
+
+
+def _stop_startup_loading() -> None:
+    _startup_stop.set()
+
+
+# Starlette 1.x has no app-level event handlers; FastAPI keeps them on its router.
+app.router.add_event_handler("startup", _start_connections_at_startup)
+app.router.add_event_handler("shutdown", _stop_startup_loading)
 
 
 def _refresh_key(workspace: RequestWorkspace) -> tuple[str, str]:
@@ -46,11 +104,13 @@ def _collecting(collected: list, refresh) -> None:
         refresh()
 
 
-def _refresh_task(key: tuple[str, str], name: str, refresh):
-    """The background task running ``refresh``: the refresh counts as
-    running until the work it queued or relies on has ended (connection
-    starts with their handshake, property updates), so a client polling the
-    status then reads their outcome (X-05)."""
+def _refresh_task(key: tuple[str, str], name: str, refresh, graph_uri: str):
+    """The background task running ``refresh`` in workspace ``graph_uri``:
+    the refresh counts as running until the work it queued or relies on has
+    ended (connection starts with their handshake, property updates), so a
+    client polling the status then reads their outcome (X-05). While the
+    startup loading of the workspace runs, it waits for it first (on the
+    event loop), so it does not start the same connections again (B7.1)."""
 
     def ended():
         logger.info(f"{name} completed")
@@ -60,6 +120,10 @@ def _refresh_task(key: tuple[str, str], name: str, refresh):
     async def run():
         queued = []
         try:
+            loading = startup_loading(graph_uri)
+            if loading is not None and not loading.done():
+                logger.info(f"{name} waits for the startup loading")
+                await asyncio.wrap_future(loading)
             logger.info(f"Starting {name}")
             await run_in_threadpool(_collecting, queued, refresh)
         except Exception as e:
@@ -147,7 +211,10 @@ async def refresh_connections_and_properties(
 
     background_tasks.add_task(
         _refresh_task(
-            key, f"connections/properties refresh (replace={replace})", refresh
+            key,
+            f"connections/properties refresh (replace={replace})",
+            refresh,
+            workspace.kg.get_graph_uri(),
         )
     )
 
@@ -272,7 +339,10 @@ def refresh_connection_by_uri(
 
     background_tasks.add_task(
         _refresh_task(
-            key, f"refresh of connection {connection_uri} (replace={replace})", refresh
+            key,
+            f"refresh of connection {connection_uri} (replace={replace})",
+            refresh,
+            workspace.kg.get_graph_uri(),
         )
     )
 
@@ -364,7 +434,10 @@ def refresh_property_by_uri(
 
     background_tasks.add_task(
         _refresh_task(
-            key, f"refresh of property {property_uri} (replace={replace})", refresh
+            key,
+            f"refresh of property {property_uri} (replace={replace})",
+            refresh,
+            workspace.kg.get_graph_uri(),
         )
     )
 

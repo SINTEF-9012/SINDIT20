@@ -2,7 +2,7 @@ import contextlib
 import contextvars
 import logging
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 
 from sindit.knowledge_graph.graph_model import (
     AbstractAssetProperty,
@@ -18,7 +18,7 @@ from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
-from sindit.util.log import log_error, logger
+from sindit.util.log import account_ref, log_error, logger
 from sindit.util.outbound import DestinationRefused
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
@@ -961,6 +961,93 @@ def initialize_connections_and_properties(
             kg_connector=kg_connector,
             reload=True,
         )
+
+
+# Workspaces whose connections and properties are loaded at the same time at
+# startup (B7.1).
+STARTUP_WORKERS = 4
+
+# Per workspace graph, resolved when the startup loading of the workspace's
+# connections and properties has returned (B7.1): by then each of them is
+# built, or its update or start is under way and holds its ticket or
+# ``start_lock``. Replaced at each app start. Its own lock: a refresh reads
+# it on the event loop.
+_startup_loads: dict[str, Future] = {}
+_startup_lock = threading.Lock()
+
+
+def plan_startup_loading(graph_uris) -> dict[str, Future]:
+    """Register a startup loading for each workspace graph in ``graph_uris``
+    (replacing those of an earlier app start, which are resolved) and return
+    them, by graph URI."""
+    loads = {uri: Future() for uri in graph_uris}
+    with _startup_lock:
+        earlier = list(_startup_loads.values())
+        _startup_loads.clear()
+        _startup_loads.update(loads)
+    for load in earlier:
+        _resolve(load)
+    return loads
+
+
+def startup_loading(graph_uri: str) -> Future | None:
+    """The startup loading of workspace ``graph_uri`` (resolved once it has
+    returned), or None if none was planned."""
+    with _startup_lock:
+        return _startup_loads.get(graph_uri)
+
+
+def _resolve(load: Future | None) -> None:
+    if load is not None and not load.done():
+        try:
+            load.set_result(None)
+        except InvalidStateError:
+            pass  # resolved meanwhile
+
+
+def start_all_connections(
+    workspaces: list[tuple[str, SINDITKGConnector]],
+    *,
+    stop: threading.Event,
+    loads: dict[str, Future],
+) -> None:
+    """Start the connections and properties of ``workspaces`` (owner, bound
+    connector) at startup, ``STARTUP_WORKERS`` workspaces at a time, as a
+    refresh without ``replace`` does (``initialize_connections_and_properties``:
+    owner's vault, outbound policy, tickets), with starts queued in the
+    connection pool. A workspace that fails is logged and left to the refresh
+    routes; nothing is tried again. The load of a workspace in ``loads`` (by
+    graph URI) is resolved when its loading has returned or was skipped.
+    Workspaces not begun when ``stop`` is set are skipped. Never raises
+    (B7.1)."""
+
+    def load(username: str, kg: SINDITKGConnector) -> None:
+        try:
+            if stop.is_set():
+                return
+            initialize_connections_and_properties(
+                replace=False,
+                async_start=True,
+                username=username,
+                kg_connector=kg,
+            )
+        except Exception as e:  # noqa: BLE001
+            log_error(
+                "Connections of a workspace of account %s not started at startup",
+                e,
+                account_ref(username or ""),
+            )
+        finally:
+            _resolve(loads.get(kg.get_graph_uri()))
+
+    pool = ThreadPoolExecutor(STARTUP_WORKERS, thread_name_prefix="connection-start")
+    try:
+        for username, kg in workspaces:
+            pool.submit(load, username, kg)
+    finally:
+        pool.shutdown(wait=True)
+        for future in loads.values():
+            _resolve(future)
 
 
 def refresh_connection(
