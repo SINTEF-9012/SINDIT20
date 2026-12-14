@@ -35,6 +35,7 @@ connector's ``on_message`` callback, as paho's network thread does.
 """
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import json
@@ -2873,12 +2874,12 @@ def test_every_stored_workspace_starts_its_connections_at_startup(fresh, monkeyp
     for user in USERS:
         _store_connection_and_property(api, user)
 
-    with TestClient(api.app):
+    with TestClient(api.app):  # running: shutdown stops the connectors (B7.3)
         for user in USERS:
             _startup_loading_ended(api, user)
 
-    for user in USERS:
-        _started(api, user)
+        for user in USERS:
+            _started(api, user)
 
 
 def _loop_until_disconnected(monkeypatch):
@@ -2959,10 +2960,14 @@ def test_a_start_queued_at_shutdown_starts_nothing(fresh, monkeypatch):
         assert running.thread.is_alive()
 
 
-def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(fresh, monkeypatch):
-    """!77 round 2: a start that is connecting when the app shuts down
-    connects after the shutdown's stop; its connector is stopped again when
-    the start returns, and writes no status."""
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(
+    fresh, monkeypatch, restarted
+):
+    """!77 rounds 2 and 3: a start that is connecting when the app shuts
+    down connects after the shutdown's stop; its connector is stopped again
+    when the start returns, also when the app has started again meanwhile,
+    and writes no status."""
     api = fresh
     _loop_until_disconnected(monkeypatch)
     pool = QueuedPool()
@@ -2982,15 +2987,20 @@ def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(fresh, monkeyp
         start = threading.Thread(target=pool.drain, daemon=True)
         start.start()
         assert connecting.wait(timeout=MEET_TIMEOUT)
-    connect.set()
-    start.join(timeout=MEET_TIMEOUT)
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
 
-    assert not start.is_alive()
-    assert connector.client.connects == 1
-    assert connector.client.disconnected.is_set()
-    connector.thread.join(timeout=MEET_TIMEOUT)
-    assert not connector.thread.is_alive()
-    assert _node(api, "alice", CONNECTION).isConnected is not False
+    with contextlib.ExitStack() as app:
+        if restarted:
+            app.enter_context(TestClient(api.app))
+        connect.set()
+        start.join(timeout=MEET_TIMEOUT)
+
+        assert not start.is_alive()
+        assert connector.client.connects == 1
+        assert connector.client.disconnected.is_set()
+        connector.thread.join(timeout=MEET_TIMEOUT)
+        assert not connector.thread.is_alive()
+        assert _node(api, "alice", CONNECTION).isConnected is not False
 
 
 def test_a_workspace_failing_at_startup_does_not_stop_the_others(
@@ -3084,12 +3094,13 @@ def test_a_refresh_during_the_startup_loading_does_not_start_twice(fresh, monkey
             signing_in.join(timeout=MEET_TIMEOUT)
         _startup_loading_ended(api, "alice")
 
-    assert responses[0].status_code == 200, responses[0].text
-    assert loading_ended_first == [True]
-    connector = _started(api, "alice")
-    assert connects == ["alice.invalid"]
-    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is connector
-    assert _refresh_running(api, "alice") is False
+        assert responses[0].status_code == 200, responses[0].text
+        assert loading_ended_first == [True]
+        connector = _started(api, "alice")
+        assert connects == ["alice.invalid"]
+        key = _key(api, "alice", CONNECTION)
+        assert api.connectors.connections[key] is connector
+        assert _refresh_running(api, "alice") is False
 
 
 def test_a_refresh_does_not_restart_a_connection_accepted_after_its_check(

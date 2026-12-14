@@ -188,18 +188,31 @@ def allow_connector_starts() -> None:
 def stop_all_connectors() -> None:
     """Stop every registered connector at the app's shutdown (B7.3), each
     through its own ``stop``: an MQTT client disconnects from its broker once
-    the message it is handling has been written. Retired first, so no status
-    is written (the stored ``isConnected`` stays, and shutdown sends GraphDB
-    nothing); the registries are left as they are, as the process ends.
-    From now on no connector starts (``_start_and_check``), and one whose
-    start was under way is stopped again when its start returns. Never
-    raises."""
+    the message it is handling has been written. Each is taken out of the
+    registry under a ticket of its own and retired, as a replaced connector
+    is (``_retire_connector``: no status write, so the stored ``isConnected``
+    stays and shutdown sends GraphDB nothing; its properties wait to be
+    rebuilt with the connection). So an older request does not install or
+    start it again, and a start of it under way stops it again when it
+    returns, also after a later startup. No connector starts until the next
+    startup (``allow_connector_starts``). Never raises."""
     with _registry_lock:
         _shut_down.set()
-        running = list(connections.values())
-    for connector in running:
-        _retire(connector)
-        _stop_quietly(connector)
+        keys = list(connections)
+    for key in keys:
+        ticket = _connection_tickets.take(key)
+        try:
+            with _registry_lock:
+                connector = connections.pop(key, None)
+                if connector is not None:
+                    _retire(connector)
+        finally:
+            _connection_tickets.release(key, ticket)
+        if connector is not None:
+            try:
+                _retire_connector(key, connector)
+            except Exception as e:  # noqa: BLE001
+                log_error("Could not stop connector %s", e, connector.uri)
 
 
 def _load_optional(kg: SINDITKGConnector, uri: str):
