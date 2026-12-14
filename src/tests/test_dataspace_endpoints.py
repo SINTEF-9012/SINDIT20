@@ -2070,7 +2070,7 @@ def test_unpublish_keeps_an_asset_with_a_contract_agreement(published):
     assert contract_definition_id_for(asset_id) not in FakeEDC.contracts
 
 
-def test_a_failed_withdrawal_does_not_stop_the_others(published, monkeypatch):
+def test_a_failed_withdrawal_does_not_stop_the_others(published, monkeypatch, caplog):
     """The first node's contract definition cannot be deleted: the second
     node's offer is still withdrawn, then the request answers the error."""
     api = published
@@ -2090,11 +2090,14 @@ def test_a_failed_withdrawal_does_not_stop_the_others(published, monkeypatch):
         FakeEDC, "delete_contract_definition", delete_contract_definition
     )
 
-    response = _unpublish_response(
-        api, "alice", api.dataspace_uri, [PUBLISHED, UNPUBLISHED]
-    )
+    with caplog.at_level(logging.DEBUG):
+        response = _unpublish_response(
+            api, "alice", api.dataspace_uri, [PUBLISHED, UNPUBLISHED]
+        )
 
     assert response.status_code == 502
+    # The URI a caller sent is not logged (B4.2).
+    assert PUBLISHED not in caplog.text
     assert first in FakeEDC.assets
     assert second not in FakeEDC.assets
     assert _listed(api, "alice", api.dataspace_uri) == set()

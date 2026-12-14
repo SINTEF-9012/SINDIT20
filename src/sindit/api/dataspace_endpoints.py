@@ -502,7 +502,7 @@ def unpublish_nodes_from_dataspace(
                         if connector.unpublish_node(node_uri) == "deleted":
                             unpublished.append(node_uri)
                     except Exception as e:  # noqa: BLE001
-                        log_error("Offer of %s not withdrawn", e, node_uri)
+                        log_error("Offer of a node not withdrawn", e)
                         failure = failure or e
             if failure is not None:
                 raise failure
