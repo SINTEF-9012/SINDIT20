@@ -97,6 +97,11 @@ def is_legacy_asset(asset: Any) -> bool:
     return node_uri[0] is not None and asset["@id"] == legacy_edc_asset_id(node_uri[0])
 
 
+def asset_node_uri(asset: Any) -> str | None:
+    """The node URI in a SINDIT asset's data address, or None."""
+    return ((_sindit_query_params(asset) or {}).get("node_uri") or [None])[0]
+
+
 def asset_belongs_to(
     asset: Any,
     dataspace_uri: str,

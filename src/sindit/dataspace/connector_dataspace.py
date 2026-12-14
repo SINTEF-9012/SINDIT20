@@ -28,6 +28,7 @@ from sindit.dataspace.edc_client import (
 from sindit.dataspace.edc_mapping import (
     DEFAULT_PUBLIC_POLICY_ID,
     asset_belongs_to,
+    asset_node_uri,
     build_contract_definition,
     build_default_public_policy,
     build_http_asset,
@@ -39,6 +40,23 @@ from sindit.dataspace.edc_mapping import (
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.log import log_error, logger
+
+# Why a node is in the ``failed`` of a publish, unpublish or sync: fixed
+# texts, never an EDC body or exception text (B3.4c).
+NOT_FOUND = "not found"
+NOT_PUBLISHED = "not published"
+OWNED_ELSEWHERE = "owned by another dataspace or workspace"
+AGREEMENTS_KEPT = "agreements kept"
+NOT_RUNNING = "dataspace not running"
+PUBLISH_FAILED = "EDC publish failed"
+UNPUBLISH_FAILED = "EDC unpublish failed"
+OLD_OFFER_KEPT = "old offer not withdrawn"
+# ``unpublish_node`` outcomes other than ``deleted``.
+UNPUBLISH_REASONS = {
+    "referenced": AGREEMENTS_KEPT,
+    "absent": NOT_PUBLISHED,
+    "elsewhere": OWNED_ELSEWHERE,
+}
 
 
 class DataspaceConnector(Connector):
@@ -315,7 +333,7 @@ class DataspaceConnector(Connector):
             return False
         return True
 
-    def sync(self, dataspace_node: Any) -> dict[str, int]:
+    def sync(self, dataspace_node: Any) -> dict[str, Any]:
         """Reconcile the EDC catalog with ``dataspace_node.dataspaceAssets``.
 
         - Re-asserts the public policy (in case the EDC was restarted and
@@ -337,8 +355,12 @@ class DataspaceConnector(Connector):
           workspace) are left. Nothing is done twice, so every sync can run
           it (see README, "Dataspace offers").
         A connector without a workspace changes nothing (``ValueError``).
-        Returns a small summary dict for logging / API responses; errors are
-        logged and leave ``last_sync_complete`` False (an asset that another
+        Returns a summary for the API response: counts, and in ``failed``
+        the reason per node URI whose offer is not as listed (a listed node
+        ``not found``, ``owned by another dataspace or workspace``, ``EDC
+        publish failed``, ``old offer not withdrawn``; an unlisted node
+        ``agreements kept`` or ``EDC unpublish failed``). Errors are logged
+        and leave ``last_sync_complete`` False (an asset that another
         dataspace or workspace owns does not: syncing again cannot change it).
         """
         if not self.sindit_workspace_uri:
@@ -373,6 +395,7 @@ class DataspaceConnector(Connector):
         # Always re-publish every locally listed node to keep the EDC catalog
         # in sync with the KG. EDC's create-asset upsert (409 -> PUT) makes this safe.
         published = 0
+        failed: dict[str, str] = {}
         published_uris: set[str] = set()
         for asset_id, node_uri in local_asset_ids.items():
             try:
@@ -385,14 +408,17 @@ class DataspaceConnector(Connector):
                     logger.warning(
                         "Skipping publish of %s: node not found in KG", node_uri
                     )
+                    failed[node_uri] = NOT_FOUND
                     continue
                 self.publish_node(node)
                 published += 1
                 published_uris.add(node_uri)
             except EDCAssetOwnedElsewhere as e:
                 log_error("Failed to publish %s during sync", e, node_uri)
+                failed[node_uri] = OWNED_ELSEWHERE
             except Exception as e:
                 log_error("Failed to publish %s during sync", e, node_uri)
+                failed[node_uri] = PUBLISH_FAILED
                 complete = False
 
         # Old ids of listed nodes are read by id, not from the inventory
@@ -405,10 +431,12 @@ class DataspaceConnector(Connector):
                 existing = self.client.get_asset(legacy_id)
             except EDCManagementClientError as e:
                 log_error("Failed to read old EDC asset %s", e, legacy_id)
+                failed[node_uri] = OLD_OFFER_KEPT
                 complete = False
                 continue
             if self._published_here(existing) and is_legacy_asset(existing):
                 if self._retire_legacy_asset(legacy_id, node_uri) is None:
+                    failed[node_uri] = OLD_OFFER_KEPT
                     complete = False
 
         removed = 0
@@ -416,27 +444,34 @@ class DataspaceConnector(Connector):
             # Read again by id: only an offer this dataspace node published in
             # this workspace, as it is now, is withdrawn (an inventory record
             # can be stale, and one without a workspace does not count).
+            node_uri = asset_node_uri(remote[asset_id])
             try:
                 current = self.client.get_asset(asset_id)
             except EDCManagementClientError as e:
                 log_error("Failed to read orphan asset %s", e, asset_id)
+                _note(failed, node_uri, UNPUBLISH_FAILED)
                 complete = False
                 continue
             if current is None or not self._published_here(current):
                 continue
+            node_uri = asset_node_uri(current)
             if is_legacy_asset(current):
                 # Old offer of a node no longer listed.
                 outcome = self._retire_legacy_asset(asset_id, None)
-                removed += outcome == "deleted"
-                complete = complete and outcome is not None
-                continue
-            try:
-                # Contract definition, then the asset unless an agreement
-                # references it (decision 11, BE-73).
-                removed += self._withdraw_asset(asset_id) == "deleted"
-            except EDCManagementClientError as e:
-                log_error("Failed to remove orphan asset %s", e, asset_id)
+            else:
+                try:
+                    # Contract definition, then the asset unless an agreement
+                    # references it (decision 11, BE-73).
+                    outcome = self._withdraw_asset(asset_id)
+                except EDCManagementClientError as e:
+                    log_error("Failed to remove orphan asset %s", e, asset_id)
+                    outcome = None
+            removed += outcome == "deleted"
+            if outcome is None:
+                _note(failed, node_uri, UNPUBLISH_FAILED)
                 complete = False
+            elif outcome == "referenced":
+                _note(failed, node_uri, AGREEMENTS_KEPT)
 
         summary = {
             "local": len(local_asset_ids),
@@ -444,9 +479,10 @@ class DataspaceConnector(Connector):
             "published": published,
             "removed": removed,
         }
-        logger.info("Dataspace %s sync: %s", self.uri, summary)
+        # Counts only: the reasons name node URIs.
+        logger.info("Dataspace %s sync: %s, %d failed", self.uri, summary, len(failed))
         self.last_sync_complete = complete
-        return summary
+        return {**summary, "failed": failed}
 
     def _retire_legacy_asset(self, asset_id: str, node_uri: str | None) -> str | None:
         """Remove an offer under its pre-decision-4 id: its contract
@@ -474,6 +510,14 @@ class DataspaceConnector(Connector):
                 self._asset_id(node_uri) if node_uri else "not listed",
             )
         return outcome
+
+
+def _note(failed: dict[str, str], node_uri: str | None, reason: str) -> None:
+    """Record why the offer of an unlisted node is still in the EDC. A node
+    may have offers under two ids (current and old): an EDC failure is
+    reported over ``agreements kept``."""
+    if node_uri is not None and failed.get(node_uri) != UNPUBLISH_FAILED:
+        failed[node_uri] = reason
 
 
 def _extract_node_uris(dataspace_assets: Iterable[Any] | None) -> list[str]:
