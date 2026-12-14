@@ -4088,9 +4088,7 @@ def test_a_changed_topic_is_unsubscribed_unless_another_property_uses_it(
 # of the connection still uses it.
 
 
-def test_deleting_a_streaming_property_unsubscribes_its_topic(
-    streaming, monkeypatch
-):
+def test_deleting_a_streaming_property_unsubscribes_its_topic(streaming, monkeypatch):
     """Alice deletes her only property on TOPIC: her connection unsubscribes
     it and keeps running. Bob's property with the same URI keeps its
     subscription."""
