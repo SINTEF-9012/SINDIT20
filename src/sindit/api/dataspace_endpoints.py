@@ -22,11 +22,13 @@ from sindit.common.semantic_knowledge_graph.rdf_model import (
 )
 from sindit.dataspace.connector_dataspace import (
     NOT_RUNNING,
+    OWNED_ELSEWHERE,
     PUBLISH_FAILED,
     UNPUBLISH_FAILED,
     UNPUBLISH_REASONS,
     _extract_node_uris,
 )
+from sindit.dataspace.edc_client import EDCAssetOwnedElsewhere
 from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
@@ -400,7 +402,9 @@ def publish_nodes_to_dataspace(
     lists the URIs ``requested``, those ``published``, and per URI that was
     not published the reason, in ``failed`` (``"invalid URI"``, ``"not
     found"``, ``"not publishable"`` for a node of a class that cannot be
-    loaded, ``"dataspace not running"`` or ``"EDC publish failed"``).
+    loaded, ``"dataspace not running"``, ``"owned by another dataspace or
+    workspace"`` when the node's EDC asset is another dataspace's or
+    workspace's, or ``"EDC publish failed"``).
 
     Runs after other writes in the workspace, so a node deleted meanwhile is
     not added.
@@ -442,7 +446,11 @@ def publish_nodes_to_dataspace(
                     connector.publish_node(node)
                 except Exception as e:  # noqa: BLE001
                     log_error("Dataspace %s: publishing %s failed", e, uri, node_uri)
-                    failed[node_uri] = PUBLISH_FAILED
+                    failed[node_uri] = (
+                        OWNED_ELSEWHERE
+                        if isinstance(e, EDCAssetOwnedElsewhere)
+                        else PUBLISH_FAILED
+                    )
                     if node_uri not in listed:
                         # The asset may have been created without its
                         # contract definition: not offered, and not listed.
