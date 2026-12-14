@@ -175,6 +175,46 @@ def _stop_quietly(connector) -> None:
         log_error("Could not stop connector %s", e, connector.uri, level=logging.DEBUG)
 
 
+# Set by the app's shutdown, cleared by its startup (B7.3): no connector
+# starts meanwhile.
+_shut_down = threading.Event()
+
+
+def allow_connector_starts() -> None:
+    """Let connectors start again (the app's startup)."""
+    _shut_down.clear()
+
+
+def stop_all_connectors() -> None:
+    """Stop every registered connector at the app's shutdown (B7.3), each
+    through its own ``stop``: an MQTT client disconnects from its broker once
+    the message it is handling has been written. Each is taken out of the
+    registry under a ticket of its own and retired, as a replaced connector
+    is (``_retire_connector``: no status write, so the stored ``isConnected``
+    stays and shutdown sends GraphDB nothing; its properties wait to be
+    rebuilt with the connection). So an older request does not install or
+    start it again, and a start of it under way stops it again when it
+    returns, also after a later startup. No connector starts until the next
+    startup (``allow_connector_starts``). Never raises."""
+    with _registry_lock:
+        _shut_down.set()
+        keys = list(connections)
+    for key in keys:
+        ticket = _connection_tickets.take(key)
+        try:
+            with _registry_lock:
+                connector = connections.pop(key, None)
+                if connector is not None:
+                    _retire(connector)
+        finally:
+            _connection_tickets.release(key, ticket)
+        if connector is not None:
+            try:
+                _retire_connector(key, connector)
+            except Exception as e:  # noqa: BLE001
+                log_error("Could not stop connector %s", e, connector.uri)
+
+
 def _load_optional(kg: SINDITKGConnector, uri: str):
     """Node ``uri`` of ``kg``'s workspace, or None if it is not stored
     (``NodeNotFound``); other errors, such as a stored node of an unknown
@@ -836,6 +876,9 @@ def _start_connector_sync(key, connector: Connector):
 
 
 def _start_and_check(key, connector: Connector):
+    with _registry_lock:
+        if _shut_down.is_set():
+            return  # the app has shut down (B7.3)
     try:
         # Stop the connector first to ensure a fresh start
         try:
@@ -853,7 +896,7 @@ def _start_and_check(key, connector: Connector):
         log_error("Error starting connector %s", e, connector.uri)
         _mark_start_failed(key, connector)
     with _registry_lock:
-        current = connections.get(key) is connector
+        current = connections.get(key) is connector and not _shut_down.is_set()
     if not current:
         _stop_quietly(connector)
 

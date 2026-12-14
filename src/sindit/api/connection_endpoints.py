@@ -1,4 +1,5 @@
 from sindit.connectors.setup_connectors import (
+    allow_connector_starts,
     collect_queued_work,
     initialize_connections_and_properties,
     plan_startup_loading,
@@ -6,6 +7,7 @@ from sindit.connectors.setup_connectors import (
     refresh_property,
     start_all_connections,
     startup_loading,
+    stop_all_connectors,
     when_all_ended,
 )
 from sindit.initialize_authentication import workspaceService
@@ -50,6 +52,7 @@ def _start_connections_at_startup() -> None:
     """
     global _startup_stop
     _startup_stop.set()  # an earlier app start's loading, if any
+    allow_connector_starts()  # stopped by an earlier app's shutdown, if any
     _startup_stop = stop = threading.Event()
     workspaces = []
     try:
@@ -79,9 +82,17 @@ def _stop_startup_loading() -> None:
     _startup_stop.set()
 
 
+async def _stop_connectors() -> None:
+    """Stop the running connectors at shutdown, after the startup loading
+    (B7.3), in a worker thread: a stop waits for the value its connector is
+    writing."""
+    await run_in_threadpool(stop_all_connectors)
+
+
 # Starlette 1.x has no app-level event handlers; FastAPI keeps them on its router.
 app.router.add_event_handler("startup", _start_connections_at_startup)
 app.router.add_event_handler("shutdown", _stop_startup_loading)
+app.router.add_event_handler("shutdown", _stop_connectors)
 
 
 def _refresh_key(workspace: RequestWorkspace) -> tuple[str, str]:
