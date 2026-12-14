@@ -1,10 +1,4 @@
 <div align="center">
-    <a href="https://kubikk-ekkolodd.sintef.cloud/dashboard?id=SINDIT">
-        <img src="https://kubikk-ekkolodd.sintef.cloud/api/project_badges/measure?project=SINDIT&metric=alert_status&token=sqb_daa44a05f36e549bc45f72c29dcb10b1b04bb781" alt="Quality Gate Status">
-    </a>
-    <a href="https://kubikk-ekkolodd.sintef.cloud/dashboard?id=SINDIT">
-        <img src="https://kubikk-ekkolodd.sintef.cloud/api/project_badges/measure?project=SINDIT&metric=coverage&token=sqb_daa44a05f36e549bc45f72c29dcb10b1b04bb781" alt="Coverage">
-    </a>
     <img src="https://img.shields.io/badge/code%20style-black-black" alt="Code Style Black">
     <img src="https://img.shields.io/badge/python-3.11-blue" alt="Python Version">
     <a href="https://pypi.org/project/sindit/">
