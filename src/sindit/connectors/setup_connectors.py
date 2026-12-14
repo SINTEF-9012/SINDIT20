@@ -677,7 +677,7 @@ def _update_connection(
             # is connected: a refresh waits for it.
             _collect(getattr(connector, "start_ended", None))
             if not connector.is_connected:
-                _start_connector(key, connector, async_start)
+                _start_connector(key, connector, async_start, unless_connected=True)
             return connector
 
     try:
@@ -737,18 +737,26 @@ def _update_connection(
     return connector
 
 
-def _start_connector(key, connector: Connector, async_start: bool) -> None:
+def _start_connector(
+    key, connector: Connector, async_start: bool, unless_connected: bool = False
+) -> None:
     """Start ``connector``, at once or in a background thread. One start of a
     connector at a time, reserved from the request until the start has
     finished (``start_lock``): a start asked for while one is queued or
     running does nothing, so a queued duplicate cannot stop a connection the
-    first start just made."""
+    first start just made. With ``unless_connected``, a connector found
+    connected once the start is reserved is not started again: its earlier
+    start (and handshake) ended after the caller checked (B7.1)."""
     start_lock = getattr(connector, "start_lock", None)
     ended = Future()
     with _registry_lock:
         if start_lock is not None and not start_lock.acquire(blocking=False):
             # A refresh waits for the start under way instead (X-05).
             _collect(getattr(connector, "start_ended", None))
+            ended = None
+        elif unless_connected and connector.is_connected:
+            if start_lock is not None:
+                start_lock.release()
             ended = None
         else:
             connector.start_ended = ended
@@ -873,26 +881,28 @@ def _start_connector_async(key, connector: Connector, release) -> None:
         raise
 
 
-def _iter_nodes_by_class(class_uri: str, batch_size: int, kg: SINDITKGConnector):
-    """Yield all nodes of a class by paging with skip/limit, read through
-    ``kg`` (the caller's workspace)."""
-    skip = 0
-    seen = set()
-    while True:
-        batch = kg.load_nodes_by_class(class_uri, skip=skip, limit=batch_size)
-        if not batch:
-            break
-
+def _iter_nodes_by_class(
+    class_uri: str,
+    batch_size: int,
+    kg: SINDITKGConnector,
+    stop: threading.Event | None = None,
+):
+    """Yield all nodes of a class, read through ``kg`` (the caller's
+    workspace) page by page, each page after the last URI read, so a node
+    deleted meanwhile does not hide a later one (B7.1). Ends early when
+    ``stop`` is set."""
+    after = ""
+    while stop is None or not stop.is_set():
+        batch, uris = kg.load_nodes_by_class_after(
+            class_uri, after=after, limit=batch_size
+        )
         for node in batch:
-            node_uri = str(getattr(node, "uri", ""))
-            if node_uri and node_uri not in seen:
-                seen.add(node_uri)
-                yield node
-
-        got = len(batch)
-        if got < batch_size:
-            break
-        skip += got
+            if stop is not None and stop.is_set():
+                return
+            yield node
+        if len(uris) < batch_size:
+            return
+        after = uris[-1]
 
 
 def initialize_connections_and_properties(
@@ -902,6 +912,7 @@ def initialize_connections_and_properties(
     username: str | None = None,
     *,
     kg_connector: SINDITKGConnector,
+    stop: threading.Event | None = None,
 ):
     """
     Initialize all connections and properties.
@@ -914,6 +925,8 @@ def initialize_connections_and_properties(
         kg_connector: The KG connector bound to the caller's workspace,
             required: the nodes are read through it, and the connectors and
             properties built keep it (see ``update_property_node``).
+        stop: If set, no further node is read or updated (the startup
+            loading at shutdown, B7.1).
 
     Each node is read again when its update runs, so a save made meanwhile
     is not undone by older data.
@@ -921,7 +934,9 @@ def initialize_connections_and_properties(
     require_vault_owner(username)
     # First initialize all connections
     not_built = set()
-    for node in _iter_nodes_by_class(Connection.CLASS_URI, batch_size, kg_connector):
+    for node in _iter_nodes_by_class(
+        Connection.CLASS_URI, batch_size, kg_connector, stop
+    ):
         connector = update_connection_node(
             node,
             replace=replace,
@@ -938,7 +953,7 @@ def initialize_connections_and_properties(
     # and are rebuilt when it is built. Replacing or detaching a property
     # never deletes stored data such as an S3 object (BE-17).
     for node in _iter_nodes_by_class(
-        AbstractAssetProperty.CLASS_URI, batch_size, kg_connector
+        AbstractAssetProperty.CLASS_URI, batch_size, kg_connector, stop
     ):
         connection = getattr(node, "propertyConnection", None)
         if connection is not None and str(connection.uri) in not_built:
@@ -980,7 +995,7 @@ def plan_startup_loading(graph_uris) -> dict[str, Future]:
     """Register a startup loading for each workspace graph in ``graph_uris``
     (replacing those of an earlier app start, which are resolved) and return
     them, by graph URI."""
-    loads = {uri: Future() for uri in graph_uris}
+    loads = {uri: _uncancellable() for uri in graph_uris}
     with _startup_lock:
         earlier = list(_startup_loads.values())
         _startup_loads.clear()
@@ -988,6 +1003,14 @@ def plan_startup_loading(graph_uris) -> dict[str, Future]:
     for load in earlier:
         _resolve(load)
     return loads
+
+
+def _uncancellable() -> Future:
+    """A future only the loader resolves: a refresh that stops waiting
+    cannot cancel it for the others."""
+    future = Future()
+    future.set_running_or_notify_cancel()
+    return future
 
 
 def startup_loading(graph_uri: str) -> Future | None:
@@ -1030,6 +1053,7 @@ def start_all_connections(
                 async_start=True,
                 username=username,
                 kg_connector=kg,
+                stop=stop,
             )
         except Exception as e:  # noqa: BLE001
             log_error(

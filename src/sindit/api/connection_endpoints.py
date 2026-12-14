@@ -123,7 +123,8 @@ def _refresh_task(key: tuple[str, str], name: str, refresh, graph_uri: str):
             loading = startup_loading(graph_uri)
             if loading is not None and not loading.done():
                 logger.info(f"{name} waits for the startup loading")
-                await asyncio.wrap_future(loading)
+                # Shielded: a refresh that stops waiting leaves it to the loader.
+                await asyncio.shield(asyncio.wrap_future(loading))
             logger.info(f"Starting {name}")
             await run_in_threadpool(_collecting, queued, refresh)
         except Exception as e:

@@ -71,6 +71,9 @@ set_connection_status_query_file = _query_path("set_connection_status.sparql")
 get_uris_by_class_uri_query_file = _query_path("get_uris_by_class_uri.sparql")
 get_uris_by_classes_query_file = _query_path("get_uris_by_classes.sparql")
 get_uris_by_classes_after_query_file = _query_path("get_uris_by_classes_after.sparql")
+get_uris_by_class_uri_after_query_file = _query_path(
+    "get_uris_by_class_uri_after.sparql"
+)
 get_class_uri_by_uri_query_file = _query_path("get_class_uri_by_uri.sparql")
 node_has_triples_query_file = _query_path("node_has_triples.sparql")
 get_referrers_query_file = _query_path("get_referrers.sparql")
@@ -710,6 +713,43 @@ class SINDITKGConnector:
         )
 
         return nodes
+
+    def load_nodes_by_class_after(
+        self,
+        class_uri: str,
+        after: str = "",
+        limit: int = 10,
+        depth: int = 1,
+        uri_class_mapping: dict = NodeURIClassMapping,
+    ) -> tuple[list, list[str]]:
+        """One page of the nodes of ``class_uri`` (or a class extending it)
+        whose URIs come after ``after`` in string order, and the page's URIs
+        (in that order; the next page starts after the last one, and a page
+        of fewer than ``limit`` URIs is the last). Unlike ``skip``, a node
+        deleted meanwhile does not move a later one past the next page. An
+        answer that is not a node list raises ``ValueError``."""
+        query = self._query(
+            get_uris_by_class_uri_after_query_file,
+            class_uri=sparql_iri(str(class_uri)),
+            class_uris=_class_values(uri_class_mapping),
+            after=sparql_literal(after),
+            limit=sparql_int(limit),
+        )
+        query_result = self.__kg_service.graph_query(query, "text/csv")
+        df = pd.read_csv(StringIO(query_result), sep=",")
+        if "node" not in df.columns:
+            raise ValueError("The knowledge graph did not answer with a node list")
+        if df.empty:
+            return [], []
+        node_uris = [str(uri) for uri in df["node"].tolist()]
+        nodes = self._load_nodes_optimized(
+            node_uris,
+            None,
+            depth,
+            created_individuals={},
+            uri_class_mapping=uri_class_mapping,
+        )
+        return nodes, node_uris
 
     def find_node_by_attribute(
         self,

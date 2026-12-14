@@ -2977,6 +2977,79 @@ def test_a_refresh_during_the_startup_loading_does_not_start_twice(fresh, monkey
     assert _refresh_running(api, "alice") is False
 
 
+def test_a_refresh_does_not_restart_a_connection_accepted_after_its_check(
+    fresh, monkeypatch
+):
+    """!72 round 1, finding 1: a default refresh finds Alice's connection
+    not connected yet (the broker has not answered); the broker accepts it
+    before the refresh reserves a start. The refresh does not restart it."""
+    api = fresh
+    connects = []
+    connect = FakeMQTTClient.connect
+
+    def counted(self, host, port, keepalive):
+        connects.append(host)
+        return connect(self, host, port, keepalive)
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", counted)
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    start = api.connectors._start_connector
+
+    def accepted_first(*args, **kwargs):
+        _broker_answers(connector.client)  # between the check and the start
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(api.connectors, "_start_connector", accepted_first)
+    response = _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+    assert response.status_code == 200, response.text
+
+    assert connects == ["alice.invalid"]
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is connector
+    assert connector.is_connected
+    assert _refresh_running(api, "alice") is False
+
+
+def test_the_loading_finds_every_node_when_one_is_deleted_between_pages(fresh):
+    """!72 round 1, finding 2: a connection of the first page is deleted
+    after that page is read; the next page still has every later one."""
+    api = fresh
+    kg = _in_graph(api, "alice")
+    uris = [EX + f"connection-{i}" for i in range(5)]
+    for uri in uris:
+        kg.save_node(Connection(uri=uri, type="mqtt", host="alice.invalid", port=1883))
+
+    read = []
+    for node in api.connectors._iter_nodes_by_class(Connection.CLASS_URI, 2, kg):
+        read.append(str(node.uri))
+        if len(read) == 2:
+            kg.delete_node(uris[0])
+
+    assert read == uris
+
+
+def test_the_startup_loading_stops_at_shutdown(fresh):
+    """!72 round 1, finding 4: once ``stop`` is set, the loading reads and
+    starts nothing more; its loading future cannot be cancelled by a refresh
+    that stops waiting (finding 3)."""
+    api = fresh
+    _store_connection_and_property(api, "alice")
+    kg = _in_graph(api, "alice")
+    stop = threading.Event()
+    stop.set()
+    loads = api.connectors.plan_startup_loading([kg.get_graph_uri()])
+    assert not loads[kg.get_graph_uri()].cancel()
+
+    api.connectors.start_all_connections([("alice", kg)], stop=stop, loads=loads)
+    api.connectors.initialize_connections_and_properties(
+        replace=False, username="alice", kg_connector=kg, stop=stop
+    )
+
+    assert loads[kg.get_graph_uri()].done()
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+
+
 # Blocking calls (BE-24)
 
 # Routes that stay async: they do no blocking I/O (their dependencies run in
