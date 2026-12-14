@@ -85,6 +85,7 @@ from sindit.knowledge_graph.relationship_model import (
     ConnectedToRelationship,
 )
 from sindit.util.datetime_util import get_current_local_time
+from sindit.util.log import account_ref
 from sindit.util.runtime_registry import Tickets
 
 PASSWORD = "only-for-this-test"
@@ -2826,6 +2827,227 @@ def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(
     connector_b.thread.join(timeout=MEET_TIMEOUT)
     assert _refresh_running(api, "alice") is False
     assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+# Connections start at startup (B7.1)
+
+
+def _store_connection_and_property(api, user):
+    """``user``'s workspace stores an MQTT connection to ``<user>.invalid``
+    and a streaming property on it, with the SINDIT ontology the bulk loading
+    finds properties through (in GraphDB it is preloaded)."""
+    api.kg_service.dataset.parse(
+        Path(__file__).parents[2] / "GraphDB" / "graph_model" / "SINDITKG.ttl",
+        format="turtle",
+    )
+    kg = _in_graph(api, user)
+    kg.save_node(
+        Connection(uri=CONNECTION, type="mqtt", host=f"{user}.invalid", port=1883)
+    )
+    kg.save_node(StreamingProperty(**_streaming_property(f"{user}'s")))
+
+
+def _startup_loading_ended(api, user):
+    load = api.connectors.startup_loading(api.workspaces[user])
+    assert load is not None
+    load.result(timeout=MEET_TIMEOUT)
+
+
+def _started(api, user):
+    """``user``'s connector, running with ``user``'s property attached."""
+    connector = api.connectors.connections[_key(api, user, CONNECTION)]
+    connector.thread.join(timeout=MEET_TIMEOUT)  # the broker has answered
+    assert connector.host == f"{user}.invalid"
+    assert api.connectors.properties[_key(api, user, PROPERTY)].connector is connector
+    # Subscribed when attached and on the broker's answer, whichever is first.
+    assert set(connector.client.subscribed) == {TOPIC}
+    assert _node(api, user, CONNECTION).isConnected is True
+    return connector
+
+
+def test_every_stored_workspace_starts_its_connections_at_startup(fresh, monkeypatch):
+    """B7.1: after a restart, Alice's and Bob's connections and properties
+    run without any request of theirs, each in its own workspace."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    for user in USERS:
+        _store_connection_and_property(api, user)
+
+    with TestClient(api.app):
+        for user in USERS:
+            _startup_loading_ended(api, user)
+
+    for user in USERS:
+        _started(api, user)
+
+
+def test_a_workspace_failing_at_startup_does_not_stop_the_others(
+    fresh, monkeypatch, caplog
+):
+    """B7.1: Alice's nodes cannot be read at startup (GraphDB error). Bob's
+    connection still starts; Alice's is left to her refresh, and the log
+    names her account by its reference only."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    for user in USERS:
+        _store_connection_and_property(api, user)
+    real = api.kg_service.graph_query
+    alice_graph = api.workspaces["alice"]
+
+    def failing_in_one_graph(query, accept):
+        if alice_graph in query:
+            raise GraphDBQueryError("GraphDB said something internal")
+        return real(query, accept)
+
+    monkeypatch.setattr(api.kg_service, "graph_query", failing_in_one_graph)
+
+    with caplog.at_level(logging.INFO), TestClient(api.app):
+        for user in USERS:
+            _startup_loading_ended(api, user)
+
+    _started(api, "bob")
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+    failures = [r.getMessage() for r in caplog.records if "startup" in r.getMessage()]
+    assert any(account_ref("alice") in line for line in failures), failures
+    assert not any("alice" in line for line in caplog.messages)
+    assert "something internal" not in caplog.text
+
+    monkeypatch.setattr(api.kg_service, "graph_query", real)
+    response = _refresh(api, "alice", "/connections/refresh")
+    assert response.status_code == 200, response.text
+    _started(api, "alice")
+
+
+def test_a_refresh_during_the_startup_loading_does_not_start_twice(fresh, monkeypatch):
+    """B7.1: Alice signs in while the startup loading of her workspace is
+    starting her connection (the broker is being reached). Her refresh
+    answers 200 and is running; it runs once the loading has returned, and
+    finds the connection running: it is started once, with one connector."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    _store_connection_and_property(api, "alice")
+    connects, connecting, reach = [], threading.Event(), threading.Event()
+    connect = FakeMQTTClient.connect
+
+    def held(self, host, port, keepalive):
+        connects.append(host)
+        connecting.set()
+        reach.wait(timeout=MEET_TIMEOUT)
+        return connect(self, host, port, keepalive)
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", held)
+    endpoints = sys.modules["sindit.api.connection_endpoints"]
+    refresh = endpoints.initialize_connections_and_properties
+    loading_ended_first = []
+
+    def recorded(**kwargs):
+        load = api.connectors.startup_loading(api.workspaces["alice"])
+        loading_ended_first.append(load.done())
+        return refresh(**kwargs)
+
+    monkeypatch.setattr(endpoints, "initialize_connections_and_properties", recorded)
+    responses = []
+    signing_in = threading.Thread(
+        target=lambda: responses.append(
+            TestClient(api.app).post(
+                "/connections/refresh", headers=_auth(api, "alice")
+            )
+        )
+    )
+
+    with TestClient(api.app):
+        assert connecting.wait(timeout=MEET_TIMEOUT)
+        signing_in.start()
+        try:
+            deadline = time.monotonic() + MEET_TIMEOUT
+            while not _refresh_running(api, "alice"):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert loading_ended_first == []  # waits for the loading
+        finally:
+            reach.set()
+            signing_in.join(timeout=MEET_TIMEOUT)
+        _startup_loading_ended(api, "alice")
+
+    assert responses[0].status_code == 200, responses[0].text
+    assert loading_ended_first == [True]
+    connector = _started(api, "alice")
+    assert connects == ["alice.invalid"]
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is connector
+    assert _refresh_running(api, "alice") is False
+
+
+def test_a_refresh_does_not_restart_a_connection_accepted_after_its_check(
+    fresh, monkeypatch
+):
+    """!72 round 1, finding 1: a default refresh finds Alice's connection
+    not connected yet (the broker has not answered); the broker accepts it
+    before the refresh reserves a start. The refresh does not restart it."""
+    api = fresh
+    connects = []
+    connect = FakeMQTTClient.connect
+
+    def counted(self, host, port, keepalive):
+        connects.append(host)
+        return connect(self, host, port, keepalive)
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", counted)
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    start = api.connectors._start_connector
+
+    def accepted_first(*args, **kwargs):
+        _broker_answers(connector.client)  # between the check and the start
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(api.connectors, "_start_connector", accepted_first)
+    response = _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+    assert response.status_code == 200, response.text
+
+    assert connects == ["alice.invalid"]
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is connector
+    assert connector.is_connected
+    assert _refresh_running(api, "alice") is False
+
+
+def test_the_loading_finds_every_node_when_one_is_deleted_between_pages(fresh):
+    """!72 round 1, finding 2: a connection of the first page is deleted
+    after that page is read; the next page still has every later one."""
+    api = fresh
+    kg = _in_graph(api, "alice")
+    uris = [EX + f"connection-{i}" for i in range(5)]
+    for uri in uris:
+        kg.save_node(Connection(uri=uri, type="mqtt", host="alice.invalid", port=1883))
+
+    read = []
+    for node in api.connectors._iter_nodes_by_class(Connection.CLASS_URI, 2, kg):
+        read.append(str(node.uri))
+        if len(read) == 2:
+            kg.delete_node(uris[0])
+
+    assert read == uris
+
+
+def test_the_startup_loading_stops_at_shutdown(fresh):
+    """!72 round 1, finding 4: once ``stop`` is set, the loading reads and
+    starts nothing more; its loading future cannot be cancelled by a refresh
+    that stops waiting (finding 3)."""
+    api = fresh
+    _store_connection_and_property(api, "alice")
+    kg = _in_graph(api, "alice")
+    stop = threading.Event()
+    stop.set()
+    loads = api.connectors.plan_startup_loading([kg.get_graph_uri()])
+    assert not loads[kg.get_graph_uri()].cancel()
+
+    api.connectors.start_all_connections([("alice", kg)], stop=stop, loads=loads)
+    api.connectors.initialize_connections_and_properties(
+        replace=False, username="alice", kg_connector=kg, stop=stop
+    )
+
+    assert loads[kg.get_graph_uri()].done()
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
 
 
 # Blocking calls (BE-24)
