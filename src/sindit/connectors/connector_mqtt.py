@@ -128,7 +128,10 @@ class MQTTConnector(Connector):
                 # set user and pwd if provided
                 self.client.username_pw_set(self.__username, self.__password)
             self.client.connect(self.host, self.port, self.timeout)
-            self.thread = threading.Thread(target=self._run_loop)
+            # A daemon thread wherever it is started (a thread inherits its
+            # creator's flag): it must not keep the process alive after the
+            # app's shutdown, as the other connectors' threads don't (B7.3).
+            self.thread = threading.Thread(target=self._run_loop, daemon=True)
             self.thread.start()
         except BaseException:
             self._end_handshake()

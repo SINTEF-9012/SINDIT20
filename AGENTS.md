@@ -322,6 +322,7 @@ Stages:
 
 ### Adding a New Connector Type
 1. Create `connector_<type>.py` extending `Connector`; override `check_destination()` and connect only to addresses from `util/outbound.py` (BE-69)
+   - Threads it starts are daemon threads (`daemon=True`; a thread otherwise inherits its creator's flag, a request's worker thread is not one): nothing stops connectors at shutdown, and a non-daemon one keeps the process alive after uvicorn has stopped (B7.3)
 2. Create `property_<type>.py` extending `Property`
 3. Register with factory: `connector_factory.register_builder()`
 4. Add to `setup_connectors.py` initialization
