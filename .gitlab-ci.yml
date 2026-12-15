@@ -116,6 +116,15 @@ check:
   rules:
     - when: always
 
+# docker-compose.yaml renders for every Docker option with .env.example (no
+# daemon needed: only `docker compose config`).
+compose-config:
+  stage: check
+  extends: .base-rules
+  image: docker:29-cli
+  script:
+    - ./scripts/check-compose-config.sh
+
 # ─── Tests ────────────────────────────────────────────────────────────
 # Also runs in tag pipelines: a failing test stops the image builds of the
 # build stage.
