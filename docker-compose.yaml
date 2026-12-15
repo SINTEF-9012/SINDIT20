@@ -2,7 +2,7 @@
 # frontend, built from source. The frontend is built from the frontend checkout
 # next to this one (SINDIT_FRONTEND_DIR, default ../sindit-frontend).
 #
-#   cp .env.example .env && chmod 600 .env   # then fill in the secrets
+#   [ -e .env ] || cp .env.example .env; chmod 600 .env   # fill in the secrets
 #   docker compose up -d --build
 #
 # COMPOSE_PROFILES in .env chooses which services run besides GraphDB: keycloak,
@@ -51,6 +51,9 @@ services:
       # Secret of the confidential sindit client, filled into the realm import
       # on the first start; the backend uses the same value.
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?KEYCLOAK_CLIENT_SECRET is required in .env (also without the keycloak profile), see .env.example}
+      # A reverse proxy's address as seen in the container (keycloak/README.md,
+      # Reverse proxy). Empty: Keycloak ignores X-Forwarded-* headers.
+      KC_PROXY_TRUSTED_ADDRESSES: ${KC_PROXY_TRUSTED_ADDRESSES:-}
     volumes:
       - keycloak_postgres:/var/lib/postgresql/data
     ports:
@@ -108,7 +111,9 @@ services:
         condition: service_healthy
       keycloak:
         condition: service_healthy
-        # Not started without the keycloak profile (accounts file, your own Keycloak).
+        # Not started without the keycloak profile (accounts file, your own
+        # Keycloak). With it, an unhealthy Keycloak still keeps the backend
+        # unhealthy (its health check below), so the frontend does not start.
         required: false
     ports:
       # The API, for API use and a frontend run on this machine; the frontend
@@ -117,12 +122,21 @@ services:
     volumes:
       - ./data_sindit:/app/data  # Persist workspace and vault data to local folder
     healthcheck:
-      # Ready when GraphDB answers (GET /health/ready, 204). The image has no curl.
+      # Ready when GraphDB answers (GET /health/ready, 204) and, with Keycloak,
+      # when the backend reaches its realm: the frontend starts only then, also
+      # when the keycloak service is not required (its profile is optional).
+      # The image has no curl.
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9017/health/ready', timeout=8)"
+        - |
+          import os, urllib.request
+          urllib.request.urlopen("http://127.0.0.1:9017/health/ready", timeout=4)
+          if os.environ.get("USE_KEYCLOAK") in ("True", "true", "t", "TRUE"):
+              url = os.environ["KEYCLOAK_SERVER_URL"].rstrip("/")
+              realm = os.environ.get("KEYCLOAK_REALM", "sindit")
+              urllib.request.urlopen(f"{url}/realms/{realm}", timeout=4)
       interval: 10s
       timeout: 10s
       retries: 30

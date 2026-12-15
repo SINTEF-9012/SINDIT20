@@ -124,11 +124,13 @@ def _docker_compose_config(extra_env, tmp_path, check=True):
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         pytest.skip(f"docker compose config could not run: {type(error).__name__}")
+    if result.returncode != 0 and (
+        "is not a docker command" in result.stderr or "unknown" in result.stderr
+    ):
+        pytest.skip("Docker Compose plugin not installed")
     if not check:
         return result
     if result.returncode != 0:
-        if "is not a docker command" in result.stderr or "unknown" in result.stderr:
-            pytest.skip("Docker Compose plugin not installed")
         pytest.fail("docker compose config failed")
     return json.loads(result.stdout)
 

@@ -24,9 +24,19 @@ env_file() {
     done
 }
 
+# compose <env file> <arguments>: docker compose with that file only; the
+# caller's exported variables (which take precedence over --env-file) are not
+# passed, but for what the docker CLI itself needs.
+compose() {
+    file="$1"
+    shift
+    env -i PATH="$PATH" HOME="${HOME:-/}" ${DOCKER_CONFIG:+DOCKER_CONFIG="$DOCKER_CONFIG"} \
+        docker compose --env-file "$file" "$@"
+}
+
 # check <option> <expected services, sorted, space-separated>
 check() {
-    if ! services=$(docker compose --env-file "$work/$1" config --services); then
+    if ! services=$(compose "$work/$1" config --services); then
         echo "FAIL $1: docker compose config failed" >&2
         failed=1
         return
@@ -63,17 +73,22 @@ check d4-backend-only "graphdb keycloak sindit"
 env_file d5-services-only $secrets COMPOSE_PROFILES=keycloak
 check d5-services-only "graphdb keycloak"
 
-# Without the Keycloak secrets: Compose must refuse to start.
-env_file d1-no-secrets
-if errors=$(docker compose --env-file "$work/d1-no-secrets" config --quiet 2>&1); then
-    echo "FAIL d1-no-secrets: renders without the Keycloak secrets" >&2
-    failed=1
-elif printf '%s\n' "$errors" | grep -q "KC_DB_PASSWORD is required"; then
-    echo "ok   d1-no-secrets: refused"
-else
-    printf '%s\n' "$errors" >&2
-    echo "FAIL d1-no-secrets: failed for another reason" >&2
-    failed=1
-fi
+# Without any one of the Keycloak secrets, the others set: Compose must refuse
+# to start, naming it.
+for missing in KC_DB_PASSWORD KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD \
+    KEYCLOAK_CLIENT_SECRET; do
+    # shellcheck disable=SC2086
+    env_file "no-$missing" $secrets KC_BOOTSTRAP_ADMIN_USERNAME=placeholder "$missing="
+    if errors=$(compose "$work/no-$missing" config --quiet 2>&1); then
+        echo "FAIL no-$missing: renders without $missing" >&2
+        failed=1
+    elif printf '%s\n' "$errors" | grep -q "$missing is required"; then
+        echo "ok   no-$missing: refused"
+    else
+        printf '%s\n' "$errors" >&2
+        echo "FAIL no-$missing: failed for another reason" >&2
+        failed=1
+    fi
+done
 
 exit "$failed"
