@@ -132,13 +132,14 @@ services:
         - -c
         - |
           import os, urllib.request
-          urllib.request.urlopen("http://127.0.0.1:9017/health/ready", timeout=4)
+          urllib.request.urlopen("http://127.0.0.1:9017/health/ready", timeout=8)
           if os.environ.get("USE_KEYCLOAK") in ("True", "true", "t", "TRUE"):
               url = os.environ["KEYCLOAK_SERVER_URL"].rstrip("/")
               realm = os.environ.get("KEYCLOAK_REALM", "sindit")
-              urllib.request.urlopen(f"{url}/realms/{realm}", timeout=4)
+              urllib.request.urlopen(f"{url}/realms/{realm}", timeout=5)
       interval: 10s
-      timeout: 10s
+      # Both probes in turn: /health/ready waits up to 5 s for GraphDB.
+      timeout: 15s
       retries: 30
       start_period: 30s
     restart: unless-stopped

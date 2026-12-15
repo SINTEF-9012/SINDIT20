@@ -33,6 +33,8 @@
 4. Add a SINDIT user in Keycloak: open the admin console at `http://localhost:8081/admin`, sign in with `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`, switch to the realm `sindit`, then *Users* → *Add user* (username, e-mail, first and last name) → *Credentials* → *Set password* with *Temporary* off (see `keycloak/README.md`).
 5. Open the frontend at `http://localhost:5173` and sign in with that user.
 
+   Known issue (2026-12-15): the frontend's `develop` after its commit `abbc383` (a dependency update) answers every page with HTTP 500 (`$state is not defined` in `docker compose logs frontend`); its sign-in and API calls still work. Until the frontend is fixed, build it from the commit before, which this setup was tested with: `git -C ../sindit-frontend checkout 5a07b2e`, then `docker compose up -d --build`.
+
 What runs where (host ports in `.env`; every port is published on `127.0.0.1` only):
 
 | Service | URL on this machine | Data |
