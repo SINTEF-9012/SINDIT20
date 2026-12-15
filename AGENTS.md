@@ -102,6 +102,7 @@ sindit/
 ├── docker-compose.yaml              # GraphDB, Keycloak, backend, frontend (profiles)
 ├── .env.example                     # Compose settings; copied to the git-ignored .env
 ├── scripts/check-compose-config.sh  # Renders every Compose option (CI job compose-config)
+├── setup.sh                         # One-command Docker setup (B9.2): .env, start, first user
 ├── Dockerfile
 ├── pyproject.toml                   # Project and dependency configuration (uv)
 └── .gitlab-ci.yml                   # CI/CD pipeline
@@ -227,10 +228,12 @@ uv run --no-sync python src/sindit/run_sindit.py
 
 ### Running with Docker
 ```bash
-cp .env.example .env && chmod 600 .env   # fill in the three secrets
-docker compose up -d --build
+./setup.sh            # or by hand: cp .env.example .env, fill in the secrets,
+                      # docker compose up -d --build
 ```
 One `docker-compose.yaml` (B9.1, decisions 45-47): GraphDB always; `COMPOSE_PROFILES` in `.env` picks `keycloak` (the all-in-one `keycloak/` image), `backend` (service `sindit`) and `frontend` (built from `SINDIT_FRONTEND_DIR`, default `../sindit-frontend`; reaches the backend at `http://sindit:9017`). Start order through health checks (`depends_on: service_healthy`; the backend's Keycloak dependency is `required: false`). Every port on `127.0.0.1` (frontend and Keycloak HTTP through `SINDIT_FRONTEND_BIND`/`KC_HTTP_BIND`); the Keycloak secrets are required (`${VAR:?}`) in every option. `USE_KEYCLOAK` (default `true`) and `KEYCLOAK_SERVER_URL` (default `http://keycloak:8080`) come from `.env`, not from `docker_environment_backend.env`; the token issuer is `KC_HOSTNAME`. `scripts/check-compose-config.sh` renders each option (README, *Run with Docker Compose*); a test checks the file's structure.
+
+`setup.sh` (B9.2, POSIX sh, shellcheck clean; `src/tests/test_setup_script.py` runs it with a fake `docker`): creates or completes `.env` (mode 0600; hex secrets from `/dev/urandom`; existing values kept), applies an option (`--keycloak`, `--accounts`, `--keycloak-url`, `--no-frontend`, `--services-only`; none: an existing `.env` keeps its choice) to `COMPOSE_PROFILES`/`USE_KEYCLOAK`/`KEYCLOAK_SERVER_URL`, stops services of profiles left out, `docker compose build` then `up -d --wait`, and creates the first user only when there is none: Keycloak through `kcadm.sh` in the keycloak container (admin and new password on its standard input, token in a temporary config file), accounts file through `authentication/first_account.py` in the backend container (`USER_PATH`, username and password on standard input), then restarts the backend. Secrets pass only through shell builtins (`read`, `printf`) and standard input, never a command line. `start`, `stop`, `status`, `reset` (asks; `down --volumes`, then empties `./GraphDB/home/data` and `./data_sindit` in a throwaway container of the GraphDB image).
 
 ### Running Tests
 ```bash
