@@ -175,3 +175,14 @@ def test_every_option_renders():
     if "is not a docker command" in result.stderr:
         pytest.skip("Docker Compose plugin not installed")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_backend_is_healthy_only_once_it_reaches_keycloak():
+    """With the keycloak profile optional (`required: false`), an unhealthy
+    Keycloak must still keep the frontend from starting: the backend's health
+    check also reads the realm when it signs users in through Keycloak."""
+    script = _services()["sindit"]["healthcheck"]["test"][-1]
+    assert "/health/ready" in script
+    assert 'os.environ.get("USE_KEYCLOAK")' in script
+    assert "{url}/realms/{realm}" in script
+    compile(script, "healthcheck", "exec")
