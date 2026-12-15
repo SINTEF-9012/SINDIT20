@@ -35,6 +35,7 @@ connector's ``on_message`` callback, as paho's network thread does.
 """
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import json
@@ -85,6 +86,7 @@ from sindit.knowledge_graph.relationship_model import (
     ConnectedToRelationship,
 )
 from sindit.util.datetime_util import get_current_local_time
+from sindit.util.log import account_ref
 from sindit.util.runtime_registry import Tickets
 
 PASSWORD = "only-for-this-test"
@@ -2828,6 +2830,520 @@ def test_a_refresh_waits_for_a_newer_save_while_an_older_one_runs(
     assert _node(api, "alice", CONNECTION).isConnected is True
 
 
+# Connections start at startup (B7.1)
+
+
+def _store_connection_and_property(api, user):
+    """``user``'s workspace stores an MQTT connection to ``<user>.invalid``
+    and a streaming property on it, with the SINDIT ontology the bulk loading
+    finds properties through (in GraphDB it is preloaded)."""
+    api.kg_service.dataset.parse(
+        Path(__file__).parents[2] / "GraphDB" / "graph_model" / "SINDITKG.ttl",
+        format="turtle",
+    )
+    kg = _in_graph(api, user)
+    kg.save_node(
+        Connection(uri=CONNECTION, type="mqtt", host=f"{user}.invalid", port=1883)
+    )
+    kg.save_node(StreamingProperty(**_streaming_property(f"{user}'s")))
+
+
+def _startup_loading_ended(api, user):
+    load = api.connectors.startup_loading(api.workspaces[user])
+    assert load is not None
+    load.result(timeout=MEET_TIMEOUT)
+
+
+def _started(api, user):
+    """``user``'s connector, running with ``user``'s property attached."""
+    connector = api.connectors.connections[_key(api, user, CONNECTION)]
+    connector.thread.join(timeout=MEET_TIMEOUT)  # the broker has answered
+    assert connector.host == f"{user}.invalid"
+    assert api.connectors.properties[_key(api, user, PROPERTY)].connector is connector
+    # Subscribed when attached and on the broker's answer, whichever is first.
+    assert set(connector.client.subscribed) == {TOPIC}
+    assert _node(api, user, CONNECTION).isConnected is True
+    return connector
+
+
+def test_every_stored_workspace_starts_its_connections_at_startup(fresh, monkeypatch):
+    """B7.1: after a restart, Alice's and Bob's connections and properties
+    run without any request of theirs, each in its own workspace."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    for user in USERS:
+        _store_connection_and_property(api, user)
+
+    with TestClient(api.app):  # running: shutdown stops the connectors (B7.3)
+        for user in USERS:
+            _startup_loading_ended(api, user)
+
+        for user in USERS:
+            _started(api, user)
+
+
+def _loop_until_disconnected(monkeypatch):
+    """Fake MQTT clients whose network loop delivers the broker's acceptance
+    and runs until ``disconnect`` (``client.disconnected``), as paho's does
+    while connected; ``client.connects`` counts the connects."""
+    real_init, real_connect = FakeMQTTClient.__init__, FakeMQTTClient.connect
+
+    def init(client, *args, **kwargs):
+        real_init(client, *args, **kwargs)
+        client.disconnected = threading.Event()
+        client.connects = 0
+
+    def connect(client, *args):
+        real_connect(client, *args)
+        client.connects += 1
+        client.disconnected.clear()  # a stop before the start disconnected
+
+    def loop_until_disconnected(client):
+        _broker_answers(client)
+        client.disconnected.wait(timeout=MEET_TIMEOUT)
+
+    monkeypatch.setattr(FakeMQTTClient, "__init__", init)
+    monkeypatch.setattr(FakeMQTTClient, "connect", connect)
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", loop_until_disconnected)
+    monkeypatch.setattr(
+        FakeMQTTClient, "disconnect", lambda client: client.disconnected.set()
+    )
+
+
+def test_the_app_shutdown_stops_connectors_started_after_a_first_start(
+    fresh, monkeypatch
+):
+    """B7.3: no workspace has a connection at startup; Alice's MQTT
+    connection is created and started by her requests. The app's shutdown
+    stops it through its own ``stop`` (the client disconnects and the network
+    loop ends), writes no status, and leaves no non-daemon thread of it."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
+
+    with TestClient(api.app):
+        for user in USERS:
+            _startup_loading_ended(api, user)
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+        connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        assert connector.handshake.result(timeout=MEET_TIMEOUT) is None
+        assert connector.thread.is_alive()
+        assert connector.thread.daemon
+
+    assert connector.client.disconnected.is_set()
+    connector.thread.join(timeout=MEET_TIMEOUT)
+    assert not connector.thread.is_alive()
+    assert _node(api, "alice", CONNECTION).isConnected is True
+
+
+def test_a_start_queued_at_shutdown_starts_nothing(fresh, monkeypatch):
+    """!77 round 2: a connector start still queued when the app shuts down
+    does not run afterwards; the next app start allows starts again."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+
+    with TestClient(api.app):
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    pool.drain()
+
+    assert connector.client.connects == 0
+    assert connector.thread is None
+
+    with TestClient(api.app):
+        _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+        pool.drain()
+        running = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        assert running.handshake.result(timeout=MEET_TIMEOUT) is None
+        assert running.thread.is_alive()
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_start_under_way_at_shutdown_is_stopped_when_it_returns(
+    fresh, monkeypatch, restarted
+):
+    """!77 rounds 2 and 3: a start that is connecting when the app shuts
+    down connects after the shutdown's stop; its connector is stopped again
+    when the start returns, also when the app has started again meanwhile,
+    and writes no status."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
+    pool = QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    connecting, connect = threading.Event(), threading.Event()
+    counted_connect = FakeMQTTClient.connect
+
+    def slow_connect(client, *args):
+        connecting.set()
+        assert connect.wait(timeout=MEET_TIMEOUT)
+        counted_connect(client, *args)
+
+    with TestClient(api.app):
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        monkeypatch.setattr(FakeMQTTClient, "connect", slow_connect)
+        start = threading.Thread(target=pool.drain, daemon=True)
+        start.start()
+        assert connecting.wait(timeout=MEET_TIMEOUT)
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+
+    with contextlib.ExitStack() as app:
+        if restarted:
+            app.enter_context(TestClient(api.app))
+        connect.set()
+        start.join(timeout=MEET_TIMEOUT)
+
+        assert not start.is_alive()
+        assert connector.client.connects == 1
+        assert connector.client.disconnected.is_set()
+        connector.thread.join(timeout=MEET_TIMEOUT)
+        assert not connector.thread.is_alive()
+        assert _node(api, "alice", CONNECTION).isConnected is not False
+
+
+@pytest.mark.parametrize(
+    "teardown", ["replace", "failed replacement", "delete", "shutdown"]
+)
+def test_a_retired_connector_stops_when_a_property_cleanup_raises(
+    fresh, monkeypatch, caplog, teardown
+):
+    """B7.4: Alice's MQTT connection runs with her property, whose cleanup
+    raises when the connector is replaced (new settings), torn down because
+    its replacement cannot be built (a secret not in her vault), deleted, or
+    stopped at the app's shutdown. The old connector, no longer registered,
+    still disconnects from its broker; the request still fails (the shutdown
+    logs the error)."""
+    api = fresh
+    _loop_until_disconnected(monkeypatch)
+
+    cleanups = []
+
+    def raising_cleanup():
+        cleanups.append(teardown)
+        raise RuntimeError("property cleanup failed")
+
+    with caplog.at_level(logging.ERROR), contextlib.ExitStack() as app:
+        if teardown == "shutdown":
+            app.enter_context(TestClient(api.app))
+            for user in USERS:
+                _startup_loading_ended(api, user)
+        _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+        _post(api, "alice", "/kg/streaming_property", _streaming_property("alice's"))
+        old = api.connectors.connections[_key(api, "alice", CONNECTION)]
+        assert old.handshake.result(timeout=MEET_TIMEOUT) is None
+        prop = api.connectors.properties[_key(api, "alice", PROPERTY)]
+        assert prop.connector is old
+        monkeypatch.setattr(prop, "cleanup", raising_cleanup)
+
+        if teardown == "replace":
+            body = _mqtt_connection("alice-new.invalid")
+        elif teardown == "failed replacement":
+            body = _mqtt_connection(
+                "alice.invalid", username="sensor", passwordPath="b74/not-stored"
+            )
+        if teardown in ("replace", "failed replacement"):
+            response = api.client.post(
+                "/kg/connection",
+                json=body,
+                params={"overwrite": "true"},
+                headers=_auth(api, "alice"),
+            )
+        elif teardown == "delete":
+            response = api.client.delete(
+                "/kg/node", params={"node_uri": CONNECTION}, headers=_auth(api, "alice")
+            )
+        if teardown != "shutdown":
+            # The cleanup's error still reaches the caller, as before.
+            assert response.status_code == 500
+
+    assert cleanups == [teardown]
+    if teardown == "shutdown":
+        assert any(
+            record.getMessage().startswith(f"Could not stop connector {CONNECTION}")
+            and "RuntimeError" in record.getMessage()
+            for record in caplog.records
+        )
+    assert api.connectors.connections.get(_key(api, "alice", CONNECTION)) is not old
+    assert old.client.disconnected.is_set()
+    old.thread.join(timeout=MEET_TIMEOUT)
+    assert not old.thread.is_alive()
+
+
+def test_a_workspace_failing_at_startup_does_not_stop_the_others(
+    fresh, monkeypatch, caplog
+):
+    """B7.1: Alice's nodes cannot be read at startup (GraphDB error). Bob's
+    connection still starts; Alice's is left to her refresh, and the log
+    names her account by its reference only."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    for user in USERS:
+        _store_connection_and_property(api, user)
+    real = api.kg_service.graph_query
+    alice_graph = api.workspaces["alice"]
+
+    def failing_in_one_graph(query, accept):
+        if alice_graph in query:
+            raise GraphDBQueryError("GraphDB said something internal")
+        return real(query, accept)
+
+    monkeypatch.setattr(api.kg_service, "graph_query", failing_in_one_graph)
+
+    # The app runs until the end: after its shutdown no connector starts.
+    with caplog.at_level(logging.INFO), TestClient(api.app):
+        for user in USERS:
+            _startup_loading_ended(api, user)
+
+        _started(api, "bob")
+        assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+        failures = [
+            r.getMessage() for r in caplog.records if "startup" in r.getMessage()
+        ]
+        assert any(account_ref("alice") in line for line in failures), failures
+        assert not any("alice" in line for line in caplog.messages)
+        assert "something internal" not in caplog.text
+
+        monkeypatch.setattr(api.kg_service, "graph_query", real)
+        response = _refresh(api, "alice", "/connections/refresh")
+        assert response.status_code == 200, response.text
+        _started(api, "alice")
+
+
+def test_a_refresh_during_the_startup_loading_does_not_start_twice(fresh, monkeypatch):
+    """B7.1: Alice signs in while the startup loading of her workspace is
+    starting her connection (the broker is being reached). Her refresh
+    answers 200 and is running; it runs once the loading has returned, and
+    finds the connection running: it is started once, with one connector."""
+    api = fresh
+    monkeypatch.setattr(FakeMQTTClient, "loop_forever", _broker_answers)
+    _store_connection_and_property(api, "alice")
+    connects, connecting, reach = [], threading.Event(), threading.Event()
+    connect = FakeMQTTClient.connect
+
+    def held(self, host, port, keepalive):
+        connects.append(host)
+        connecting.set()
+        reach.wait(timeout=MEET_TIMEOUT)
+        return connect(self, host, port, keepalive)
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", held)
+    endpoints = sys.modules["sindit.api.connection_endpoints"]
+    refresh = endpoints.initialize_connections_and_properties
+    loading_ended_first = []
+
+    def recorded(**kwargs):
+        load = api.connectors.startup_loading(api.workspaces["alice"])
+        loading_ended_first.append(load.done())
+        return refresh(**kwargs)
+
+    monkeypatch.setattr(endpoints, "initialize_connections_and_properties", recorded)
+    responses = []
+    signing_in = threading.Thread(
+        target=lambda: responses.append(
+            TestClient(api.app).post(
+                "/connections/refresh", headers=_auth(api, "alice")
+            )
+        )
+    )
+
+    with TestClient(api.app):
+        assert connecting.wait(timeout=MEET_TIMEOUT)
+        signing_in.start()
+        try:
+            deadline = time.monotonic() + MEET_TIMEOUT
+            while not _refresh_running(api, "alice"):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert loading_ended_first == []  # waits for the loading
+        finally:
+            reach.set()
+            signing_in.join(timeout=MEET_TIMEOUT)
+        _startup_loading_ended(api, "alice")
+
+        assert responses[0].status_code == 200, responses[0].text
+        assert loading_ended_first == [True]
+        connector = _started(api, "alice")
+        assert connects == ["alice.invalid"]
+        key = _key(api, "alice", CONNECTION)
+        assert api.connectors.connections[key] is connector
+        assert _refresh_running(api, "alice") is False
+
+
+def test_a_refresh_does_not_restart_a_connection_accepted_after_its_check(
+    fresh, monkeypatch
+):
+    """!72 round 1, finding 1: a default refresh finds Alice's connection
+    not connected yet (the broker has not answered); the broker accepts it
+    before the refresh reserves a start. The refresh does not restart it."""
+    api = fresh
+    connects = []
+    connect = FakeMQTTClient.connect
+
+    def counted(self, host, port, keepalive):
+        connects.append(host)
+        return connect(self, host, port, keepalive)
+
+    monkeypatch.setattr(FakeMQTTClient, "connect", counted)
+    _post(api, "alice", "/kg/connection", _mqtt_connection("alice.invalid"))
+    connector = api.connectors.connections[_key(api, "alice", CONNECTION)]
+    start = api.connectors._start_connector
+
+    def accepted_first(*args, **kwargs):
+        _broker_answers(connector.client)  # between the check and the start
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(api.connectors, "_start_connector", accepted_first)
+    response = _refresh(api, "alice", "/connection/refresh", connection_uri=CONNECTION)
+    assert response.status_code == 200, response.text
+
+    assert connects == ["alice.invalid"]
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is connector
+    assert connector.is_connected
+    assert _refresh_running(api, "alice") is False
+
+
+def test_the_loading_finds_every_node_when_one_is_deleted_between_pages(fresh):
+    """!72 round 1, finding 2: a connection of the first page is deleted
+    after that page is read; the next page still has every later one."""
+    api = fresh
+    kg = _in_graph(api, "alice")
+    uris = [EX + f"connection-{i}" for i in range(5)]
+    for uri in uris:
+        kg.save_node(Connection(uri=uri, type="mqtt", host="alice.invalid", port=1883))
+
+    read = []
+    for node in api.connectors._iter_nodes_by_class(Connection.CLASS_URI, 2, kg):
+        read.append(str(node.uri))
+        if len(read) == 2:
+            kg.delete_node(uris[0])
+
+    assert read == uris
+
+
+def test_the_startup_loading_stops_at_shutdown(fresh):
+    """!72 round 1, finding 4: once ``stop`` is set, the loading reads and
+    starts nothing more; its loading future cannot be cancelled by a refresh
+    that stops waiting (finding 3)."""
+    api = fresh
+    _store_connection_and_property(api, "alice")
+    kg = _in_graph(api, "alice")
+    stop = threading.Event()
+    stop.set()
+    loads = api.connectors.plan_startup_loading([kg.get_graph_uri()])
+    assert not loads[kg.get_graph_uri()].cancel()
+
+    api.connectors.start_all_connections([("alice", kg)], stop=stop, loads=loads)
+    api.connectors.initialize_connections_and_properties(
+        replace=False, username="alice", kg_connector=kg, stop=stop
+    )
+
+    assert loads[kg.get_graph_uri()].done()
+    assert _key(api, "alice", CONNECTION) not in api.connectors.connections
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+
+
+class _PagedWorkspace:
+    """A workspace graph read page by page. The first page of ``held_class``
+    is full (another would follow) and is returned only once ``release`` is
+    set; any other page has one node (the last page)."""
+
+    def __init__(self, name, held_class=None):
+        self.graph = EX + f"graph-{name}"
+        self.held_class = held_class
+        self.reads = []
+        self.reading = threading.Event()
+        self.release = threading.Event()
+
+    def get_graph_uri(self):
+        return self.graph
+
+    def load_nodes_by_class_after(self, class_uri, after="", limit=50):
+        self.reads.append((class_uri, after))
+        count = 1
+        if class_uri == self.held_class and not after:
+            self.reading.set()
+            if not self.release.wait(timeout=MEET_TIMEOUT):
+                raise TimeoutError("page read never released")
+            count = limit
+        uris = [f"{self.graph}/{len(self.reads)}-{i}" for i in range(count)]
+        return [types.SimpleNamespace(uri=uri) for uri in uris], uris
+
+
+@pytest.mark.parametrize(
+    "held", [Connection.CLASS_URI, AbstractAssetProperty.CLASS_URI]
+)
+def test_a_shutdown_during_a_startup_page_read_stops_the_loading(
+    fresh, monkeypatch, caplog, held
+):
+    """B7.2: the app shuts down while the startup loading of Alice's
+    workspace waits for GraphDB to return a page of connections (or, after
+    the connections, of properties). Once that read returns, none of its
+    nodes is updated, no further page is read, Bob's workspace (not begun,
+    one workspace at a time) is skipped, and the loading returns."""
+    api = fresh
+    monkeypatch.setattr(api.connectors, "STARTUP_WORKERS", 1)
+    updated = {"connections": [], "properties": []}
+
+    def recorder(kind):
+        def update(node, **kwargs):
+            updated[kind].append(node.uri)
+            return object()
+
+        return update
+
+    monkeypatch.setattr(
+        api.connectors, "update_connection_node", recorder("connections")
+    )
+    monkeypatch.setattr(api.connectors, "update_property_node", recorder("properties"))
+    entered = []
+    initialize = api.connectors.initialize_connections_and_properties
+
+    def recorded(**kwargs):
+        entered.append(kwargs["kg_connector"].get_graph_uri())
+        return initialize(**kwargs)
+
+    monkeypatch.setattr(
+        api.connectors, "initialize_connections_and_properties", recorded
+    )
+    alice, bob = _PagedWorkspace("alice", held), _PagedWorkspace("bob")
+    loads = api.connectors.plan_startup_loading([alice.graph, bob.graph])
+    stop, returned = threading.Event(), threading.Event()
+
+    def start_all():
+        api.connectors.start_all_connections(
+            [("alice", alice), ("bob", bob)], stop=stop, loads=loads
+        )
+        returned.set()  # not reached if it raised
+
+    loading = threading.Thread(target=start_all, daemon=True)
+
+    with caplog.at_level(logging.DEBUG):
+        loading.start()
+        try:
+            assert alice.reading.wait(timeout=MEET_TIMEOUT)
+            stop.set()  # the shutdown event
+        finally:
+            alice.release.set()
+            loading.join(timeout=MEET_TIMEOUT)
+
+    assert not loading.is_alive()
+    assert returned.is_set()
+    assert all(load.done() for load in loads.values())
+    assert entered == [alice.graph]  # Bob's workspace is skipped
+    assert alice.reads[-1] == (held, "")  # no page after the held one
+    assert bob.reads == []
+    assert updated["properties"] == []
+    if held == Connection.CLASS_URI:
+        assert alice.reads == [(Connection.CLASS_URI, "")]
+        assert updated["connections"] == []
+    else:  # the connections were loaded before the shutdown
+        assert alice.reads == [(Connection.CLASS_URI, ""), (held, "")]
+        assert updated["connections"] == [f"{alice.graph}/1-0"]
+    assert "not started" not in caplog.text
+
+
 # Blocking calls (BE-24)
 
 # Routes that stay async: they do no blocking I/O (their dependencies run in
@@ -3565,6 +4081,67 @@ def test_a_changed_topic_is_unsubscribed_unless_another_property_uses_it(
     _update(api, "alice", {"uri": other["uri"], "streamingTopic": NEW_TOPIC})
 
     assert TOPIC not in api.connector.client.subscribed
+
+
+# Deleting a streaming property (GitLab issue #5, B7.5): ``DELETE /kg/node``
+# detaches it, and its topic filter is unsubscribed unless another property
+# of the connection still uses it.
+
+
+def test_deleting_a_streaming_property_unsubscribes_its_topic(streaming, monkeypatch):
+    """Alice deletes her only property on TOPIC: her connection unsubscribes
+    it and keeps running. Bob's property with the same URI keeps its
+    subscription."""
+    api = streaming
+    bob_connector = api.connectors.connections[_key(api, "bob", CONNECTION)]
+    disconnects = []
+    monkeypatch.setattr(
+        api.connector.client, "disconnect", lambda: disconnects.append(True)
+    )
+    assert TOPIC in api.connector.client.subscribed
+
+    _delete(api, "alice", PROPERTY)
+
+    assert TOPIC not in api.connector.client.subscribed
+    assert PROPERTY not in api.connector._observers
+    assert _key(api, "alice", PROPERTY) not in api.connectors.properties
+    assert api.connectors.connections[_key(api, "alice", CONNECTION)] is api.connector
+    assert not api.connector.retired and disconnects == []
+    assert TOPIC in bob_connector.client.subscribed
+    assert bob_connector._observers[PROPERTY] is api.bob_prop
+
+
+def test_deleting_a_streaming_property_keeps_a_topic_another_property_uses(
+    streaming,
+):
+    """Another property of the connection on the same topic keeps the
+    subscription and still gets values; the deleted one gets none."""
+    api = streaming
+    other = {**_streaming_property("other"), "uri": EX + "other-temperature"}
+    _post(api, "alice", "/kg/streaming_property", other)
+
+    _delete(api, "alice", PROPERTY)
+
+    assert TOPIC in api.connector.client.subscribed
+    assert list(api.connector._observers) == [other["uri"]]
+    _deliver_on(api.connector, TOPIC, {"temperature": 5})
+    assert str(_node(api, "alice", other["uri"]).propertyValue) == "5"
+    assert _triples(api, "alice", PROPERTY) == set()
+    assert api.prop.value is None
+
+
+def test_a_message_after_the_delete_writes_nothing_for_the_property(streaming):
+    """A message on the deleted property's topic that still arrives (sent
+    before the unsubscription took effect) neither updates the detached
+    property nor stores anything under its URI."""
+    api = streaming
+
+    _delete(api, "alice", PROPERTY)
+    _deliver_on(api.connector, TOPIC, {"temperature": 7})
+
+    assert api.prop.value is None and api.prop.connector is None
+    assert _triples(api, "alice", PROPERTY) == set()
+    assert not _in_workspace(api, "alice", PROPERTY)
 
 
 def test_a_failed_subscription_leaves_no_observer():

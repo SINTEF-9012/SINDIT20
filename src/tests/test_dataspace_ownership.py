@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from sindit.dataspace.connector_dataspace import DataspaceConnector
 from sindit.dataspace.edc_mapping import asset_belongs_to, build_http_asset
+from sindit.knowledge_graph.graph_model import AbstractAsset
 
 NS = "http://sindit.sintef.no/2.0#sindit/"
 DS_A, WS_A = NS + "sintef-dataspace", NS + "NordicTestLab"
@@ -73,10 +74,9 @@ class FakeEDC:
         self.deleted_cds.append(cd_id)
         return True
 
-    def delete_asset(self, asset_id):
+    def delete_asset_unless_agreed(self, asset_id):
         self.deleted_assets.append(asset_id)
-        self.assets.pop(asset_id, None)
-        return True
+        return "deleted" if self.assets.pop(asset_id, None) else "absent"
 
 
 def test_sync_removes_only_own_orphans():
@@ -85,7 +85,7 @@ def test_sync_removes_only_own_orphans():
     other_nodes = asset(NS + "location1", DS_B, WS_B)
     edc = FakeEDC([mine_listed, mine_orphan, other_nodes])
 
-    kg = SimpleNamespace(load_node_by_uri=lambda uri: SimpleNamespace(uri=uri))
+    kg = SimpleNamespace(load_node_by_uri=lambda uri: AbstractAsset(uri=uri))
     connector = DataspaceConnector(
         endpoint="http://edc/management",
         sindit_api_base_url="http://sindit-2:9017",
@@ -101,4 +101,10 @@ def test_sync_removes_only_own_orphans():
 
     assert edc.deleted_assets == [mine_orphan["@id"]]
     assert other_nodes["@id"] in edc.assets
-    assert summary == {"local": 1, "remote": 2, "published": 1, "removed": 1}
+    assert summary == {
+        "local": 1,
+        "remote": 2,
+        "published": 1,
+        "removed": 1,
+        "failed": {},
+    }

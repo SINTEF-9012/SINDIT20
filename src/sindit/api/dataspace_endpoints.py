@@ -20,7 +20,17 @@ from sindit.common.semantic_knowledge_graph.rdf_model import (
     UnknownNodeClass,
     URIRefNode,
 )
-from sindit.dataspace.connector_dataspace import _extract_node_uris
+from sindit.dataspace.connector_dataspace import (
+    NOT_PUBLISHABLE,
+    NOT_RUNNING,
+    OWNED_ELSEWHERE,
+    PUBLISH_FAILED,
+    UNPUBLISH_FAILED,
+    UNPUBLISH_REASONS,
+    _extract_node_uris,
+    is_publishable,
+)
+from sindit.dataspace.edc_client import EDCAssetOwnedElsewhere
 from sindit.dataspace.edc_mapping import asset_belongs_to, redact_asset_secrets
 from sindit.dataspace.setup_dataspace import (
     _connector_key,
@@ -393,8 +403,11 @@ def publish_nodes_to_dataspace(
     one that failed and was not listed before is withdrawn. The response
     lists the URIs ``requested``, those ``published``, and per URI that was
     not published the reason, in ``failed`` (``"invalid URI"``, ``"not
-    found"``, ``"not publishable"`` for a node of a class that cannot be
-    loaded, ``"dataspace not running"`` or ``"EDC publish failed"``).
+    found"``, ``"not publishable"`` for a node of a class a dataspace does
+    not offer (``PUBLISHABLE_CLASSES``: assets and properties; also one that
+    cannot be loaded), ``"dataspace not running"``, ``"owned by another dataspace or
+    workspace"`` when the node's EDC asset is another dataspace's or
+    workspace's, or ``"EDC publish failed"``).
 
     Runs after other writes in the workspace, so a node deleted meanwhile is
     not added.
@@ -430,13 +443,17 @@ def publish_nodes_to_dataspace(
             published: list[str] = []
             for node_uri, node in nodes.items():
                 if connector is None:
-                    failed[node_uri] = "dataspace not running"
+                    failed[node_uri] = NOT_RUNNING
                     continue
                 try:
                     connector.publish_node(node)
                 except Exception as e:  # noqa: BLE001
                     log_error("Dataspace %s: publishing %s failed", e, uri, node_uri)
-                    failed[node_uri] = "EDC publish failed"
+                    failed[node_uri] = (
+                        OWNED_ELSEWHERE
+                        if isinstance(e, EDCAssetOwnedElsewhere)
+                        else PUBLISH_FAILED
+                    )
                     if node_uri not in listed:
                         # The asset may have been created without its
                         # contract definition: not offered, and not listed.
@@ -463,7 +480,13 @@ def unpublish_nodes_from_dataspace(
 ) -> dict:
     """Remove nodes from ``dataspaceAssets`` and unpublish from EDC.
 
-    Runs after other writes in the workspace (B6.8)."""
+    The response lists the URIs ``requested``, those whose EDC asset was
+    deleted in ``unpublished``, and per other URI the reason in ``failed``
+    (``"not published"``, ``"agreements kept"`` for an asset a contract
+    agreement references, which is no longer offered, ``"owned by another
+    dataspace or workspace"``, ``"dataspace not running"`` or ``"EDC
+    unpublish failed"``); 200 also when some or all fail, as for publish
+    (B3.4c). Runs after other writes in the workspace (B6.8)."""
     ws = workspace
     # Under the write lock: loading may start a connector, which writes
     # its status and syncs its offers (B6.8).
@@ -492,11 +515,28 @@ def unpublish_nodes_from_dataspace(
             _key = _connector_key(ws.uri, str(ds_node.uri))
             connector = dataspace_connectors.get(_key)
             unpublished: list[str] = []
-            if connector is not None:
-                for node_uri in payload.node_uris:
-                    if connector.unpublish_node(node_uri):
-                        unpublished.append(node_uri)
-            return {"requested": payload.node_uris, "unpublished": unpublished}
+            failed: dict[str, str] = {}
+            for node_uri in dict.fromkeys(payload.node_uris):
+                if connector is None:
+                    failed[node_uri] = NOT_RUNNING
+                    continue
+                # An asset kept for its agreements is not unpublished
+                # (decision 11). A failure does not stop the other nodes.
+                try:
+                    outcome = connector.unpublish_node(node_uri)
+                except Exception as e:  # noqa: BLE001
+                    log_error("Offer of a node not withdrawn", e)
+                    failed[node_uri] = UNPUBLISH_FAILED
+                    continue
+                if outcome == "deleted":
+                    unpublished.append(node_uri)
+                else:
+                    failed[node_uri] = UNPUBLISH_REASONS[outcome]
+            return {
+                "requested": payload.node_uris,
+                "unpublished": unpublished,
+                "failed": failed,
+            }
         except Exception as e:
             raise api_error(e, "unpublishing from dataspace")
 
@@ -509,8 +549,11 @@ def sync_dataspace(
 ) -> dict:
     """Reconcile the EDC catalog with this dataspace's ``dataspaceAssets``.
 
-    Runs after other writes in the workspace, so it lists the nodes as a
-    publish, unpublish or node delete under way leaves them (B6.8)."""
+    Answers the counts ``local``, ``remote``, ``published`` and ``removed``,
+    and in ``failed`` the reason per node URI whose offer is not as listed
+    (``DataspaceConnector.sync``, B3.4c). Runs after other writes in the
+    workspace, so it lists the nodes as a publish, unpublish or node delete
+    under way leaves them (B6.8)."""
     ws = workspace
     # Under the write lock: loading may start a connector, which writes
     # its status and syncs its offers (B6.8).
@@ -593,9 +636,11 @@ def dataspace_node_callback(
     header whose value is stored in the SINDIT vault at the path given by
     ``sinditCallbackKeyPath`` on the :class:`DataspaceManagement` node.
 
-    Only nodes in the dataspace's published list (``dataspaceAssets``) are
-    served, at a fixed depth (``CALLBACK_NODE_DEPTH``); any other node, a node
-    after it is unpublished and a listed node that no longer exists get 404;
+    Only nodes in the dataspace's published list (``dataspaceAssets``) of a
+    class a dataspace offers (``PUBLISHABLE_CLASSES``) are served, at a fixed
+    depth (``CALLBACK_NODE_DEPTH``); any other node, a node after it is
+    unpublished, a listed node of another class (listed before B8.3) and a
+    listed node that no longer exists get 404;
     a failed knowledge-graph query gets 503. ``depth`` (which published
     assets still send) stays accepted but is ignored and deprecated. The node
     is read from the dataspace's own workspace without changing the graph
@@ -655,7 +700,8 @@ def dataspace_node_callback(
         lambda: workspace_kg.load_node_by_uri(node_uri, depth=CALLBACK_NODE_DEPTH),
         f"node {node_uri}",
     )
-    if node is None:
+    # A node listed before only these classes were published (B8.3).
+    if node is None or not is_publishable(node):
         raise not_found
     return node
 
@@ -751,10 +797,13 @@ def _nodes_to_publish(ws: RequestWorkspace, node_uris: list[str]):
             continue
         except _NODE_ABSENT_ERRORS:
             # Stored, but of a class the node model cannot load.
-            failed[node_uri] = "not publishable"
+            failed[node_uri] = NOT_PUBLISHABLE
             continue
         if node is None:
             failed[node_uri] = "not found"
+        elif not is_publishable(node):
+            # Loaded, but not an asset or property: never offered (B8.3).
+            failed[node_uri] = NOT_PUBLISHABLE
         else:
             nodes[node_uri] = node
     return nodes, failed

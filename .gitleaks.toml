@@ -5,12 +5,5 @@ title = "SINDIT Gitleaks Config"
 [extend]
 useDefault = true
 
-# No file is exempt. The only exception is a SonarQube project badge token
-# (`sqb_`, in the badge links of the top-level README): it only reads badges and
-# is public by design. The pattern is matched against each found secret on its
-# own, so another secret on the same line is still reported.
-[allowlist]
-description = "SonarQube project badge tokens"
-regexes = [
-  '''^sqb_[0-9a-f]{40}$''',
-]
+# No file and no secret is exempt (the SonarQube badge links, the only exception
+# before, are gone with the SonarQube job).

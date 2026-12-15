@@ -20,6 +20,35 @@ logger = logging.getLogger("sindit")
 logger.setLevel(logging.DEBUG)
 
 
+class AccessLogWithoutQuery(logging.Filter):
+    """Drops the query string from uvicorn's access-log lines (B8.4): a query
+    can name a workspace (whose graph name derives from the username) or node
+    URIs. uvicorn logs ``(client address, method, path with query, HTTP
+    version, status)``; the path keeps everything before the first ``?``
+    (uvicorn percent-encodes a ``?`` in the path itself)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            record.args = args[:2] + (args[2].split("?", 1)[0],) + args[3:]
+        return True
+
+
+def install_access_log_filter() -> None:
+    """Puts ``AccessLogWithoutQuery`` on the ``uvicorn.access`` logger once.
+    A logger's filters outlive uvicorn's logging config (``dictConfig`` keeps
+    them), so it holds however the app is served."""
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, AccessLogWithoutQuery) for f in access.filters):
+        access.addFilter(AccessLogWithoutQuery())
+
+
+# Installed on import, with the logging set-up above: the app's modules
+# import this one, so it holds when the app is imported (run_sindit.py, or
+# ``uvicorn sindit.api.api:app``).
+install_access_log_filter()
+
+
 class LogSafe:
     """Marks an exception class whose texts are made for the log: they say
     what is wrong and quote no value, query, URL or secret. ``error_summary``

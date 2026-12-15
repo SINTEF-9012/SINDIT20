@@ -2,7 +2,7 @@ import contextlib
 import contextvars
 import logging
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 
 from sindit.knowledge_graph.graph_model import (
     AbstractAssetProperty,
@@ -18,7 +18,7 @@ from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key
-from sindit.util.log import log_error, logger
+from sindit.util.log import account_ref, log_error, logger
 from sindit.util.outbound import DestinationRefused
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
@@ -173,6 +173,46 @@ def _stop_quietly(connector) -> None:
         connector.stop(no_update_connection_status=True)
     except Exception as e:
         log_error("Could not stop connector %s", e, connector.uri, level=logging.DEBUG)
+
+
+# Set by the app's shutdown, cleared by its startup (B7.3): no connector
+# starts meanwhile.
+_shut_down = threading.Event()
+
+
+def allow_connector_starts() -> None:
+    """Let connectors start again (the app's startup)."""
+    _shut_down.clear()
+
+
+def stop_all_connectors() -> None:
+    """Stop every registered connector at the app's shutdown (B7.3), each
+    through its own ``stop``: an MQTT client disconnects from its broker once
+    the message it is handling has been written. Each is taken out of the
+    registry under a ticket of its own and retired, as a replaced connector
+    is (``_retire_connector``: no status write, so the stored ``isConnected``
+    stays and shutdown sends GraphDB nothing; its properties wait to be
+    rebuilt with the connection). So an older request does not install or
+    start it again, and a start of it under way stops it again when it
+    returns, also after a later startup. No connector starts until the next
+    startup (``allow_connector_starts``). Never raises."""
+    with _registry_lock:
+        _shut_down.set()
+        keys = list(connections)
+    for key in keys:
+        ticket = _connection_tickets.take(key)
+        try:
+            with _registry_lock:
+                connector = connections.pop(key, None)
+                if connector is not None:
+                    _retire(connector)
+        finally:
+            _connection_tickets.release(key, ticket)
+        if connector is not None:
+            try:
+                _retire_connector(key, connector)
+            except Exception as e:  # noqa: BLE001
+                log_error("Could not stop connector %s", e, connector.uri)
 
 
 def _load_optional(kg: SINDITKGConnector, uri: str):
@@ -362,8 +402,12 @@ def remove_connection_node(
     if connection is None:
         return False
 
-    _release_observers(connection)
-    _stop_quietly(connection)
+    try:
+        _release_observers(connection)
+    finally:
+        # Also when a property's cleanup raises: it is no longer registered,
+        # so nothing else would stop it (B7.4).
+        _stop_quietly(connection)
     connection.cleanup()
     return True
 
@@ -393,16 +437,21 @@ def _retire_connector(connection_key: tuple[str, str], old: Connector) -> None:
     retired), and keep its properties as orphans of the connection: they are
     rebuilt from the knowledge graph when the connection is built in that
     workspace (decision 21, B2.2). Rebuilding, instead of moving the
-    property objects, also fits a connection whose type changed."""
-    released = _release_observers(old)
-    with _registry_lock:
-        for prop in released:
-            prop_key = (connection_key[0], str(prop.uri))
-            if properties.get(prop_key) is prop:
-                del properties[prop_key]
-            # Also one still being built: it settles this entry itself.
-            _orphaned_properties[prop_key] = connection_key[1]
-    _stop_quietly(old)
+    property objects, also fits a connection whose type changed. ``old`` is
+    stopped also when that cleanup raises (B7.4): it is no longer
+    registered, so nothing else would stop it; the error still reaches the
+    caller."""
+    try:
+        released = _release_observers(old)
+        with _registry_lock:
+            for prop in released:
+                prop_key = (connection_key[0], str(prop.uri))
+                if properties.get(prop_key) is prop:
+                    del properties[prop_key]
+                # Also one still being built: it settles this entry itself.
+                _orphaned_properties[prop_key] = connection_key[1]
+    finally:
+        _stop_quietly(old)
 
 
 def _restore_orphans(
@@ -677,7 +726,7 @@ def _update_connection(
             # is connected: a refresh waits for it.
             _collect(getattr(connector, "start_ended", None))
             if not connector.is_connected:
-                _start_connector(key, connector, async_start)
+                _start_connector(key, connector, async_start, unless_connected=True)
             return connector
 
     try:
@@ -737,18 +786,26 @@ def _update_connection(
     return connector
 
 
-def _start_connector(key, connector: Connector, async_start: bool) -> None:
+def _start_connector(
+    key, connector: Connector, async_start: bool, unless_connected: bool = False
+) -> None:
     """Start ``connector``, at once or in a background thread. One start of a
     connector at a time, reserved from the request until the start has
     finished (``start_lock``): a start asked for while one is queued or
     running does nothing, so a queued duplicate cannot stop a connection the
-    first start just made."""
+    first start just made. With ``unless_connected``, a connector found
+    connected once the start is reserved is not started again: its earlier
+    start (and handshake) ended after the caller checked (B7.1)."""
     start_lock = getattr(connector, "start_lock", None)
     ended = Future()
     with _registry_lock:
         if start_lock is not None and not start_lock.acquire(blocking=False):
             # A refresh waits for the start under way instead (X-05).
             _collect(getattr(connector, "start_ended", None))
+            ended = None
+        elif unless_connected and connector.is_connected:
+            if start_lock is not None:
+                start_lock.release()
             ended = None
         else:
             connector.start_ended = ended
@@ -828,6 +885,9 @@ def _start_connector_sync(key, connector: Connector):
 
 
 def _start_and_check(key, connector: Connector):
+    with _registry_lock:
+        if _shut_down.is_set():
+            return  # the app has shut down (B7.3)
     try:
         # Stop the connector first to ensure a fresh start
         try:
@@ -845,7 +905,7 @@ def _start_and_check(key, connector: Connector):
         log_error("Error starting connector %s", e, connector.uri)
         _mark_start_failed(key, connector)
     with _registry_lock:
-        current = connections.get(key) is connector
+        current = connections.get(key) is connector and not _shut_down.is_set()
     if not current:
         _stop_quietly(connector)
 
@@ -873,26 +933,28 @@ def _start_connector_async(key, connector: Connector, release) -> None:
         raise
 
 
-def _iter_nodes_by_class(class_uri: str, batch_size: int, kg: SINDITKGConnector):
-    """Yield all nodes of a class by paging with skip/limit, read through
-    ``kg`` (the caller's workspace)."""
-    skip = 0
-    seen = set()
-    while True:
-        batch = kg.load_nodes_by_class(class_uri, skip=skip, limit=batch_size)
-        if not batch:
-            break
-
+def _iter_nodes_by_class(
+    class_uri: str,
+    batch_size: int,
+    kg: SINDITKGConnector,
+    stop: threading.Event | None = None,
+):
+    """Yield all nodes of a class, read through ``kg`` (the caller's
+    workspace) page by page, each page after the last URI read, so a node
+    deleted meanwhile does not hide a later one (B7.1). Ends early when
+    ``stop`` is set."""
+    after = ""
+    while stop is None or not stop.is_set():
+        batch, uris = kg.load_nodes_by_class_after(
+            class_uri, after=after, limit=batch_size
+        )
         for node in batch:
-            node_uri = str(getattr(node, "uri", ""))
-            if node_uri and node_uri not in seen:
-                seen.add(node_uri)
-                yield node
-
-        got = len(batch)
-        if got < batch_size:
-            break
-        skip += got
+            if stop is not None and stop.is_set():
+                return
+            yield node
+        if len(uris) < batch_size:
+            return
+        after = uris[-1]
 
 
 def initialize_connections_and_properties(
@@ -902,6 +964,7 @@ def initialize_connections_and_properties(
     username: str | None = None,
     *,
     kg_connector: SINDITKGConnector,
+    stop: threading.Event | None = None,
 ):
     """
     Initialize all connections and properties.
@@ -914,6 +977,8 @@ def initialize_connections_and_properties(
         kg_connector: The KG connector bound to the caller's workspace,
             required: the nodes are read through it, and the connectors and
             properties built keep it (see ``update_property_node``).
+        stop: If set, no further node is read or updated (the startup
+            loading at shutdown, B7.1).
 
     Each node is read again when its update runs, so a save made meanwhile
     is not undone by older data.
@@ -921,7 +986,9 @@ def initialize_connections_and_properties(
     require_vault_owner(username)
     # First initialize all connections
     not_built = set()
-    for node in _iter_nodes_by_class(Connection.CLASS_URI, batch_size, kg_connector):
+    for node in _iter_nodes_by_class(
+        Connection.CLASS_URI, batch_size, kg_connector, stop
+    ):
         connector = update_connection_node(
             node,
             replace=replace,
@@ -938,7 +1005,7 @@ def initialize_connections_and_properties(
     # and are rebuilt when it is built. Replacing or detaching a property
     # never deletes stored data such as an S3 object (BE-17).
     for node in _iter_nodes_by_class(
-        AbstractAssetProperty.CLASS_URI, batch_size, kg_connector
+        AbstractAssetProperty.CLASS_URI, batch_size, kg_connector, stop
     ):
         connection = getattr(node, "propertyConnection", None)
         if connection is not None and str(connection.uri) in not_built:
@@ -961,6 +1028,102 @@ def initialize_connections_and_properties(
             kg_connector=kg_connector,
             reload=True,
         )
+
+
+# Workspaces whose connections and properties are loaded at the same time at
+# startup (B7.1).
+STARTUP_WORKERS = 4
+
+# Per workspace graph, resolved when the startup loading of the workspace's
+# connections and properties has returned (B7.1): by then each of them is
+# built, or its update or start is under way and holds its ticket or
+# ``start_lock``. Replaced at each app start. Its own lock: a refresh reads
+# it on the event loop.
+_startup_loads: dict[str, Future] = {}
+_startup_lock = threading.Lock()
+
+
+def plan_startup_loading(graph_uris) -> dict[str, Future]:
+    """Register a startup loading for each workspace graph in ``graph_uris``
+    (replacing those of an earlier app start, which are resolved) and return
+    them, by graph URI."""
+    loads = {uri: _uncancellable() for uri in graph_uris}
+    with _startup_lock:
+        earlier = list(_startup_loads.values())
+        _startup_loads.clear()
+        _startup_loads.update(loads)
+    for load in earlier:
+        _resolve(load)
+    return loads
+
+
+def _uncancellable() -> Future:
+    """A future only the loader resolves: a refresh that stops waiting
+    cannot cancel it for the others."""
+    future = Future()
+    future.set_running_or_notify_cancel()
+    return future
+
+
+def startup_loading(graph_uri: str) -> Future | None:
+    """The startup loading of workspace ``graph_uri`` (resolved once it has
+    returned), or None if none was planned."""
+    with _startup_lock:
+        return _startup_loads.get(graph_uri)
+
+
+def _resolve(load: Future | None) -> None:
+    if load is not None and not load.done():
+        try:
+            load.set_result(None)
+        except InvalidStateError:
+            pass  # resolved meanwhile
+
+
+def start_all_connections(
+    workspaces: list[tuple[str, SINDITKGConnector]],
+    *,
+    stop: threading.Event,
+    loads: dict[str, Future],
+) -> None:
+    """Start the connections and properties of ``workspaces`` (owner, bound
+    connector) at startup, ``STARTUP_WORKERS`` workspaces at a time, as a
+    refresh without ``replace`` does (``initialize_connections_and_properties``:
+    owner's vault, outbound policy, tickets), with starts queued in the
+    connection pool. A workspace that fails is logged and left to the refresh
+    routes; nothing is tried again. The load of a workspace in ``loads`` (by
+    graph URI) is resolved when its loading has returned or was skipped.
+    Workspaces not begun when ``stop`` is set are skipped. Never raises
+    (B7.1)."""
+
+    def load(username: str, kg: SINDITKGConnector) -> None:
+        try:
+            if stop.is_set():
+                return
+            initialize_connections_and_properties(
+                replace=False,
+                async_start=True,
+                username=username,
+                kg_connector=kg,
+                stop=stop,
+            )
+        except Exception as e:  # noqa: BLE001
+            log_error(
+                "Connections of a workspace of account %s not started at startup",
+                e,
+                account_ref(username or ""),
+            )
+        finally:
+            _resolve(loads.get(kg.get_graph_uri()))
+
+    pool = ThreadPoolExecutor(STARTUP_WORKERS, thread_name_prefix="connection-start")
+    try:
+        for username, kg in workspaces:
+            pool.submit(load, username, kg)
+    finally:
+        pool.shutdown(wait=True)
+        for future in loads.values():
+            _resolve(future)
 
 
 def refresh_connection(
