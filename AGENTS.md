@@ -99,7 +99,9 @@ sindit/
 │   └── tests/                       # Test suite
 ├── GraphDB/                         # GraphDB Docker configuration
 ├── keycloak/                        # Keycloak configuration
-├── docker-compose.yaml
+├── docker-compose.yaml              # GraphDB, Keycloak, backend, frontend (profiles)
+├── .env.example                     # Compose settings; copied to the git-ignored .env
+├── scripts/check-compose-config.sh  # Renders every Compose option (CI job compose-config)
 ├── Dockerfile
 ├── pyproject.toml                   # Project and dependency configuration (uv)
 └── .gitlab-ci.yml                   # CI/CD pipeline
@@ -225,8 +227,10 @@ uv run --no-sync python src/sindit/run_sindit.py
 
 ### Running with Docker
 ```bash
-docker-compose up --build
+cp .env.example .env && chmod 600 .env   # fill in the three secrets
+docker compose up -d --build
 ```
+One `docker-compose.yaml` (B9.1, decisions 45-47): GraphDB always; `COMPOSE_PROFILES` in `.env` picks `keycloak` (the all-in-one `keycloak/` image), `backend` (service `sindit`) and `frontend` (built from `SINDIT_FRONTEND_DIR`, default `../sindit-frontend`; reaches the backend at `http://sindit:9017`). Start order through health checks (`depends_on: service_healthy`; the backend's Keycloak dependency is `required: false`). Every port on `127.0.0.1` (frontend and Keycloak HTTP through `SINDIT_FRONTEND_BIND`/`KC_HTTP_BIND`); the Keycloak secrets are required (`${VAR:?}`) in every option. `USE_KEYCLOAK` (default `true`) and `KEYCLOAK_SERVER_URL` (default `http://keycloak:8080`) come from `.env`, not from `docker_environment_backend.env`; the token issuer is `KC_HOSTNAME`. `scripts/check-compose-config.sh` renders each option (README, *Run with Docker Compose*); a test checks the file's structure.
 
 ### Running Tests
 ```bash
@@ -354,6 +358,6 @@ Stages:
 
 ## External Services
 - **GraphDB** - Port 7200 (RDF triple store)
-- **Keycloak** - Port 8080/8443 (Identity provider)
-- **PostgreSQL** - Port 5433 (Keycloak backend)
-- **pgAdmin** - Port 5050 (DB admin UI)
+- **Keycloak** - Port 8081 on the host, 8080 in the container; management 9000 (Identity provider)
+- **PostgreSQL** - Inside the Keycloak container only (Keycloak backend)
+- **Frontend** - Port 5173 on the host, 3000 in the container
