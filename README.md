@@ -54,7 +54,7 @@ What runs where (host ports in `.env`; every port is published on `127.0.0.1` on
 | Backend only | `COMPOSE_PROFILES=keycloak,backend`, or `backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
 | Services only (development) | `COMPOSE_PROFILES=keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts, as below |
 
-For *services only*, run the backend from this checkout as in [Run backend locally](#run-backend-locally), with the settings of `.env` (`USE_KEYCLOAK`, the client secret; read from the file, so the secret stays out of your shell history). `dev_environment_backend.env` reaches GraphDB at `localhost:7200` and Keycloak at `http://localhost:8081`; with other host ports in `.env`, also set `GRAPHDB_PORT` and `KEYCLOAK_SERVER_URL` there.
+For *services only*, run the backend from this checkout as in [Run backend locally](#run-backend-locally), with the settings of `.env` (`USE_KEYCLOAK`, the client secret; read from the file, so the secret stays out of your shell history). `dev_environment_backend.env` reaches GraphDB at `localhost:7200` and Keycloak at `http://localhost:8081`; with other host ports in `.env`, set `GRAPHDB_PORT` and `KEYCLOAK_SERVER_URL=http://localhost:<port>` in the shell for this command (they take precedence over `.env`; not in `.env`, where `KEYCLOAK_SERVER_URL` is the backend container's).
 ```bash
 uv run --env-file .env --no-sync python src/sindit/run_sindit.py
 ```
