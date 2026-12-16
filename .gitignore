@@ -41,9 +41,10 @@ Thumbs.db
 
 # Environment
 .env
-# setup.sh's temporary copies while it changes .env
+# setup.sh's temporary copies while it changes .env, and its lock
 .env.*
 !.env.example
+.setup.lock/
 
 # Local development accounts (password hashes): each developer creates their
 # own from user.example.json (README: "Local account").

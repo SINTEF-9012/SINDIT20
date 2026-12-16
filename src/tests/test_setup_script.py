@@ -8,10 +8,13 @@ request says how). Secret values are never printed by a failing check.
 """
 
 import os
+import pty
 import re
+import select
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -31,8 +34,8 @@ FAKE_DOCKER = """#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 case "$*" in
     "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
-    *"exec -T keycloak"*) cat >/dev/null; echo 1 ;;
-    *"exec -T sindit"*) cat >/dev/null ;;
+    *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
+    *"exec -T sindit"*) [ -t 0 ] || cat >/dev/null ;;
 esac
 exit 0
 """
@@ -57,7 +60,7 @@ def checkout(tmp_path):
     return repo
 
 
-def run(repo, *args, compose_version=None):
+def _env(repo, compose_version=None, extra_env=None):
     env = {
         "PATH": f"{repo.parent / 'bin'}:/usr/bin:/bin",
         "HOME": str(repo.parent),
@@ -65,6 +68,12 @@ def run(repo, *args, compose_version=None):
     }
     if compose_version:
         env["FAKE_COMPOSE_VERSION"] = compose_version
+    env.update(extra_env or {})
+    return env
+
+
+def run(repo, *args, compose_version=None, extra_env=None):
+    env = _env(repo, compose_version, extra_env)
     return subprocess.run(
         ["sh", str(repo / "setup.sh"), *args],
         cwd=repo.parent,
@@ -74,6 +83,34 @@ def run(repo, *args, compose_version=None):
         text=True,
         timeout=60,
     )
+
+
+def run_tty(repo, args, answers):
+    """Run setup.sh in a pseudo-terminal, answering each prompt in turn
+    (prompt suffix, reply); returns what the terminal showed."""
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - the child
+        os.chdir(repo.parent)
+        os.execve("/bin/sh", ["sh", str(repo / "setup.sh"), *args], _env(repo))
+    shown = b""
+    pending = list(answers)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 1)
+        if not ready:
+            continue
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        shown += data
+        if pending and shown.decode(errors="replace").endswith(pending[0][0]):
+            os.write(fd, pending.pop(0)[1].encode() + b"\n")
+    os.waitpid(pid, 0)
+    os.close(fd)
+    return shown.decode(errors="replace")
 
 
 def env_of(repo):
@@ -208,17 +245,34 @@ def test_services_only_prints_the_host_commands(checkout):
     assert "npm run dev" in result.stdout
 
 
-def test_own_keycloak_takes_the_client_secret_from_env(checkout):
-    # No terminal and no secret: nothing to generate it from.
+def external_env(repo, secret="from-kc", url="https://auth.example.org"):
+    """A .env set up for your own Keycloak."""
+    text = ENV_EXAMPLE.read_text()
+    text = text.replace(
+        "KEYCLOAK_CLIENT_SECRET=\n", f"KEYCLOAK_CLIENT_SECRET={secret}\n"
+    )
+    text = text.replace("COMPOSE_PROFILES=keycloak,", "COMPOSE_PROFILES=")
+    text = text.replace("#KEYCLOAK_SERVER_URL=\n", f"KEYCLOAK_SERVER_URL={url}\n")
+    text = text.replace("#KC_HOSTNAME=\n", f"KC_HOSTNAME={url}\n")
+    (repo / ".env").write_text(text)
+
+
+def test_own_keycloak_needs_its_client_secret(checkout):
+    # No terminal to ask for it: refused before .env is written.
     result = run(checkout, "--keycloak-url", "https://auth.example.org/")
     assert result.returncode == 1
-    assert "KEYCLOAK_CLIENT_SECRET" in result.stderr
-    assert not docker_calls(checkout)[2:]  # version and info only
+    assert "secret of that Keycloak's sindit client" in result.stderr
+    assert not (checkout / ".env").exists()
+    # Nor is the bundled Keycloak's secret taken for it.
+    assert run(checkout).returncode == 0
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, "--keycloak-url", "https://auth.example.org/")
+    assert result.returncode == 1
+    assert (checkout / ".env").read_bytes() == before
 
-    text = (checkout / ".env").read_text()
-    (checkout / ".env").write_text(
-        text.replace("KEYCLOAK_CLIENT_SECRET=\n", "KEYCLOAK_CLIENT_SECRET=from-kc\n")
-    )
+
+def test_own_keycloak_keeps_its_secret_from_env(checkout):
+    external_env(checkout)
     result = run(checkout, "--keycloak-url", "https://auth.example.org/")
     assert result.returncode == 0, result.stderr
     env = env_of(checkout)
@@ -229,12 +283,124 @@ def test_own_keycloak_takes_the_client_secret_from_env(checkout):
     assert "add users there" in result.stdout
     assert not any("exec" in c for c in docker_calls(checkout))
 
-    # Back to Keycloak in Docker: the URLs setup set are commented out again.
-    result = run(checkout, "--keycloak")
+    # Another Keycloak: the public URL setup set follows it.
+    result = run(checkout, "--keycloak-url", "https://other.example.org")
+    assert result.returncode == 0, result.stderr
+    assert env_of(checkout)["KC_HOSTNAME"] == "https://other.example.org"
+
+
+def test_bundled_and_own_keycloak_keep_their_secrets_apart(checkout):
+    assert run(checkout).returncode == 0
+    bundled = env_of(checkout)["KEYCLOAK_CLIENT_SECRET"]
+
+    # A $ would be expanded by Compose: asked again.
+    output = run_tty(
+        checkout,
+        ["--keycloak-url", "https://auth.example.org"],
+        [("(not shown): ", "a$b"), ("(not shown): ", "own-secret")],
+    )
+    assert "a character other than" in output
+    env = env_of(checkout)
+    assert env["KEYCLOAK_CLIENT_SECRET"] == "own-secret"
+    assert env["SETUP_BUNDLED_CLIENT_SECRET"] == bundled
+    assert "own-secret" not in output and bundled not in output
+
+    assert run(checkout, "--keycloak").returncode == 0
+    env = env_of(checkout)
+    assert env["KEYCLOAK_CLIENT_SECRET"] == bundled
+    assert "SETUP_BUNDLED_CLIENT_SECRET" not in env
+    assert "KEYCLOAK_SERVER_URL" not in env and "KC_HOSTNAME" not in env
+
+
+@pytest.mark.parametrize(
+    "lines, profiles, use_keycloak, url",
+    [
+        # Older .env files: the sign-in they have is kept.
+        (["USE_KEYCLOAK=false"], "backend,frontend", "false", None),
+        (
+            [
+                "KEYCLOAK_SERVER_URL=https://auth.example.org",
+                "KEYCLOAK_CLIENT_SECRET=x",
+            ],
+            "backend,frontend",
+            "true",
+            "https://auth.example.org",
+        ),
+        (["COMPOSE_PROFILES=keycloak,backend"], "keycloak,backend", "true", None),
+    ],
+)
+def test_a_partial_env_keeps_its_choice(checkout, lines, profiles, use_keycloak, url):
+    (checkout / ".env").write_text("\n".join(lines) + "\n")
+    result = run(checkout)
     assert result.returncode == 0, result.stderr
     env = env_of(checkout)
-    assert "KEYCLOAK_SERVER_URL" not in env and "KC_HOSTNAME" not in env
-    assert env["KEYCLOAK_CLIENT_SECRET"] == "from-kc"
+    assert env["COMPOSE_PROFILES"] == profiles
+    assert env["USE_KEYCLOAK"] == use_keycloak
+    assert env.get("KEYCLOAK_SERVER_URL") == url
+
+
+def test_profiles_without_use_keycloak_create_a_keycloak_user(checkout):
+    # Compose's default for USE_KEYCLOAK is true: so is setup's.
+    (checkout / ".env").write_text("COMPOSE_PROFILES=keycloak,backend,frontend\n")
+    assert run(checkout).returncode == 0
+    calls = docker_calls(checkout)
+    assert any("exec -T keycloak" in c for c in calls)
+    assert not any("exec -T sindit" in c for c in calls)
+
+
+def test_settings_exported_in_the_shell_are_refused(checkout):
+    result = run(checkout, extra_env={"USE_KEYCLOAK": "false"})
+    assert result.returncode == 1
+    assert "USE_KEYCLOAK is set in your shell" in result.stderr
+    assert not (checkout / ".env").exists()
+
+
+def test_a_sign_in_change_with_data_asks_first(checkout):
+    assert run(checkout).returncode == 0
+    (checkout / "data_sindit" / "workspace.json").write_text("{}")
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, "--accounts")
+    assert result.returncode == 1
+    assert "gets that user's data" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    # Same sign-in, other services: no question.
+    assert run(checkout, "--no-frontend").returncode == 0
+
+    output = run_tty(checkout, ["--accounts"], [("Type switch to go on: ", "switch")])
+    assert env_of(checkout)["USE_KEYCLOAK"] == "false", output
+
+
+def test_a_failed_stop_is_reported(checkout):
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace("exit 0", 'case "$*" in *" stop "*) exit 1 ;; esac')
+    )
+    result = run(checkout, "--no-frontend")
+    assert result.returncode == 1
+    assert "could not stop" in result.stderr
+    assert not any(c.startswith("compose up") for c in docker_calls(checkout))
+
+
+def test_one_setup_at_a_time(checkout):
+    (checkout / ".setup.lock").mkdir()
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "another ./setup.sh runs" in result.stderr
+    (checkout / ".setup.lock").rmdir()
+    assert run(checkout).returncode == 0
+    assert not (checkout / ".setup.lock").exists()
+    assert not list(checkout.glob(".env.*"))[1:]  # .env.example only
+
+
+def test_reset_never_follows_a_link(checkout, tmp_path):
+    assert run(checkout).returncode == 0
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (checkout / "data_sindit").rmdir()
+    (checkout / "data_sindit").symlink_to(elsewhere)
+    output = run_tty(checkout, ["reset"], [])
+    assert "symbolic link" in output
+    assert not any("down" in c for c in docker_calls(checkout))
 
 
 def test_secrets_never_reach_a_command_line(checkout):

@@ -17,6 +17,20 @@ FRONTEND_REPO_URL=https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend.git
 # takes minutes).
 WAIT_TIMEOUT=900
 ALL_PROFILES="--profile keycloak --profile backend --profile frontend"
+LOCK=.setup.lock
+
+# On exit (also after Ctrl-C): the terminal's echo back on, no temporary copy
+# of .env (it holds the secrets) and no lock left behind.
+tmp=
+saved=
+locked=
+cleanup() {
+    [ -z "$saved" ] || stty "$saved" 2>/dev/null || :
+    [ -z "$tmp" ] || rm -f "$tmp"
+    [ -z "$locked" ] || rmdir "$LOCK" 2>/dev/null || :
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 usage() {
     cat <<'EOF'
@@ -99,6 +113,7 @@ env_set() {
     done <.env >"$tmp"
     [ "$mode" = append ] && printf '%s=%s\n' "$1" "$2" >>"$tmp"
     mv -f "$tmp" .env
+    tmp=
 }
 
 # env_unset NAME: comments out NAME's lines in .env, as .env.example has them.
@@ -111,6 +126,7 @@ env_unset() {
         printf '%s\n' "$line"
     done <.env >"$tmp"
     mv -f "$tmp" .env
+    tmp=
 }
 
 # env_has NAME: whether .env has a NAME= line (also an empty one).
@@ -137,11 +153,35 @@ has_profile() {
     return 1
 }
 
+# uses_keycloak: whether the backend signs in with Keycloak (without
+# USE_KEYCLOAK, Compose's default: true).
 uses_keycloak() {
     case $(env_get USE_KEYCLOAK) in
-        true | True | TRUE | t) return 0 ;;
+        '' | true | True | TRUE | t) return 0 ;;
     esac
     return 1
+}
+
+# current_signin: the sign-in .env has: keycloak, accounts or external.
+current_signin() {
+    if ! uses_keycloak; then
+        echo accounts
+    elif [ -n "$(env_get KEYCLOAK_SERVER_URL)" ]; then
+        echo external
+    else
+        echo keycloak
+    fi
+}
+
+# current_scope: the services COMPOSE_PROFILES in .env has.
+current_scope() {
+    if ! has_profile backend; then
+        echo services-only
+    elif ! has_profile frontend; then
+        echo no-frontend
+    else
+        echo all
+    fi
 }
 
 # ---- prompts ------------------------------------------------------------
@@ -157,13 +197,12 @@ ask() {
 # ask_secret PROMPT: as ask, without echo.
 ask_secret() {
     saved=$(stty -g)
-    trap 'stty "$saved"; exit 130' INT TERM
     # Echo off before the prompt shows, so nothing typed ahead is shown.
     stty -echo
     printf '%s' "$1" >&2
     IFS= read -r REPLY || REPLY=
     stty "$saved"
-    trap - INT TERM
+    saved=
     printf '\n' >&2
 }
 
@@ -245,19 +284,36 @@ check_frontend() {
 # ---- set up .env ---------------------------------------------------------
 
 # prepare_env: creates .env or adds what it lacks, and applies the option of
-# the command line (sign-in, services), if one was given.
+# the command line (sign-in, services). Without one, an existing .env keeps its
+# choice; settings it lacks get Compose's defaults.
 prepare_env() {
     [ -f .env.example ] || die ".env.example is missing: run this from the sindit checkout."
-    if [ ! -e .env ]; then
-        cp .env.example .env
-        say "Created .env (mode 0600) with random secrets."
-        new_env=1
-    else
-        new_env=
+    new_env=
+    [ -e .env ] || new_env=1
+    old_signin=keycloak old_url=
+    if [ -z "$new_env" ]; then
+        chmod 600 .env
+        old_signin=$(current_signin)
+        old_url=$(env_get KEYCLOAK_SERVER_URL)
+        if [ -z "$option_given" ]; then
+            signin=$old_signin keycloak_url=$old_url
+            env_has COMPOSE_PROFILES && scope=$(current_scope)
+        fi
     fi
-    chmod 600 .env
+    # Everything that can refuse is asked before .env changes.
+    new_secret=
+    [ "$signin" != external ] || ask_client_secret
+    if [ -z "$new_env" ] && { [ "$signin" != "$old_signin" ] || [ "$keycloak_url" != "$old_url" ]; }; then
+        confirm_signin_change
+    fi
 
-    if [ -n "$new_env" ] || [ -n "$option_given" ] || ! env_has COMPOSE_PROFILES; then
+    if [ -n "$new_env" ]; then
+        cp .env.example .env
+        chmod 600 .env
+        say "Created .env (mode 0600) with random secrets."
+    fi
+    if [ -n "$new_env" ] || [ -n "$option_given" ] || ! env_has COMPOSE_PROFILES ||
+        ! env_has USE_KEYCLOAK; then
         apply_option
     fi
 
@@ -268,12 +324,7 @@ prepare_env() {
             [ -n "$new_env" ] || say "Added a random $name to .env."
         fi
     done
-    if [ -n "$(env_get KEYCLOAK_SERVER_URL)" ] && uses_keycloak; then
-        ask_client_secret
-    elif [ -z "$(env_get KEYCLOAK_CLIENT_SECRET)" ]; then
-        env_set KEYCLOAK_CLIENT_SECRET "$(random_hex 32)"
-        [ -n "$new_env" ] || say "Added a random KEYCLOAK_CLIENT_SECRET to .env."
-    fi
+    set_client_secret
 }
 
 apply_option() {
@@ -286,49 +337,110 @@ apply_option() {
         no-frontend) profiles=${profiles:+$profiles,}backend ;;
     esac
     old_profiles=$(env_get COMPOSE_PROFILES)
-    old_url=$(env_get KEYCLOAK_SERVER_URL)
     env_set COMPOSE_PROFILES "$profiles"
     if [ "$signin" = accounts ]; then
         env_set USE_KEYCLOAK false
     else
         env_set USE_KEYCLOAK true
     fi
+    kc_hostname=$(env_get KC_HOSTNAME)
     if [ "$signin" = external ]; then
         env_set KEYCLOAK_SERVER_URL "$keycloak_url"
-        [ -n "$(env_get KC_HOSTNAME)" ] || env_set KC_HOSTNAME "$keycloak_url"
+        # Its public URL: the one given, unless you set another.
+        if [ -z "$kc_hostname" ] || [ "$kc_hostname" = "$old_url" ]; then
+            env_set KC_HOSTNAME "$keycloak_url"
+        fi
     elif [ -n "$old_url" ]; then
         env_unset KEYCLOAK_SERVER_URL
         # The public URL setup set for that Keycloak (not one of your own).
-        [ "$(env_get KC_HOSTNAME)" = "$old_url" ] && env_unset KC_HOSTNAME
+        [ "$kc_hostname" != "$old_url" ] || env_unset KC_HOSTNAME
     fi
     if [ -z "$new_env" ] && [ "$old_profiles" != "$profiles" ]; then
         say "Changed COMPOSE_PROFILES in .env from '$old_profiles' to '$profiles'."
     fi
 }
 
-# Your own Keycloak: its sindit client's secret, asked (Enter keeps the one in
-# .env), never generated.
+# Workspaces, graphs and vaults belong to usernames, whichever sign-in made
+# them: a user of the new sign-in with an old username would get that data.
+confirm_signin_change() {
+    if [ ! -e data_sindit/workspace.json ] && { [ ! -d data_sindit ] || [ -x data_sindit ]; }; then
+        return 0
+    fi
+    warn "This changes the sign-in, and this installation has data: workspaces, graphs"
+    warn "and vaults belong to usernames, so a user of the new sign-in with the username"
+    warn "of an earlier user gets that user's data. Check the usernames of both first."
+    interactive || die "a sign-in change asks first: run ./setup.sh in a terminal."
+    ask "Type switch to go on: "
+    [ "$REPLY" = switch ] || die "nothing changed."
+}
+
+# ask_client_secret: your own Keycloak's sindit client secret into new_secret
+# (empty: keep the one in .env). The secret in .env is that Keycloak's only if
+# .env was set up for it; else it is the bundled Keycloak's, and kept apart.
 ask_client_secret() {
     current=$(env_get KEYCLOAK_CLIENT_SECRET)
+    keep=
+    [ "$old_signin" != external ] || [ -z "$current" ] || keep=1
     if ! interactive; then
-        [ -n "$current" ] || die "KEYCLOAK_CLIENT_SECRET (your Keycloak's sindit client secret) is not in .env: run ./setup.sh in a terminal, or set it there."
+        [ -n "$keep" ] || die "--keycloak-url needs the secret of that Keycloak's sindit client: run ./setup.sh in a terminal (it asks for it)."
         return 0
     fi
     while :; do
-        if [ -n "$current" ]; then
+        if [ -n "$keep" ]; then
             ask_secret "Secret of the sindit client in your Keycloak (not shown; Enter keeps the one in .env): "
-            [ -z "$REPLY" ] && return 0
+            [ -n "$REPLY" ] || return 0
         else
             ask_secret "Secret of the sindit client in your Keycloak (not shown): "
         fi
+        # Characters .env takes literally (Compose expands $ in values).
         case $REPLY in
-            '' | *[[:cntrl:]]* | *' '*) warn "Empty, or with spaces or control characters: again." ;;
+            '' | *[!A-Za-z0-9._~+/=-]*) warn "Empty, or a character other than letters, digits and ._~+/=-: again." ;;
             *)
-                env_set KEYCLOAK_CLIENT_SECRET "$REPLY"
+                new_secret=$REPLY
                 return 0
                 ;;
         esac
     done
+}
+
+# set_client_secret: the sindit client secret for the chosen Keycloak. The
+# bundled Keycloak's is kept in SETUP_BUNDLED_CLIENT_SECRET while your own
+# Keycloak's is in use, and comes back with --keycloak.
+set_client_secret() {
+    current=$(env_get KEYCLOAK_CLIENT_SECRET)
+    saved_secret=$(env_get SETUP_BUNDLED_CLIENT_SECRET)
+    if [ -n "$new_secret" ]; then
+        if [ "$old_signin" != external ] && [ -n "$current" ] && [ -z "$saved_secret" ]; then
+            env_set SETUP_BUNDLED_CLIENT_SECRET "$current"
+        fi
+        env_set KEYCLOAK_CLIENT_SECRET "$new_secret"
+        new_secret=
+    elif [ "$signin" = keycloak ] && [ -n "$saved_secret" ]; then
+        env_set KEYCLOAK_CLIENT_SECRET "$saved_secret"
+        env_unset SETUP_BUNDLED_CLIENT_SECRET
+        say "Restored the bundled Keycloak's client secret in .env."
+    elif [ -z "$current" ]; then
+        env_set KEYCLOAK_CLIENT_SECRET "$(random_hex 32)"
+        [ -n "$new_env" ] || say "Added a random KEYCLOAK_CLIENT_SECRET to .env."
+    fi
+}
+
+# check_no_overrides: Compose takes a variable from the shell before .env, so
+# setup's choices (made from .env) would not be what runs.
+check_no_overrides() {
+    # shellcheck disable=SC2013 # variable names, one word each
+    for name in $(sed -n 's/^#\{0,1\}\([A-Z_][A-Z0-9_]*\)=.*/\1/p' .env.example); do
+        if eval "[ -n \"\${$name+set}\" ]"; then
+            die "$name is set in your shell, and Compose would take it instead of .env: unset it (setup.sh keeps every setting in .env)."
+        fi
+    done
+}
+
+# lock: one setup.sh at a time in this folder.
+lock() {
+    mkdir "$LOCK" 2>/dev/null ||
+        die "another ./setup.sh runs in this folder (if not, remove $LOCK)."
+    locked=1
 }
 
 # ---- Docker --------------------------------------------------------------
@@ -344,7 +456,10 @@ start_services() {
     has_profile frontend || inactive="$inactive frontend"
     if [ -n "$inactive" ]; then
         # shellcheck disable=SC2086 # a list of service names
-        docker compose $ALL_PROFILES stop $inactive >/dev/null 2>&1 || true
+        if ! out=$(docker compose $ALL_PROFILES stop $inactive 2>&1); then
+            warn "$out"
+            die "could not stop the services this option leaves out:$inactive"
+        fi
     fi
     if [ "${1:-}" = build ]; then
         say "Building the images (the first time takes several minutes)..."
@@ -541,6 +656,9 @@ need_env() {
 }
 
 cmd_setup() {
+    [ -f .env.example ] || die ".env.example is missing: run this from the sindit checkout."
+    check_no_overrides
+    lock
     check_docker
     prepare_env
     check_frontend
@@ -552,6 +670,8 @@ cmd_setup() {
 
 cmd_start() {
     need_env
+    check_no_overrides
+    lock
     check_docker
     start_services
     print_urls
@@ -565,6 +685,7 @@ cmd_stop() {
 
 cmd_status() {
     need_env
+    check_no_overrides
     docker compose ps
     print_urls
 }
@@ -572,6 +693,11 @@ cmd_status() {
 cmd_reset() {
     need_env
     interactive || die "reset asks before it deletes data: run it in a terminal."
+    lock
+    # The folders are emptied as Docker resolves them: never through a link.
+    for path in data_sindit GraphDB GraphDB/home GraphDB/home/data; do
+        [ ! -L "$path" ] || die "$path is a symbolic link: reset empties folders of this checkout only. Nothing deleted."
+    done
     say "This deletes all SINDIT data of this folder: GraphDB's repositories"
     say "(./GraphDB/home/data), workspaces, vaults and accounts (./data_sindit),"
     say "and Keycloak's database with its users. .env (the secrets) is kept."

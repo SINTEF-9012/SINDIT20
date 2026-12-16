@@ -9,5 +9,8 @@ src/sindit/environment_and_configuration/*
 # (vault, accounts, workspaces) and GraphDB's data.
 .env
 **/.env
+# setup.sh's temporary copies of .env (removed on exit) and its lock.
+.env.*
+.setup.lock/
 data_sindit/
 GraphDB/home/
