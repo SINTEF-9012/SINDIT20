@@ -28,8 +28,6 @@
    It checks Docker and the frontend checkout, creates `.env` (git-ignored, mode 0600) from `.env.example` with random secrets, builds and starts the services and waits until they are healthy (the first time takes several minutes), then asks for the first SINDIT user (username, e-mail, first and last name, and the password twice, not shown) and creates it in Keycloak. The password is passed to Keycloak's admin tool in the container on its standard input: it is not written to a file, a command line or a log.
 3. Open the URL it prints, `http://localhost:5173`, and sign in with that user.
 
-   Known issue (2026-12-15): the frontend's `develop` after its commit `abbc383` (a dependency update) answers every page with HTTP 500 (`$state is not defined` in `docker compose logs frontend`); its sign-in and API calls still work. Until the frontend is fixed, build it from the commit before, which this setup was tested with: `git -C ../sindit-frontend checkout 5a07b2e`, then `./setup.sh`.
-
 Running `./setup.sh` again is safe: an existing `.env` is kept (only missing values are added, the secrets stay), and no second user is created once the realm has one. After `git pull`, it rebuilds the images. More users: Keycloak's admin console, as in step 4 below. `./setup.sh --help` lists its options; the commands for later:
 
 | Command | What it does |
