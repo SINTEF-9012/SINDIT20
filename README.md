@@ -22,7 +22,7 @@ With Docker (Compose 2.20 or later; on Windows in WSL 2) and git:
    ```bash
    ./setup.sh
    ```
-3. Open the URL it prints, `http://localhost:5173`, and sign in with that user: the frontend has no *Sign in* button yet, so click the round avatar (*U*) at the top right to open the sign-in form. Keycloak's account page (*Manage Account*, to change the password) asks for the username and password again: it has a sign-in of its own.
+3. Open the URL it prints, `http://localhost:5173`, and sign in with that user: click *Sign in* at the top right to open the sign-in form (in frontend releases up to 0.4.1, which the frontend's main branch has until release 0.4.2, click the round avatar *U* there instead). Keycloak's account page (*Manage Account*, to change the password) asks for the username and password again: it has a sign-in of its own.
 
 `./setup.sh stop`, `start`, `status` and `reset` manage it later; [D1](docs/install.md#d1-everything-with-keycloak) has the details and the same steps without the script. Some data to try: [Load demo data](docs/install.md#load-demo-data).
 
