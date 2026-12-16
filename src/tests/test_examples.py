@@ -275,9 +275,12 @@ def test_seed_says_it_waits_for_the_broker(monkeypatch, capsys):
 
 
 class FakeResetAPI(FakeSeedAPI):
-    """Deletes as the backend does: `DELETE /kg/node` answers 404 for a
-    relationship (BE-34), `DELETE /kg/relationship` for anything else; an
-    unknown URI is 404 on both; `failing` answers 503."""
+    """Deletes as the backend does: each route takes its own query parameter
+    (any other is 422); `DELETE /kg/node` answers 404 for a relationship
+    (BE-34) and `DELETE /kg/relationship` 422 for a stored node of another
+    class; an unknown URI is 404 on both; `failing` answers 503."""
+
+    ROUTES = {"/kg/relationship": "relationship_uri", "/kg/node": "node_uri"}
 
     def __init__(self, module, relationships, nodes, failing=()):
         super().__init__(module)
@@ -286,14 +289,20 @@ class FakeResetAPI(FakeSeedAPI):
         self.failing = set(failing)
 
     def delete(self, path, **params):
-        uri = params.get("relationship_uri") or params.get("node_uri")
+        if set(params) != {self.ROUTES[path]}:
+            raise self.module.ApiError(f"DELETE {path} -> HTTP 422", 422)
+        uri = params[self.ROUTES[path]]
         self.calls.append(("DELETE", path, uri))
         if uri in self.failing:
             raise self.module.ApiError(f"DELETE {path} -> HTTP 503", 503)
-        kind = self.relationships if path == "/kg/relationship" else self.stored
-        if uri not in kind:
+        own, other = (self.relationships, self.stored)
+        if path == "/kg/node":
+            own, other = other, own
+        elif uri in other:
+            raise self.module.ApiError(f"DELETE {path} -> HTTP 422", 422)
+        if uri not in own:
             raise self.module.ApiError(f"DELETE {path} -> HTTP 404", 404)
-        kind.discard(uri)
+        own.discard(uri)
 
 
 def _relationship_uris(module):
