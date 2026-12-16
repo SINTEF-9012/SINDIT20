@@ -27,15 +27,15 @@ With Docker (Compose 2.20 or later; on Windows in WSL 2) and git:
 `./setup.sh stop`, `start`, `status` and `reset` manage it later; [D1](docs/install.md#d1-everything-with-keycloak) has the details and the same steps without the script. Some data to try: [Load demo data](docs/install.md#load-demo-data).
 
 ## Install options
-The quick start is D1. Every option has numbered steps in [docs/install.md](docs/install.md); the [add-ons](docs/install.md#add-ons) (secrets in HashiCorp Vault, a dataspace, a server, private networks, updates, backup) apply to any of them.
+The quick start is D1. Every option has numbered steps in [docs/install.md](docs/install.md); the [add-ons](docs/install.md#add-ons) (secrets: HashiCorp Vault, the Docker default, or the file vault; a dataspace, a server, private networks, updates, backup) apply to any of them.
 
 | Option | What runs where | Sign-in | When to choose it |
 |---|---|---|---|
-| [D1 Everything, with Keycloak](docs/install.md#d1-everything-with-keycloak): `./setup.sh` | GraphDB, Keycloak, backend and frontend in Docker | Keycloak in Docker | the default: trying SINDIT, or one machine for a team |
-| [D2 Everything, without Keycloak](docs/install.md#d2-everything-without-keycloak): `./setup.sh --accounts` | GraphDB, backend and frontend in Docker | accounts file | a few users, no Keycloak to run |
-| [D3 Everything, with your own Keycloak](docs/install.md#d3-everything-with-your-own-keycloak): `./setup.sh --keycloak-url <url>` | GraphDB, backend and frontend in Docker; Keycloak elsewhere | your Keycloak | your organisation already runs Keycloak |
-| [D4 Backend only](docs/install.md#d4-backend-only): `./setup.sh --no-frontend` | GraphDB and backend (and Keycloak) in Docker | any of the above | API use, or a frontend run elsewhere |
-| [D5 Services in Docker, code from source](docs/install.md#d5-services-in-docker-code-from-source): `./setup.sh --services-only` | GraphDB and Keycloak in Docker; backend (uv) and frontend (npm) from the checkouts | Keycloak in Docker | developing SINDIT |
+| [D1 Everything, with Keycloak](docs/install.md#d1-everything-with-keycloak): `./setup.sh` | GraphDB, Vault, Keycloak, backend and frontend in Docker | Keycloak in Docker | the default: trying SINDIT, or one machine for a team |
+| [D2 Everything, without Keycloak](docs/install.md#d2-everything-without-keycloak): `./setup.sh --accounts` | GraphDB, Vault, backend and frontend in Docker | accounts file | a few users, no Keycloak to run |
+| [D3 Everything, with your own Keycloak](docs/install.md#d3-everything-with-your-own-keycloak): `./setup.sh --keycloak-url <url>` | GraphDB, Vault, backend and frontend in Docker; Keycloak elsewhere | your Keycloak | your organisation already runs Keycloak |
+| [D4 Backend only](docs/install.md#d4-backend-only): `./setup.sh --no-frontend` | GraphDB, Vault and backend (and Keycloak) in Docker | any of the above | API use, or a frontend run elsewhere |
+| [D5 Services in Docker, code from source](docs/install.md#d5-services-in-docker-code-from-source): `./setup.sh --services-only` | GraphDB, Vault and Keycloak in Docker; backend (uv) and frontend (npm) from the checkouts | Keycloak in Docker | developing SINDIT |
 | [D6 Frontend only, in Docker](docs/install.md#d6-frontend-only-in-docker) | the frontend in Docker, from its own checkout | the backend's | a frontend against a backend elsewhere (D4, L1, a server) |
 | [L1 Everything local, without Keycloak](docs/install.md#l1-everything-local-without-keycloak) | GraphDB from its distribution, backend (uv) and frontend (npm), no Docker | accounts file | no Docker available |
 | [L2 Everything local, with your own Keycloak](docs/install.md#l2-everything-local-with-your-own-keycloak) | as L1; Keycloak elsewhere | your Keycloak | no Docker, with Keycloak |
