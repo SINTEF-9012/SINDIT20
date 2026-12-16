@@ -11,6 +11,7 @@ import os
 import pty
 import re
 import select
+import signal
 import shutil
 import stat
 import subprocess
@@ -107,7 +108,10 @@ def run_tty(repo, args, answers):
         shown += data
         if pending and shown.decode(errors="replace").endswith(pending[0][0]):
             os.write(fd, pending.pop(0)[1].encode() + b"\n")
-    os.waitpid(pid, 0)
+    # A prompt nobody answers fails the test instead of hanging it.
+    if os.waitpid(pid, os.WNOHANG) == (0, 0):
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
     os.close(fd)
     return shown.decode(errors="replace")
 
@@ -282,10 +286,20 @@ def test_own_keycloak_keeps_its_secret_from_env(checkout):
     assert "add users there" in result.stdout
     assert not any("exec" in c for c in docker_calls(checkout))
 
-    # Another Keycloak: the public URL setup set follows it.
+    # Another Keycloak: never with the first one's secret.
+    before = (checkout / ".env").read_bytes()
     result = run(checkout, "--keycloak-url", "https://other.example.org")
-    assert result.returncode == 0, result.stderr
-    assert env_of(checkout)["KC_HOSTNAME"] == "https://other.example.org"
+    assert result.returncode == 1
+    assert (checkout / ".env").read_bytes() == before
+    # Its secret typed in: the public URL setup set follows it.
+    run_tty(
+        checkout,
+        ["--keycloak-url", "https://other.example.org"],
+        [("(not shown): ", "other-secret")],
+    )
+    env = env_of(checkout)
+    assert env["KC_HOSTNAME"] == "https://other.example.org"
+    assert env["KEYCLOAK_CLIENT_SECRET"] == "other-secret"
 
 
 def test_bundled_and_own_keycloak_keep_their_secrets_apart(checkout):
@@ -325,7 +339,9 @@ def test_bundled_and_own_keycloak_keep_their_secrets_apart(checkout):
             "true",
             "https://auth.example.org",
         ),
-        (["COMPOSE_PROFILES=keycloak,backend"], "keycloak,backend", "true", None),
+        # Without USE_KEYCLOAK (Compose's default: true), profiles stay.
+        (["COMPOSE_PROFILES=keycloak,backend"], "keycloak,backend", None, None),
+        (["COMPOSE_PROFILES=backend"], "backend", None, None),
     ],
 )
 def test_a_partial_env_keeps_its_choice(checkout, lines, profiles, use_keycloak, url):
@@ -334,7 +350,7 @@ def test_a_partial_env_keeps_its_choice(checkout, lines, profiles, use_keycloak,
     assert result.returncode == 0, result.stderr
     env = env_of(checkout)
     assert env["COMPOSE_PROFILES"] == profiles
-    assert env["USE_KEYCLOAK"] == use_keycloak
+    assert env.get("USE_KEYCLOAK") == use_keycloak
     assert env.get("KEYCLOAK_SERVER_URL") == url
 
 
@@ -347,10 +363,13 @@ def test_profiles_without_use_keycloak_create_a_keycloak_user(checkout):
     assert not any("exec -T sindit" in c for c in calls)
 
 
-def test_settings_exported_in_the_shell_are_refused(checkout):
-    result = run(checkout, extra_env={"USE_KEYCLOAK": "false"})
+@pytest.mark.parametrize(
+    "name", ["USE_KEYCLOAK", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES", "COMPOSE_FILE"]
+)
+def test_settings_exported_in_the_shell_are_refused(checkout, name):
+    result = run(checkout, extra_env={name: "x"})
     assert result.returncode == 1
-    assert "USE_KEYCLOAK is set in your shell" in result.stderr
+    assert f"{name} is set in your shell" in result.stderr
     assert not (checkout / ".env").exists()
 
 
@@ -367,6 +386,13 @@ def test_a_sign_in_change_with_data_asks_first(checkout):
 
     output = run_tty(checkout, ["--accounts"], [("Type switch to go on: ", "switch")])
     assert env_of(checkout)["USE_KEYCLOAK"] == "false", output
+
+    # A new .env for that data: which sign-in made it is not known.
+    (checkout / ".env").unlink()
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "gets that user's data" in result.stderr
+    assert not (checkout / ".env").exists()
 
 
 def test_a_failed_stop_is_reported(checkout):

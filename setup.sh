@@ -296,7 +296,8 @@ prepare_env() {
     # Everything that can refuse is asked before .env changes.
     new_secret=
     [ "$signin" != external ] || ask_client_secret
-    if [ -z "$new_env" ] && { [ "$signin" != "$old_signin" ] || [ "$keycloak_url" != "$old_url" ]; }; then
+    # A new .env for existing data: which sign-in made it is unknown.
+    if [ -n "$new_env" ] || [ "$signin" != "$old_signin" ] || [ "$keycloak_url" != "$old_url" ]; then
         confirm_signin_change
     fi
 
@@ -305,8 +306,8 @@ prepare_env() {
         chmod 600 .env
         say "Created .env (mode 0600) with random secrets."
     fi
-    if [ -n "$new_env" ] || [ -n "$option_given" ] || ! env_has COMPOSE_PROFILES ||
-        ! env_has USE_KEYCLOAK; then
+    # A missing USE_KEYCLOAK alone keeps Compose's default (true).
+    if [ -n "$new_env" ] || [ -n "$option_given" ] || ! env_has COMPOSE_PROFILES; then
         apply_option
     fi
 
@@ -359,7 +360,7 @@ confirm_signin_change() {
     if [ ! -e data_sindit/workspace.json ] && { [ ! -d data_sindit ] || [ -x data_sindit ]; }; then
         return 0
     fi
-    warn "This changes the sign-in, and this installation has data: workspaces, graphs"
+    warn "This sets the sign-in anew, and this installation has data: workspaces, graphs"
     warn "and vaults belong to usernames, so a user of the new sign-in with the username"
     warn "of an earlier user gets that user's data. Check the usernames of both first."
     interactive || die "a sign-in change asks first: run ./setup.sh in a terminal."
@@ -373,7 +374,10 @@ confirm_signin_change() {
 ask_client_secret() {
     current=$(env_get KEYCLOAK_CLIENT_SECRET)
     keep=
-    [ "$old_signin" != external ] || [ -z "$current" ] || keep=1
+    # Only the same Keycloak's: a secret is never sent to another server.
+    if [ "$old_signin" = external ] && [ "$old_url" = "$keycloak_url" ] && [ -n "$current" ]; then
+        keep=1
+    fi
     if ! interactive; then
         [ -n "$keep" ] || die "--keycloak-url needs the secret of that Keycloak's sindit client: run ./setup.sh in a terminal (it asks for it)."
         return 0
@@ -421,6 +425,11 @@ set_client_secret() {
 # check_no_overrides: Compose takes a variable from the shell before .env, so
 # setup's choices (made from .env) would not be what runs.
 check_no_overrides() {
+    for name in COMPOSE_FILE COMPOSE_ENV_FILES; do
+        if eval "[ -n \"\${$name+set}\" ]"; then
+            die "$name is set in your shell: setup.sh runs docker-compose.yaml with .env only. Unset it."
+        fi
+    done
     # shellcheck disable=SC2013 # variable names, one word each
     for name in $(sed -n 's/^#\{0,1\}\([A-Z_][A-Z0-9_]*\)=.*/\1/p' .env.example); do
         if eval "[ -n \"\${$name+set}\" ]"; then
