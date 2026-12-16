@@ -754,7 +754,8 @@ vault_volume() {
     # Placeholders for the secrets Compose requires (only the project name is
     # read), so that this works before .env exists too.
     # shellcheck disable=SC2086 # the profile options
-    config=$(KC_DB_PASSWORD=x KC_BOOTSTRAP_ADMIN_PASSWORD=x KEYCLOAK_CLIENT_SECRET=x \
+    config=$(KC_DB_PASSWORD=x KC_BOOTSTRAP_ADMIN_USERNAME=x \
+        KC_BOOTSTRAP_ADMIN_PASSWORD=x KEYCLOAK_CLIENT_SECRET=x \
         docker compose $ALL_PROFILES config --format json 2>/dev/null) || return 1
     project=$(printf '%s\n' "$config" | sed -n 's/^  "name": "\([^"]*\)",$/\1/p' | head -n 1)
     [ -n "$project" ] || return 1
