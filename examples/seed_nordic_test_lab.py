@@ -112,6 +112,12 @@ PUBLISH_SUGGESTION = ["svc-climate-testing", "climate-chamber-cc01"]
 
 
 # ----------------------------------------------------------------- HTTP helpers
+class ApiError(RuntimeError):
+    def __init__(self, message: str, code: int):
+        super().__init__(message)
+        self.code = code
+
+
 class Api:
     def __init__(self, base: str):
         self.base = base.rstrip("/")
@@ -138,7 +144,9 @@ class Api:
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")[:500]
-            raise RuntimeError(f"{method} {path} -> HTTP {e.code}: {detail}") from None
+            raise ApiError(
+                f"{method} {path} -> HTTP {e.code}: {detail}", e.code
+            ) from None
 
     def login(self, username, password):
         res = self._call(
@@ -174,6 +182,16 @@ def static_prop(uri, name, value, xsd_type, unit):
     if unit:
         payload["propertyUnit"] = {"uri": QUDT + unit}
     return payload
+
+
+def node_exists(api: Api, uri: str) -> bool:
+    """Whether the workspace has the node; any answer but 404 stops the seed."""
+    try:
+        return bool(api.get("/kg/node", node_uri=uri, depth=0))
+    except ApiError as e:
+        if e.code == 404:
+            return False
+        raise
 
 
 def wait_connected(api: Api, uri: str, timeout: int = 60) -> bool:
@@ -213,11 +231,6 @@ def seed(api: Api, prefix: str, args) -> None:
             f"  conn   Demo MQTT broker ({args.mqtt_host}:{args.mqtt_port})"
             f" connected={ok}"
         )
-    else:
-        print(
-            "  conn   no --mqtt-host: no MQTT connection and no live properties"
-            " (run again with --mqtt-host <broker> to add them)"
-        )
 
     prop_refs: dict[str, list[dict]] = {}
 
@@ -236,11 +249,16 @@ def seed(api: Api, prefix: str, args) -> None:
     add_static("climate-chamber-cc01", CHAMBER_PROPS)
     add_static("test-report-tc-2026-014", REPORT_PROPS)
 
-    # Live MQTT properties on the chamber (only with a broker)
-    for slug, name, topic, field, xsd_type, unit in (
-        CHAMBER_STREAMS if args.mqtt_host else []
-    ):
+    # Live MQTT properties on the chamber (without a broker: those an earlier
+    # run stored stay linked, as they are)
+    kept = 0
+    for slug, name, topic, field, xsd_type, unit in CHAMBER_STREAMS:
         uri = u(f"climate-chamber-cc01-{slug}")
+        if not args.mqtt_host:
+            if node_exists(api, uri):
+                prop_refs["climate-chamber-cc01"].append({"uri": uri})
+                kept += 1
+            continue
         payload = {
             "uri": uri,
             "label": name,
@@ -255,6 +273,16 @@ def seed(api: Api, prefix: str, args) -> None:
         api.post("/kg/streaming_property", payload, overwrite="true")
         prop_refs["climate-chamber-cc01"].append({"uri": uri})
         print(f"  mqtt   {name}: topic {topic}, field '{field}'")
+    if not args.mqtt_host and kept:
+        print(
+            f"  mqtt   no --mqtt-host: kept {kept} live properties of an earlier run"
+            " and their MQTT connection, as they are (--reset deletes them)"
+        )
+    elif not args.mqtt_host:
+        print(
+            "  mqtt   no --mqtt-host: no MQTT connection and no live properties"
+            " (run again with --mqtt-host <broker> to add them)"
+        )
 
     # Datasheet in MinIO through an existing S3 connection (optional)
     if args.s3_connection:
@@ -345,6 +373,16 @@ def reset(api: Api, prefix: str, args) -> None:
     print(f"Deleted up to {len(uris)} demo nodes (files in MinIO are not touched).")
 
 
+class NoPasswordOption(argparse.Action):
+    """--password is refused without echoing its value (argparse would)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.error(
+            "there is no --password option (shell history would keep it):"
+            " the seeder asks for the password, or set SINDIT_PASSWORD"
+        )
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
@@ -357,6 +395,9 @@ def parser() -> argparse.ArgumentParser:
         default=os.environ.get("SINDIT_USERNAME"),
         help="the SINDIT user to sign in as (or SINDIT_USERNAME); the password"
         " is asked for, or read from SINDIT_PASSWORD",
+    )
+    ap.add_argument(
+        "--password", nargs="?", action=NoPasswordOption, help=argparse.SUPPRESS
     )
     ap.add_argument(
         "--workspace",
