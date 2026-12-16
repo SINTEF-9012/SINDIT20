@@ -1,0 +1,531 @@
+"""The setup script, ./setup.sh (plan step B9.2).
+
+The script runs here with a fake `docker` on PATH (it logs its arguments and
+answers the version and the user checks), in a copy of the repository's
+setup.sh and .env.example, with no terminal: what needs Docker or a person
+(building, starting, the first user's password) is checked by hand (the merge
+request says how). Secret values are never printed by a failing check.
+"""
+
+import os
+import pty
+import re
+import select
+import signal
+import shutil
+import stat
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from dotenv import dotenv_values
+
+REPO = Path(__file__).resolve().parents[2]
+SETUP = REPO / "setup.sh"
+ENV_EXAMPLE = REPO / ".env.example"
+
+SECRETS = {
+    "KC_DB_PASSWORD": 48,
+    "KC_BOOTSTRAP_ADMIN_PASSWORD": 48,
+    "KEYCLOAK_CLIENT_SECRET": 64,
+}
+
+FAKE_DOCKER = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+case "$*" in
+    "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
+    *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
+esac
+exit 0
+"""
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """A repository copy with setup.sh and .env.example, a frontend checkout
+    next to it, and a fake docker."""
+    repo = tmp_path / "sindit"
+    repo.mkdir()
+    shutil.copy(SETUP, repo / "setup.sh")
+    shutil.copy(ENV_EXAMPLE, repo / ".env.example")
+    frontend = tmp_path / "sindit-frontend"
+    frontend.mkdir()
+    (frontend / "package.json").write_text("{}")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(FAKE_DOCKER)
+    docker.chmod(0o755)
+    return repo
+
+
+def _env(repo, compose_version=None, extra_env=None):
+    env = {
+        "PATH": f"{repo.parent / 'bin'}:/usr/bin:/bin",
+        "HOME": str(repo.parent),
+        "FAKE_DOCKER_LOG": str(repo.parent / "docker.log"),
+    }
+    if compose_version:
+        env["FAKE_COMPOSE_VERSION"] = compose_version
+    env.update(extra_env or {})
+    return env
+
+
+def run(repo, *args, compose_version=None, extra_env=None):
+    env = _env(repo, compose_version, extra_env)
+    return subprocess.run(
+        ["sh", str(repo / "setup.sh"), *args],
+        cwd=repo.parent,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def run_tty(repo, args, answers):
+    """Run setup.sh in a pseudo-terminal, answering each prompt in turn
+    (prompt suffix, reply); returns what the terminal showed."""
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - the child
+        os.chdir(repo.parent)
+        os.execve("/bin/sh", ["sh", str(repo / "setup.sh"), *args], _env(repo))
+    shown = b""
+    pending = list(answers)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 1)
+        if not ready:
+            continue
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        shown += data
+        if pending and shown.decode(errors="replace").endswith(pending[0][0]):
+            os.write(fd, pending.pop(0)[1].encode() + b"\n")
+    # A prompt nobody answers fails the test instead of hanging it.
+    # (Its terminal closes as it exits: a moment for it to finish.)
+    end = time.monotonic() + 5
+    while (timed_out := os.waitpid(pid, os.WNOHANG) == (0, 0)) and (
+        time.monotonic() < end
+    ):
+        time.sleep(0.05)
+    if timed_out:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    os.close(fd)
+    assert not timed_out, "setup.sh did not end: " + shown.decode(errors="replace")
+    return shown.decode(errors="replace")
+
+
+def env_of(repo):
+    return dotenv_values(repo / ".env")
+
+
+def docker_calls(repo):
+    log = repo.parent / "docker.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_new_env_has_random_secrets_and_mode_0600(checkout):
+    result = run(checkout)
+    assert result.returncode == 0, result.stderr
+    mode = stat.S_IMODE((checkout / ".env").stat().st_mode)
+    assert mode == 0o600
+    env = env_of(checkout)
+    for name, length in SECRETS.items():
+        assert re.fullmatch(f"[0-9a-f]{{{length}}}", env[name] or ""), name
+    assert env["KC_BOOTSTRAP_ADMIN_USERNAME"] == "admin"
+    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    assert env["USE_KEYCLOAK"] == "true"
+    # Everything else is .env.example's.
+    example = dotenv_values(ENV_EXAMPLE)
+    for name, value in example.items():
+        if name not in SECRETS:
+            assert env[name] == value, name
+
+
+def test_two_installations_get_different_secrets(checkout, tmp_path):
+    assert run(checkout).returncode == 0
+    first = env_of(checkout)
+    (checkout / ".env").unlink()
+    assert run(checkout).returncode == 0
+    second = env_of(checkout)
+    for name in SECRETS:
+        assert first[name] != second[name], name
+
+
+def test_running_again_changes_nothing(checkout):
+    assert run(checkout).returncode == 0
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout)
+    assert result.returncode == 0, result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    assert "has users already" in result.stdout
+
+
+def test_existing_env_is_kept_and_only_missing_values_added(checkout):
+    lines = ENV_EXAMPLE.read_text().splitlines()
+    kept = []
+    for line in lines:
+        if line.startswith("KC_DB_PASSWORD="):
+            line = "KC_DB_PASSWORD=my-own-db-password"
+        elif line.startswith("SINDIT_FRONTEND_PORT="):
+            line = "SINDIT_FRONTEND_PORT=15173"
+        elif line.startswith("KC_BOOTSTRAP_ADMIN_USERNAME="):
+            continue  # missing: added
+        kept.append(line)
+    kept.append("# my own comment")
+    (checkout / ".env").write_text("\n".join(kept) + "\n")
+    (checkout / ".env").chmod(0o644)
+
+    result = run(checkout)
+
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE((checkout / ".env").stat().st_mode) == 0o600
+    env = env_of(checkout)
+    assert env["KC_DB_PASSWORD"] == "my-own-db-password"
+    assert env["SINDIT_FRONTEND_PORT"] == "15173"
+    assert env["KC_BOOTSTRAP_ADMIN_USERNAME"] == "admin"
+    assert len(env["KC_BOOTSTRAP_ADMIN_PASSWORD"]) == 48
+    assert len(env["KEYCLOAK_CLIENT_SECRET"]) == 64
+    text = (checkout / ".env").read_text()
+    assert "# my own comment" in text
+    # Every line it had is still there, but the empty secrets it filled in.
+    after = text.splitlines()
+    for line in kept:
+        if line not in ("KC_BOOTSTRAP_ADMIN_PASSWORD=", "KEYCLOAK_CLIENT_SECRET="):
+            assert line in after
+    assert "Added a random KC_BOOTSTRAP_ADMIN_PASSWORD" in result.stdout
+
+
+def test_an_existing_env_keeps_its_option_without_flags(checkout):
+    assert run(checkout, "--accounts", "--no-frontend").returncode == 0
+    assert run(checkout).returncode == 0
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "backend"
+    assert env["USE_KEYCLOAK"] == "false"
+
+
+@pytest.mark.parametrize(
+    "flags, profiles, use_keycloak",
+    [
+        ([], "keycloak,backend,frontend", "true"),
+        (["--keycloak"], "keycloak,backend,frontend", "true"),
+        (["--accounts"], "backend,frontend", "false"),
+        (["--no-frontend"], "keycloak,backend", "true"),
+        (["--accounts", "--no-frontend"], "backend", "false"),
+        (["--services-only"], "keycloak", "true"),
+        (["--services-only", "--accounts"], "", "false"),
+    ],
+)
+def test_options_choose_the_services(checkout, flags, profiles, use_keycloak):
+    result = run(checkout, *flags)
+    assert result.returncode == 0, result.stderr
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == profiles
+    assert env["USE_KEYCLOAK"] == use_keycloak
+    # Services of other options are stopped, the chosen ones started.
+    calls = docker_calls(checkout)
+    assert any(c.startswith("compose up -d --wait") for c in calls)
+    stopped = set()
+    for call in calls:
+        if call.startswith("compose --profile") and " stop " in call:
+            stopped.update(call.split(" stop ", 1)[1].split())
+    chosen = profiles.split(",")
+    expected = {"keycloak": "keycloak", "sindit": "backend", "frontend": "frontend"}
+    assert stopped == {s for s, profile in expected.items() if profile not in chosen}
+
+
+def test_services_only_prints_the_host_commands(checkout):
+    result = run(checkout, "--services-only")
+    assert result.returncode == 0, result.stderr
+    assert "uv run --env-file .env --no-sync python src/sindit/run_sindit.py" in (
+        result.stdout
+    )
+    assert (
+        "PUBLIC_KEYCLOAK_ACCOUNT_URL=http://localhost:8081/realms/sindit/account"
+        in (result.stdout)
+    )
+    assert "npm run dev" in result.stdout
+
+
+def external_env(repo, secret="from-kc", url="https://auth.example.org"):
+    """A .env set up for your own Keycloak."""
+    text = ENV_EXAMPLE.read_text()
+    text = text.replace(
+        "KEYCLOAK_CLIENT_SECRET=\n", f"KEYCLOAK_CLIENT_SECRET={secret}\n"
+    )
+    text = text.replace("COMPOSE_PROFILES=keycloak,", "COMPOSE_PROFILES=")
+    text = text.replace("#KEYCLOAK_SERVER_URL=\n", f"KEYCLOAK_SERVER_URL={url}\n")
+    text = text.replace("#KC_HOSTNAME=\n", f"KC_HOSTNAME={url}\n")
+    (repo / ".env").write_text(text)
+
+
+def test_own_keycloak_needs_its_client_secret(checkout):
+    # No terminal to ask for it: refused before .env is written.
+    result = run(checkout, "--keycloak-url", "https://auth.example.org/")
+    assert result.returncode == 1
+    assert "secret of that Keycloak's sindit client" in result.stderr
+    assert not (checkout / ".env").exists()
+    # Nor is the bundled Keycloak's secret taken for it.
+    assert run(checkout).returncode == 0
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, "--keycloak-url", "https://auth.example.org/")
+    assert result.returncode == 1
+    assert (checkout / ".env").read_bytes() == before
+
+
+def test_own_keycloak_keeps_its_secret_from_env(checkout):
+    external_env(checkout)
+    result = run(checkout, "--keycloak-url", "https://auth.example.org/")
+    assert result.returncode == 0, result.stderr
+    env = env_of(checkout)
+    assert env["KEYCLOAK_CLIENT_SECRET"] == "from-kc"
+    assert env["KEYCLOAK_SERVER_URL"] == "https://auth.example.org"
+    assert env["KC_HOSTNAME"] == "https://auth.example.org"
+    assert env["COMPOSE_PROFILES"] == "backend,frontend"
+    assert "add users there" in result.stdout
+    assert not any("exec" in c for c in docker_calls(checkout))
+
+    # Another Keycloak: never with the first one's secret.
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, "--keycloak-url", "https://other.example.org")
+    assert result.returncode == 1
+    assert (checkout / ".env").read_bytes() == before
+    # Its secret typed in: the public URL setup set follows it.
+    run_tty(
+        checkout,
+        ["--keycloak-url", "https://other.example.org"],
+        [("(not shown): ", "other-secret")],
+    )
+    env = env_of(checkout)
+    assert env["KC_HOSTNAME"] == "https://other.example.org"
+    assert env["KEYCLOAK_CLIENT_SECRET"] == "other-secret"
+
+
+def test_bundled_and_own_keycloak_keep_their_secrets_apart(checkout):
+    assert run(checkout).returncode == 0
+    bundled = env_of(checkout)["KEYCLOAK_CLIENT_SECRET"]
+
+    # A $ would be expanded by Compose: asked again.
+    output = run_tty(
+        checkout,
+        ["--keycloak-url", "https://auth.example.org"],
+        [("(not shown): ", "a$b"), ("(not shown): ", "own-secret")],
+    )
+    assert "a character other than" in output
+    env = env_of(checkout)
+    assert env["KEYCLOAK_CLIENT_SECRET"] == "own-secret"
+    assert env["SETUP_BUNDLED_CLIENT_SECRET"] == bundled
+    assert "own-secret" not in output and bundled not in output
+
+    assert run(checkout, "--keycloak").returncode == 0
+    env = env_of(checkout)
+    assert env["KEYCLOAK_CLIENT_SECRET"] == bundled
+    assert "SETUP_BUNDLED_CLIENT_SECRET" not in env
+    assert "KEYCLOAK_SERVER_URL" not in env and "KC_HOSTNAME" not in env
+
+
+@pytest.mark.parametrize(
+    "lines, profiles, use_keycloak, url",
+    [
+        # Older .env files: the sign-in they have is kept.
+        (["USE_KEYCLOAK=false"], "backend,frontend", "false", None),
+        (
+            [
+                "KEYCLOAK_SERVER_URL=https://auth.example.org",
+                "KEYCLOAK_CLIENT_SECRET=x",
+            ],
+            "backend,frontend",
+            "true",
+            "https://auth.example.org",
+        ),
+        # Without USE_KEYCLOAK (Compose's default: true), profiles stay.
+        (["COMPOSE_PROFILES=keycloak,backend"], "keycloak,backend", None, None),
+        (["COMPOSE_PROFILES=backend"], "backend", None, None),
+    ],
+)
+def test_a_partial_env_keeps_its_choice(checkout, lines, profiles, use_keycloak, url):
+    (checkout / ".env").write_text("\n".join(lines) + "\n")
+    result = run(checkout)
+    assert result.returncode == 0, result.stderr
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == profiles
+    assert env.get("USE_KEYCLOAK") == use_keycloak
+    assert env.get("KEYCLOAK_SERVER_URL") == url
+
+
+def test_profiles_without_use_keycloak_create_a_keycloak_user(checkout):
+    # Compose's default for USE_KEYCLOAK is true: so is setup's.
+    (checkout / ".env").write_text("COMPOSE_PROFILES=keycloak,backend,frontend\n")
+    assert run(checkout).returncode == 0
+    calls = docker_calls(checkout)
+    assert any("exec -T keycloak" in c for c in calls)
+    assert not any("exec -T sindit" in c for c in calls)
+
+
+@pytest.mark.parametrize(
+    "name", ["USE_KEYCLOAK", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES", "COMPOSE_FILE"]
+)
+def test_settings_exported_in_the_shell_are_refused(checkout, name):
+    result = run(checkout, extra_env={name: "x"})
+    assert result.returncode == 1
+    assert f"{name} is set in your shell" in result.stderr
+    assert not (checkout / ".env").exists()
+
+
+def test_a_sign_in_change_with_data_asks_first(checkout):
+    assert run(checkout).returncode == 0
+    (checkout / "data_sindit" / "workspace.json").write_text("{}")
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, "--accounts")
+    assert result.returncode == 1
+    assert "gets that user's data" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    # Same sign-in, other services: no question.
+    assert run(checkout, "--no-frontend").returncode == 0
+
+    output = run_tty(checkout, ["--accounts"], [("Type switch to go on: ", "switch")])
+    assert env_of(checkout)["USE_KEYCLOAK"] == "false", output
+
+    # A new .env for that data: which sign-in made it is not known.
+    (checkout / ".env").unlink()
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "gets that user's data" in result.stderr
+    assert not (checkout / ".env").exists()
+
+
+def test_a_failed_stop_is_reported(checkout):
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace("exit 0", 'case "$*" in *" stop "*) exit 1 ;; esac')
+    )
+    result = run(checkout, "--no-frontend")
+    assert result.returncode == 1
+    assert "could not stop" in result.stderr
+    assert not any(c.startswith("compose up") for c in docker_calls(checkout))
+
+
+def test_one_setup_at_a_time(checkout):
+    (checkout / ".setup.lock").mkdir()
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "another ./setup.sh runs" in result.stderr
+    (checkout / ".setup.lock").rmdir()
+    assert run(checkout).returncode == 0
+    assert not (checkout / ".setup.lock").exists()
+    assert not list(checkout.glob(".env.*"))[1:]  # .env.example only
+
+
+def test_reset_never_follows_a_link(checkout, tmp_path):
+    assert run(checkout).returncode == 0
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (checkout / "data_sindit").rmdir()
+    (checkout / "data_sindit").symlink_to(elsewhere)
+    output = run_tty(checkout, ["reset"], [])
+    assert "symbolic link" in output
+    assert not any("down" in c for c in docker_calls(checkout))
+
+
+def test_secrets_never_reach_a_command_line(checkout):
+    assert run(checkout).returncode == 0
+    assert run(checkout, "--accounts").returncode == 0
+    env = env_of(checkout)
+    calls = "\n".join(docker_calls(checkout))
+    assert "exec -T keycloak" in calls
+    for name in SECRETS:
+        assert env[name] not in calls, name
+
+
+def test_accounts_file_option_says_how_to_add_an_account(checkout):
+    result = run(checkout, "--accounts")
+    assert result.returncode == 0, result.stderr
+    assert "README, Add a user" in result.stdout
+    assert not any("exec" in c for c in docker_calls(checkout))
+
+
+def test_help_lists_options_and_commands(checkout):
+    result = run(checkout, "--help")
+    assert result.returncode == 0
+    for word in [
+        "--keycloak ",
+        "--accounts",
+        "--keycloak-url URL",
+        "--no-frontend",
+        "--services-only",
+        "start",
+        "stop",
+        "status",
+        "reset",
+        "WSL",
+    ]:
+        assert word in result.stdout, word
+    assert not (checkout / ".env").exists()
+    assert not docker_calls(checkout)
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--accounts", "--keycloak-url", "https://a.example"], "exclude each other"),
+        (["--no-frontend", "--services-only"], "exclude each other"),
+        (["--keycloak-url", "auth.example.org"], "http:// or https://"),
+        (["stop", "--accounts"], "options are for the set-up only"),
+    ],
+)
+def test_conflicting_arguments_are_refused(checkout, args, message):
+    result = run(checkout, *args)
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert not (checkout / ".env").exists()
+
+
+def test_old_compose_is_refused(checkout):
+    result = run(checkout, compose_version="2.19.0")
+    assert result.returncode == 1
+    assert "2.20 or later" in result.stderr
+    assert not (checkout / ".env").exists()
+
+
+def test_missing_frontend_checkout_names_the_clone_command(checkout):
+    shutil.rmtree(checkout.parent / "sindit-frontend")
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "git clone https://" in result.stdout
+    assert "--no-frontend" in result.stderr
+    assert run(checkout, "--no-frontend").returncode == 0
+
+
+def test_without_a_terminal_no_user_is_created_and_reset_refuses(checkout):
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(FAKE_DOCKER.replace("echo 1 ;;", "echo 0 ;;"))
+    result = run(checkout)
+    assert result.returncode == 0, result.stderr
+    assert "No user created (no terminal)" in result.stdout
+    assert not any("keycloak-admin create" in c for c in docker_calls(checkout))
+
+    result = run(checkout, "reset")
+    assert result.returncode == 1
+    assert "run it in a terminal" in result.stderr
+    assert not any("down" in c for c in docker_calls(checkout))
+
+
+def test_setup_is_executable_and_posix():
+    assert os.access(SETUP, os.X_OK)
+    assert SETUP.read_text().startswith("#!/bin/sh\n")
+
+
+@pytest.mark.skipif(shutil.which("shellcheck") is None, reason="no shellcheck")
+def test_shellcheck_is_clean():
+    result = subprocess.run(
+        ["shellcheck", str(SETUP)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stdout

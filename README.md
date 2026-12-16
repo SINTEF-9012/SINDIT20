@@ -11,7 +11,9 @@
 </div>
 
 ## Run with Docker Compose
-`docker-compose.yaml` builds and starts all of SINDIT from source: GraphDB, Keycloak (with its PostgreSQL, the image in `keycloak/`), the backend and the frontend, built from the frontend checkout next to this one. It needs Docker with Docker Compose 2.20 or later (`docker compose version`; tested with 5.8.1).
+`docker-compose.yaml` builds and starts all of SINDIT from source: GraphDB, Keycloak (with its PostgreSQL, the image in `keycloak/`), the backend and the frontend, built from the frontend checkout next to this one. It needs Docker with Docker Compose 2.20 or later (`docker compose version`; tested with 5.8.1). On Windows, use WSL 2 (Docker Desktop with its WSL integration, or Docker in WSL) and run everything in the WSL shell, with both checkouts in the WSL file system.
+
+**Quick start**
 
 1. Clone both repositories side by side (the frontend's folder can be another one: `SINDIT_FRONTEND_DIR` in `.env`):
    ```bash
@@ -19,6 +21,25 @@
    git clone https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend.git sindit-frontend
    cd sindit
    ```
+2. Set up and start:
+   ```bash
+   ./setup.sh
+   ```
+   It checks Docker and the frontend checkout, creates `.env` (git-ignored, mode 0600) from `.env.example` with random secrets, builds and starts the services and waits until they are healthy (the first time takes several minutes), then asks for the first SINDIT user (username, e-mail, first and last name, and the password twice, not shown) and creates it in Keycloak. The password is passed to Keycloak's admin tool in the container on its standard input: it is not written to a file, a command line or a log.
+3. Open the URL it prints, `http://localhost:5173`, and sign in with that user.
+
+Running `./setup.sh` again is safe: an existing `.env` is kept (only missing values are added, the secrets stay), and no second user is created once the realm has one. After `git pull`, it rebuilds the images. More users: Keycloak's admin console, as in step 4 below. `./setup.sh --help` lists its options; the commands for later:
+
+| Command | What it does |
+|---|---|
+| `./setup.sh stop` | stops the services; the data stays |
+| `./setup.sh start` | starts them again (they also start with Docker after a reboot, unless stopped) |
+| `./setup.sh status` | shows the services and the URLs |
+| `./setup.sh reset` | deletes all data (asks first): GraphDB's repositories, `./data_sindit` (workspaces, vaults, accounts) and Keycloak's database with its users; `.env` stays |
+
+**Without the script**, the same by hand:
+
+1. Clone both repositories, as above.
 2. Create `.env` (git-ignored) from the example, for your user only (an existing `.env` is kept), and fill in the three empty secrets: `KC_DB_PASSWORD` and `KC_BOOTSTRAP_ADMIN_PASSWORD` (for example `openssl rand -base64 24`) and `KEYCLOAK_CLIENT_SECRET` (for example `openssl rand -hex 32`). Compose stops with an error naming any of them that is empty.
    ```bash
    [ -e .env ] || cp .env.example .env
@@ -33,8 +54,6 @@
 4. Add a SINDIT user in Keycloak: open the admin console at `http://localhost:8081/admin`, sign in with `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`, switch to the realm `sindit`, then *Users* → *Add user* (username, e-mail, first and last name) → *Credentials* → *Set password* with *Temporary* off (see `keycloak/README.md`).
 5. Open the frontend at `http://localhost:5173` and sign in with that user.
 
-   Known issue (2026-12-15): the frontend's `develop` after its commit `abbc383` (a dependency update) answers every page with HTTP 500 (`$state is not defined` in `docker compose logs frontend`); its sign-in and API calls still work. Until the frontend is fixed, build it from the commit before, which this setup was tested with: `git -C ../sindit-frontend checkout 5a07b2e`, then `docker compose up -d --build`.
-
 What runs where (host ports in `.env`; every port is published on `127.0.0.1` only):
 
 | Service | URL on this machine | Data |
@@ -44,17 +63,17 @@ What runs where (host ports in `.env`; every port is published on `127.0.0.1` on
 | Backend API | `http://localhost:9017/docs` (for API use; the frontend reaches it on the Compose network) | `./data_sindit` (accounts, workspaces, vaults) |
 | GraphDB | `http://localhost:7200` (workbench, see [GraphDB port](#graphdb-port)) | `./GraphDB/home/data` |
 
-`docker compose down` and `up -d` keep the data. `docker compose down -v` also deletes Keycloak's volume (its users and realm); GraphDB's and the backend's data stay in their folders until you delete them (they belong to root: use `sudo`, or `docker run --rm -v "$PWD:/w" alpine rm -rf /w/data_sindit /w/GraphDB/home`). After `git pull`, `docker compose up -d --build` rebuilds the images; the frontend image is built from whatever `SINDIT_FRONTEND_DIR` has checked out.
+`docker compose down` and `up -d` keep the data. `docker compose down -v` also deletes Keycloak's volume (its users and realm); GraphDB's and the backend's data stay in their folders until you delete them (they belong to root: `./setup.sh reset` empties them in a container, after asking; or use `sudo`). After `git pull`, `docker compose up -d --build` rebuilds the images; the frontend image is built from whatever `SINDIT_FRONTEND_DIR` has checked out.
 
-**Other options.** `COMPOSE_PROFILES` in `.env` says which services run besides GraphDB; the Keycloak secrets are required in every option (Compose checks them also when Keycloak does not run here; any generated value will do).
+**Other options.** `./setup.sh` sets them up with the option in the first column; by hand, `COMPOSE_PROFILES` in `.env` says which services run besides GraphDB. The Keycloak secrets are required in every option (Compose checks them also when Keycloak does not run here; any generated value will do, and `setup.sh` generates them). Without an option, `setup.sh` keeps the choice of an existing `.env`; with one, it changes `.env` to that option (`--keycloak` back to the default) and stops the services the new option leaves out.
 
 | Option | `.env` | Sign-in |
 |---|---|---|
-| Everything, with Keycloak (default) | `COMPOSE_PROFILES=keycloak,backend,frontend` | Keycloak in Docker |
-| Everything, without Keycloak | `COMPOSE_PROFILES=backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json` (see [Add a user](#add-a-user); restart the backend after adding one) |
-| Everything, with your own Keycloak | `COMPOSE_PROFILES=backend,frontend`; `KEYCLOAK_SERVER_URL` (the URL the backend container reaches it at; `http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`); `KC_HOSTNAME` (its public URL, for the account link); `KEYCLOAK_CLIENT_SECRET` (its `sindit` client's secret) | that Keycloak, with the realm of `keycloak/import` or one set up as `keycloak/README.md` says |
-| Backend only | `COMPOSE_PROFILES=keycloak,backend`, or `backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
-| Services only (development) | `COMPOSE_PROFILES=keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts, as below |
+| Everything, with Keycloak (default; `./setup.sh`) | `COMPOSE_PROFILES=keycloak,backend,frontend` | Keycloak in Docker |
+| Everything, without Keycloak (`./setup.sh --accounts`) | `COMPOSE_PROFILES=backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json`: add the first one as in [Add a user](#add-a-user), then restart the backend (`docker compose restart sindit`) |
+| Everything, with your own Keycloak (`./setup.sh --keycloak-url <url>`) | `COMPOSE_PROFILES=backend,frontend`; `KEYCLOAK_SERVER_URL` (the URL the backend container reaches it at; `http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`); `KC_HOSTNAME` (its public URL, for the account link; `setup.sh` sets the URL given unless one is set); `KEYCLOAK_CLIENT_SECRET` (its `sindit` client's secret: `setup.sh` asks for it, Enter keeps the one in `.env`) | that Keycloak, with the realm of `keycloak/import` or one set up as `keycloak/README.md` says; add users there |
+| Backend only (`./setup.sh --no-frontend`, with `--accounts` or `--keycloak-url` too) | `COMPOSE_PROFILES=keycloak,backend`, or `backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
+| Services only, development (`./setup.sh --services-only`, prints the commands below) | `COMPOSE_PROFILES=keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts, as below |
 
 For *services only*, run the backend from this checkout as in [Run backend locally](#run-backend-locally), with the settings of `.env` (`USE_KEYCLOAK`, the client secret; read from the file, so the secret stays out of your shell history). `dev_environment_backend.env` reaches GraphDB at `localhost:7200` and Keycloak at `http://localhost:8081`; with other host ports in `.env`, set `GRAPHDB_PORT` and `KEYCLOAK_SERVER_URL=http://localhost:<port>` in the shell for this command (they take precedence over `.env`; not in `.env`, where `KEYCLOAK_SERVER_URL` is the backend container's).
 ```bash
@@ -351,6 +370,7 @@ An entry with `"disabled": true` gets no token: its login answers 401, as a wron
 
 ## Changelog
 
+- **Added: `setup.sh`, from the clones to a signed-in user in one command** (B9.2). Setting up Docker Compose meant writing `.env`, generating three secrets and creating the first user in Keycloak's admin console by hand. `./setup.sh` checks Docker and the frontend checkout, creates `.env` with random secrets (an existing one is kept, only missing values are added), builds and starts the services, waits until they are healthy, asks for the first user (password typed twice, not shown, never written to a file or a command line) and prints the URL; options for the other Docker setups (`--accounts`, `--keycloak-url`, `--no-frontend`, `--services-only`) and commands `start`, `stop`, `status`, `reset`. See [Run with Docker Compose](#run-with-docker-compose).
 - **Changed: one Compose file runs all of SINDIT** (B9.1). `docker-compose.yaml` started GraphDB and the backend only, with the backend's API on all interfaces; Keycloak needed a Compose file of its own and the frontend was not included. It now also builds and starts Keycloak and the frontend (from the frontend checkout next to this one), in order through health checks, with every port on `127.0.0.1`; `COMPOSE_PROFILES` in `.env` chooses the services. Compose requires `.env` with the Keycloak secrets, and `USE_KEYCLOAK` (default `true`) and `KEYCLOAK_SERVER_URL` (default: the Keycloak service) now come from it. To keep the accounts file or a Keycloak of your own, see [Run with Docker Compose](#run-with-docker-compose), *Upgrading*.
 
 ### 2.3.0

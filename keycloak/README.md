@@ -40,7 +40,7 @@ If the startup (PostgreSQL setup, then Keycloak's `/health/ready` answering 200)
 | Keycloak admin console | http://localhost:8081 |
 | Health endpoint | http://localhost:9000/health/ready (management port, published on this host's loopback interface only) |
 
-Log in with `KC_BOOTSTRAP_ADMIN_USERNAME` / `KC_BOOTSTRAP_ADMIN_PASSWORD`. The `sindit` realm has no users: add them in the admin console (realm `sindit` → *Users* → *Add user* with username, e-mail, first and last name, then *Credentials* → *Set password* with *Temporary* off). SINDIT logs users in with their password directly (no Keycloak login page), so a user with a pending required action (a temporary password, an incomplete profile, e-mail verification) cannot log in to SINDIT until they finish it in the Keycloak account console (`<KC_HOSTNAME>/realms/sindit/account`).
+Log in with `KC_BOOTSTRAP_ADMIN_USERNAME` / `KC_BOOTSTRAP_ADMIN_PASSWORD`. The `sindit` realm has no users: `setup.sh` in the repository root creates the first one with Docker Compose (README, *Run with Docker Compose*); add others in the admin console (realm `sindit` → *Users* → *Add user* with username, e-mail, first and last name, then *Credentials* → *Set password* with *Temporary* off). SINDIT logs users in with their password directly (no Keycloak login page), so a user with a pending required action (a temporary password, an incomplete profile, e-mail verification) cannot log in to SINDIT until they finish it in the Keycloak account console (`<KC_HOSTNAME>/realms/sindit/account`).
 
 **4. Stop**
 
