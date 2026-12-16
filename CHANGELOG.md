@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.0
 
 - **Fixed: the demo seeder's `--reset` deletes its relationships itself** (B9.6). It sent them to `DELETE /kg/node`, which answers 404 for relationships (BE-34), and reported each as skipped; they went only with their assets. It now uses `DELETE /kg/relationship`; one already gone is not reported.
 - **Changed: smaller fixes from a new user's first run** (B9.5). `./setup.sh status` says when SINDIT is stopped (instead of an empty table and the URLs), and a failed image build ends with what failed and that `.env` is kept. The demo seeder (`examples/seed_nordic_test_lab.py`) runs without an MQTT broker (`--mqtt-host` is optional: without it, no MQTT connection and no live properties, and those of an earlier run are kept), says while it waits for the broker, has a help text for every option, and refuses `--password` (shell history keeps it; the value is not echoed): it asks, or reads `SINDIT_PASSWORD`. The docs say how to sign in (the avatar at the top right) and that the seeder switches the current workspace.

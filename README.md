@@ -85,5 +85,3 @@ The pre-commit hooks (black, flake8, gitleaks, gitlint for Conventional Commits 
 - [Connectors](src/sindit/connectors/README.md): using the connector classes from Python.
 - [CHANGELOG.md](CHANGELOG.md): changes, with upgrading notes.
 - [License](LICENSE) (MIT).
-
-Sections of the former README that `.env.example` and the environment files still name: [Run with Docker Compose](docs/install.md#run-with-docker-compose), [Browser origins and reverse proxies](docs/configuration.md#browser-origins-and-reverse-proxies), [Outbound destinations](docs/configuration.md#outbound-destinations).

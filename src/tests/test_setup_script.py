@@ -385,8 +385,9 @@ def test_profiles_without_use_keycloak_create_a_keycloak_user(checkout):
         "COMPOSE_PROFILES",
         "COMPOSE_ENV_FILES",
         "COMPOSE_FILE",
-        # Read by docker-compose.yaml, not named in .env.example.
+        # Commented out in .env.example.
         "SINDIT_API_PUBLIC_URL",
+        # Read by docker-compose.yaml, not named in .env.example.
         "KC_DB_USERNAME",
     ],
 )
