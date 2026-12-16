@@ -218,7 +218,7 @@ ask_value() {
     done
 }
 
-# ask_password: a new password, typed twice, into PASSWORD.
+# ask_password [MAX_BYTES]: a new password, typed twice, into PASSWORD.
 ask_password() {
     while :; do
         ask_secret "Password (not shown): "
@@ -227,6 +227,13 @@ ask_password() {
             '') warn "No password given: again." && continue ;;
             *[[:cntrl:]]*) warn "Control characters are not allowed: again." && continue ;;
         esac
+        if [ -n "${1:-}" ]; then
+            bytes=$(printf '%s' "$PASSWORD" | wc -c | tr -d ' ')
+            if [ "$bytes" -gt "$1" ]; then
+                warn "Longer than $1 bytes (bcrypt uses no more): again."
+                continue
+            fi
+        fi
         ask_secret "The same password again: "
         [ "$REPLY" = "$PASSWORD" ] && return 0
         warn "The passwords differ: again."
@@ -544,6 +551,36 @@ create_keycloak_user() {
     say "Created the user $username."
 }
 
+create_account() {
+    rc=0
+    docker compose exec -T sindit python /app/sindit/authentication/first_account.py has-accounts || rc=$?
+    case $rc in
+        0)
+            say "The accounts file has accounts already: none created."
+            return 0
+            ;;
+        1) ;;
+        *) die "could not read the accounts file (./data_sindit/user.json)." ;;
+    esac
+    if ! interactive; then
+        say "No account created (no terminal): run ./setup.sh again in a terminal, or add one as README, Add a user, says."
+        return 0
+    fi
+    say ""
+    say "Create the first SINDIT account (in ./data_sindit/user.json):"
+    ask_value "Username: "
+    username=$REPLY
+    ask_password 72
+    printf '%s\n' "$username" "$PASSWORD" |
+        docker compose exec -T sindit python /app/sindit/authentication/first_account.py add ||
+        die "the account was not added (see above)."
+    PASSWORD=
+    say "Added the account $username; restarting the backend to read it..."
+    docker compose restart sindit >/dev/null
+    docker compose up -d --wait --wait-timeout "$WAIT_TIMEOUT" ||
+        die "the backend did not become healthy again: see docker compose logs sindit."
+}
+
 create_first_user() {
     if uses_keycloak; then
         if [ -n "$(env_get KEYCLOAK_SERVER_URL)" ]; then
@@ -553,7 +590,7 @@ create_first_user() {
             create_keycloak_user
         fi
     elif has_profile backend; then
-        say "Sign-in with the accounts file: add the first account to ./data_sindit/user.json as README, Add a user, says, then: docker compose restart sindit"
+        create_account
     fi
 }
 
