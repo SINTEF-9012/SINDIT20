@@ -62,7 +62,8 @@ sindit/
 │   │   │   │   ├── SemanticKGPersistenceService.py
 │   │   │   │   └── GraphDBPersistenceService.py
 │   │   │   └── vault/
-│   │   │       └── vault.py         # Secret management
+│   │   │       ├── vault.py         # Secret management
+│   │   │       └── token_renewal.py # HashiCorp Vault token renewal
 │   │   ├── connectors/              # Data source connectors
 │   │   │   ├── connector.py         # Base Connector/Property classes
 │   │   │   ├── connector_factory.py # Factory pattern implementation
@@ -287,6 +288,7 @@ README.md stays short (what SINDIT is, quick start, the install options table, d
 
 ### Secret Management
 - `USE_HASHICORP_VAULT` - Enable HashiCorp Vault
+- `HASHICORP_URL`, `HASHICORP_TOKEN` - Vault address and the backend's token. The backend renews the token in the background (B9.8a, decision 55): `VaultTokenRenewer` (`common/vault/token_renewal.py`, created in `initialize_vault.py` as `token_renewer`, `None` for the file vault; started and stopped with the app in `api/vault_endpoints.py`) reads the TTL with `lookup_self` and calls `renew_self` once `RENEW_FRACTION` (half) of it has passed (at least `MIN_WAIT` apart), in a daemon thread; a token with no TTL or not renewable is left alone (one INFO line); a failure is logged with `log_error` (never Vault's answers, which hold the token) and retried after `RETRY_DELAYS`, sooner near expiry
 - `FSVAULT_PATH` - File vault path
 
 ## Key Design Patterns
