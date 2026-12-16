@@ -16,12 +16,15 @@ endpoints replace an existing demo node instead of answering 409 (an existing
 S3 property is kept, see below).
 
 Usage:
-    python demo/seed_nordic_test_lab.py --api https://sindit2-api.sintef.cloud \
-        --username <user> --workspace NordicTestLab \
+    python examples/seed_nordic_test_lab.py --api http://localhost:9017 \
+        --username <user> --mqtt-host <broker> --workspace NordicTestLab \
         [--s3-connection <uri> --s3-bucket sindit-demo --s3-key <key>]
-    python demo/seed_nordic_test_lab.py ... --reset   # delete the demo nodes again
+    python examples/seed_nordic_test_lab.py ... --reset   # delete the demo nodes again
 
-The password is prompted for if not given (or set SINDIT_PASSWORD).
+--api, --username and --mqtt-host can also come from the environment
+(SINDIT_API, SINDIT_USERNAME, SINDIT_MQTT_HOST). The MQTT broker is named as the
+SINDIT backend reaches it. The password is prompted for if not given (or set
+SINDIT_PASSWORD).
 """
 
 from __future__ import annotations
@@ -39,7 +42,6 @@ import urllib.request
 XSD = "http://www.w3.org/2001/XMLSchema#"
 QUDT = "http://qudt.org/vocab/unit/"
 
-DEFAULT_MQTT_HOST = "sindit-2-demo-mqtt.sindit.svc.cluster.local"
 CLIMATE_TOPIC = "nordic-test-lab/cc01/climate"
 STATUS_TOPIC = "nordic-test-lab/cc01/status"
 
@@ -338,7 +340,7 @@ def main() -> int:
     ap.add_argument("--username", default=os.environ.get("SINDIT_USERNAME"))
     ap.add_argument("--password", default=os.environ.get("SINDIT_PASSWORD"))
     ap.add_argument("--workspace", default="NordicTestLab")
-    ap.add_argument("--mqtt-host", default=DEFAULT_MQTT_HOST)
+    ap.add_argument("--mqtt-host", default=os.environ.get("SINDIT_MQTT_HOST"))
     ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument(
         "--s3-connection", help="URI of an existing S3 connection in SINDIT"
@@ -352,6 +354,8 @@ def main() -> int:
 
     if not args.username:
         ap.error("--username (or SINDIT_USERNAME) is required")
+    if not args.mqtt_host and not args.reset:
+        ap.error("--mqtt-host (or SINDIT_MQTT_HOST) is required")
     password = args.password or getpass.getpass(
         f"SINDIT password for {args.username}: "
     )

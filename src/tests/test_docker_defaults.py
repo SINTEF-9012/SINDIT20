@@ -243,7 +243,7 @@ def _load_upload_script(monkeypatch, password):
     else:
         monkeypatch.setenv("SINDIT_PASSWORD", password)
     spec = importlib.util.spec_from_file_location(
-        "upload_script_under_test", REPO / "test_s3_upload_from_api.py"
+        "upload_script_under_test", REPO / "examples" / "s3_upload_via_api.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -268,7 +268,7 @@ def _sent_password(module, monkeypatch):
 
     monkeypatch.setattr(module.requests, "post", post)
     monkeypatch.setattr(module.getpass, "getpass", prompt)
-    module.get_auth_token()
+    module.get_auth_token("http://sindit.invalid", "tester")
     return sent.get("password"), prompts
 
 

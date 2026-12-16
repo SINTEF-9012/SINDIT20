@@ -1,7 +1,19 @@
-"""
-Test script to poll the /kg/node API for S3 credentials and upload a file to MinIO.
+"""Upload a file to an S3 object property through the SINDIT API.
+
+Polls ``/kg/node`` for the property's presigned upload URL, uploads a small
+test file to it (for example to MinIO), then polls again until the node shows
+the download URL.
+
+Usage:
+    python examples/s3_upload_via_api.py --api http://localhost:9017 \
+        --username <user> --node-uri <S3 object property URI>
+
+Each option can also come from the environment: SINDIT_API, SINDIT_USERNAME,
+SINDIT_NODE_URI. The password is never stored: set SINDIT_PASSWORD or type it
+when asked.
 """
 
+import argparse
 import getpass
 import json
 import os
@@ -9,30 +21,21 @@ import time
 
 import requests
 
-# Configuration
-API_BASE_URL = "https://sindit2-api.sintef.cloud/"  # Adjust to your API URL
-NODE_URI = (
-    "http://sindit.sintef.no/quasar-plim-test/s3-object/"
-    "fabd3332-8b44-4968-8f9c-7b501f023024/attachments/image_01"
-)
-USERNAME = "quasar"  # Adjust to your username
-# The password is never stored here: set SINDIT_PASSWORD or type it when asked.
-PASSWORD = os.environ.get("SINDIT_PASSWORD")
-
 # Test file to upload
 TEST_FILE_PATH = "test_file.txt"
 TEST_FILE_CONTENT = b"This is a test file uploaded via API credentials"
 
 
-def get_auth_token():
+def get_auth_token(api, username):
     """Get authentication token from the API."""
     print("Getting authentication token...")
+    password = os.environ.get("SINDIT_PASSWORD")
     response = requests.post(
-        f"{API_BASE_URL}/token",
+        f"{api}/token",
         data={
-            "username": USERNAME,
-            "password": PASSWORD
-            or getpass.getpass(f"SINDIT password for {USERNAME}: "),
+            "username": username,
+            "password": password
+            or getpass.getpass(f"SINDIT password for {username}: "),
         },
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
@@ -47,7 +50,7 @@ def get_auth_token():
         return None
 
 
-def poll_node_for_credentials(token, max_attempts=10, poll_interval=2):
+def poll_node_for_credentials(api, token, node_uri, max_attempts=10, poll_interval=2):
     """Poll the /kg/node API to get S3 credentials."""
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -58,8 +61,8 @@ def poll_node_for_credentials(token, max_attempts=10, poll_interval=2):
 
         try:
             response = requests.get(
-                f"{API_BASE_URL}/kg/node",
-                params={"node_uri": NODE_URI, "depth": 1},
+                f"{api}/kg/node",
+                params={"node_uri": node_uri, "depth": 1},
                 headers=headers,
             )
 
@@ -143,7 +146,7 @@ def upload_with_presigned_put(url, file_content):
         return False
 
 
-def verify_upload(token):
+def verify_upload(api, token, node_uri):
     """Poll the node again to verify the upload was detected."""
     print("\n" + "=" * 60)
     print("Verifying upload by polling node again...")
@@ -156,8 +159,8 @@ def verify_upload(token):
 
         try:
             response = requests.get(
-                f"{API_BASE_URL}/kg/node",
-                params={"node_uri": NODE_URI, "depth": 1},
+                f"{api}/kg/node",
+                params={"node_uri": node_uri, "depth": 1},
                 headers=headers,
             )
 
@@ -194,19 +197,44 @@ def verify_upload(token):
     return False
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--api",
+        default=os.environ.get("SINDIT_API", "http://localhost:9017"),
+        help="the SINDIT API's URL (default: SINDIT_API or http://localhost:9017)",
+    )
+    parser.add_argument(
+        "--username",
+        default=os.environ.get("SINDIT_USERNAME"),
+        help="the SINDIT user (default: SINDIT_USERNAME)",
+    )
+    parser.add_argument(
+        "--node-uri",
+        default=os.environ.get("SINDIT_NODE_URI"),
+        help="the S3 object property's URI (default: SINDIT_NODE_URI)",
+    )
+    args = parser.parse_args(argv)
+    if not args.username or not args.node_uri:
+        parser.error("give --username and --node-uri (or set the variables)")
+    args.api = args.api.rstrip("/")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     print("=" * 60)
     print("S3 Upload Test via API")
     print("=" * 60)
 
     # Step 1: Get authentication token
-    token = get_auth_token()
+    token = get_auth_token(args.api, args.username)
     if not token:
         print("\n✗ Cannot proceed without authentication token")
         return
 
     # Step 2: Poll for S3 credentials
-    credentials = poll_node_for_credentials(token)
+    credentials = poll_node_for_credentials(args.api, token, args.node_uri)
     if not credentials:
         print("\n✗ Cannot proceed without S3 credentials")
         return
@@ -228,7 +256,7 @@ def main():
         return
 
     # Step 4: Verify upload
-    verify_upload(token)
+    verify_upload(args.api, token, args.node_uri)
 
     print("\n" + "=" * 60)
     print("Test completed!")
