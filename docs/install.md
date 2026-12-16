@@ -45,7 +45,7 @@ Running `./setup.sh` again is safe: an existing `.env` is kept (only missing val
    mkdir -p -m 700 data_sindit
    ```
 3. Set up Vault, or use the file vault instead. For the file vault, set `USE_HASHICORP_VAULT=false` and remove `vault` from `COMPOSE_PROFILES` in `.env`, and go on with step 4. For Vault (every command that needs a key or token asks for it, not shown):
-   1. Start Vault and check that it is new: `vault status` must say `Initialized false` (if it says `true`, Vault was set up before: its key is in `.vault-unseal-key`; go on with step 4):
+   1. Start Vault and check that it is new: `vault status` must say `Initialized false`. If it says `true`, Vault was initialised before (its key is in `.vault-unseal-key`): skip steps 2 and 3, and do steps 4 and 5 to finish what is missing (`secrets enable` says so when the mount exists already; skip `token create` and step 5 when `.env` has a `HASHICORP_TOKEN` already, or run `./setup.sh`, which checks all of it):
       ```bash
       docker compose up -d vault
       docker compose exec vault vault status

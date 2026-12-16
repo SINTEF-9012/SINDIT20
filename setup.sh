@@ -26,9 +26,9 @@ LOCK=.setup.lock
 # Vault is set up; docker-compose.yaml mounts it into vault-unseal.
 VAULT_KEY_FILE=.vault-unseal-key
 # The backend's Vault token: renewable for ever, but it expires when not
-# renewed for this long (the backend renews it while it runs; setup.sh start
-# gives it a new one after a longer stop).
-VAULT_TOKEN_PERIOD=720h
+# renewed for this long, in seconds: 30 days (the backend renews it while it
+# runs; setup.sh start gives it a new one after a longer stop).
+VAULT_TOKEN_PERIOD=2592000
 
 # On exit (also after Ctrl-C): the terminal's echo back on, no temporary copy
 # of .env (it holds the secrets) and no lock left behind.
@@ -545,20 +545,20 @@ start_services() {
 # down), init (none; prints the unseal key and the root token), unseal (the
 # key), configure (the root token and the backend's token, maybe empty: the
 # KV version 2 mount secret and the policy sindit, then prints the backend's
-# token: the one given, renewed, while it is an orphan periodic token of the
-# policy sindit alone, else a new one).
+# token: the one given, renewed, while it is an orphan token of the policy
+# sindit alone with the period setup.sh gives, else a new one).
 # shellcheck disable=SC2016 # expanded by sh in the container
 VAULT_ADMIN_SCRIPT='
 set -eu
 # field TOKEN NAME: a field of the lookup of TOKEN.
 field() { VAULT_TOKEN=$1 vault read -field="$2" auth/token/lookup-self 2>/dev/null; }
-# usable TOKEN: whether TOKEN is a token as setup.sh makes them, renewed now
-# (one that cannot be renewed is not).
+# usable TOKEN PERIOD: whether TOKEN is a token as setup.sh makes them (that
+# PERIOD, in seconds), renewed now (one that cannot be renewed is not).
 usable() {
     [ "$(field "$1" policies)" = "[default sindit]" ] &&
         [ "$(field "$1" orphan)" = true ] &&
         [ "$(field "$1" explicit_max_ttl)" = 0 ] &&
-        case $(field "$1" period) in "" | 0 | *[!0-9]*) false ;; esac &&
+        [ "$(field "$1" period)" = "$2" ] &&
         VAULT_TOKEN=$1 vault token renew >/dev/null 2>&1
 }
 case $1 in
@@ -582,6 +582,18 @@ init)
 unseal)
     IFS= read -r key
     printf "%s" "$key" | vault write sys/unseal key=- >/dev/null
+    ;;
+root-ok)
+    # Whether the root token is valid in this Vault (just unsealed, it takes
+    # a moment to become active).
+    IFS= read -r VAULT_TOKEN
+    export VAULT_TOKEN
+    tries=0
+    until vault token lookup >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 15 ] || exit 4
+        sleep 1
+    done
     ;;
 configure)
     IFS= read -r VAULT_TOKEN
@@ -612,7 +624,7 @@ configure)
     printf "%s\n" "path \"secret/data/*\" { capabilities = [\"create\", \"read\", \"update\", \"delete\"] }" \
         "path \"secret/metadata/*\" { capabilities = [\"list\", \"read\", \"delete\"] }" |
         vault policy write sindit - >/dev/null
-    if [ -n "$current" ] && usable "$current"; then
+    if [ -n "$current" ] && usable "$current" "$2"; then
         printf "%s\n" "$current"
         exit 0
     fi
@@ -641,14 +653,34 @@ vault_state() {
 }
 
 # vault_volume: the volume of this Compose project that Vault keeps its data
-# in, if it exists (empty otherwise, also when Docker cannot say).
+# in, if it exists (empty otherwise). Fails when Docker cannot say.
 vault_volume() {
     # shellcheck disable=SC2086 # the profile options
-    project=$(docker compose $ALL_PROFILES config --format json 2>/dev/null |
-        sed -n 's/^  "name": "\([^"]*\)",$/\1/p' | head -n 1) || project=
-    [ -n "$project" ] || return 0
+    config=$(docker compose $ALL_PROFILES config --format json 2>/dev/null) || return 1
+    project=$(printf '%s\n' "$config" | sed -n 's/^  "name": "\([^"]*\)",$/\1/p' | head -n 1)
+    [ -n "$project" ] || return 1
     docker volume ls -q --filter "label=com.docker.compose.project=$project" \
-        --filter label=com.docker.compose.volume=vault_data 2>/dev/null || :
+        --filter label=com.docker.compose.volume=vault_data
+}
+
+# key_opens_vault: whether the key file opens this project's Vault: its
+# unseal key unseals it (if sealed) and its root token is valid there. Starts
+# Vault if needed.
+key_opens_vault() {
+    docker compose up -d vault >/dev/null 2>&1 || return 1
+    tries=0
+    while state=$(vault_state) && [ "$state" = down ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || return 1
+        sleep 1
+    done
+    [ "$state" != uninitialized ] || return 1
+    read_vault_keys
+    if [ "$state" = sealed ]; then
+        vault_admin unseal "$vault_key" >/dev/null 2>&1 || return 1
+    fi
+    vault_admin root-ok "$vault_root" >/dev/null 2>&1 || return 1
+    vault_key='' vault_root=''
 }
 
 # check_key_file: the key file is a regular file (not a link), for its owner
@@ -666,7 +698,7 @@ read_vault_keys() {
     vault_key='' vault_root=''
     { IFS= read -r vault_key && IFS= read -r vault_root; } <"$VAULT_KEY_FILE" || :
     [ -n "$vault_key" ] && [ -n "$vault_root" ] ||
-        die "$VAULT_KEY_FILE does not have Vault's unseal key and root token (two lines): restore it from your backup."
+        die "$VAULT_KEY_FILE does not have Vault's unseal key and root token (two lines): restore it from your backup. (Empty because its first set-up was interrupted? Then Vault holds no secrets yet: delete its data, docker compose rm -sf vault vault-unseal and docker volume rm on its volume, then the file, and run ./setup.sh again.)"
 }
 
 # init_vault: initialises Vault (one key share) into a new key file, created
@@ -677,11 +709,16 @@ init_vault() {
         return 0
     fi
     # Nothing to lose yet: Vault holds no secrets. Find out what to undo.
-    if [ "$(vault_state)" = uninitialized ]; then
-        [ -s "$VAULT_KEY_FILE" ] || rm -f -- "$VAULT_KEY_FILE"
-        die "Vault was not set up (see above): run ./setup.sh again."
-    fi
-    volume=$(vault_volume)
+    case $(vault_state) in
+        uninitialized)
+            [ -s "$VAULT_KEY_FILE" ] || rm -f -- "$VAULT_KEY_FILE"
+            die "Vault was not set up (see above): run ./setup.sh again."
+            ;;
+        down)
+            die "Vault did not answer after its set-up (see above). Nothing was deleted: run ./setup.sh again once it answers (docker compose logs vault)."
+            ;;
+    esac
+    volume=$(vault_volume) || volume=
     die "Vault was set up, but its unseal key did not reach $VAULT_KEY_FILE, so it can never be unsealed. It holds no secrets yet: delete its data (docker compose rm -sf vault vault-unseal, then docker volume rm ${volume:-<its volume>}), delete $VAULT_KEY_FILE, and run ./setup.sh again."
 }
 
@@ -692,6 +729,11 @@ init_vault() {
 prepare_vault() {
     has_profile vault || return 0
     check_key_file
+    # A key file, but no Vault volume in this project (a renamed folder, or
+    # one deleted): never start an empty Vault next to it.
+    if [ -e "$VAULT_KEY_FILE" ] && volume=$(vault_volume) && [ -z "$volume" ]; then
+        die "$VAULT_KEY_FILE exists, but this Compose project has no Vault volume: Vault's data was deleted, or is another project's (a renamed folder, COMPOSE_PROJECT_NAME). Restore the volume, or move $VAULT_KEY_FILE away (it opens nothing here) and run ./setup.sh again for an empty Vault."
+    fi
     if ! out=$(docker compose up -d vault 2>&1); then
         warn "$out"
         die "Vault did not start (see above)."
@@ -984,11 +1026,13 @@ cmd_reset() {
     say "Keycloak's database with its users. .env (the secrets) is kept."
     ask "Type delete to go on: "
     [ "$REPLY" = delete ] || die "nothing deleted."
-    # The key file goes only with the Vault volume it opens: one this project
-    # had, and that is gone afterwards.
-    key_volume=
+    # The key file goes only with the Vault it opens: this project's, checked
+    # before anything is deleted.
     if [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ]; then
-        key_volume=$(vault_volume)
+        check_key_file
+        if ! key_opens_vault; then
+            die "$VAULT_KEY_FILE does not open this project's Vault (or Vault does not answer): it may open another project's (a renamed folder, COMPOSE_PROJECT_NAME). Nothing deleted. Move it away (or restore its Vault), then run ./setup.sh reset again."
+        fi
     fi
     # shellcheck disable=SC2086 # the profile options
     docker compose $ALL_PROFILES down --volumes --remove-orphans
@@ -1001,7 +1045,7 @@ cmd_reset() {
     # The network that run created.
     docker compose down >/dev/null 2>&1 || true
     if [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ]; then
-        if [ -n "$key_volume" ] && [ -z "$(vault_volume)" ]; then
+        if volume=$(vault_volume) && [ -z "$volume" ]; then
             # Vault's volume is gone: its key and the backend's token open
             # nothing.
             rm -f -- "$VAULT_KEY_FILE"
@@ -1009,7 +1053,7 @@ cmd_reset() {
                 env_set HASHICORP_TOKEN ""
             fi
         else
-            warn "Kept $VAULT_KEY_FILE: this Compose project had no Vault volume to delete, so the Vault it opens may be another project's (a renamed folder, COMPOSE_PROJECT_NAME). Delete it once that Vault's data is gone."
+            warn "Kept $VAULT_KEY_FILE: Docker did not confirm that Vault's volume is gone (docker volume ls). Delete the file once it is."
         fi
     fi
     say ""

@@ -55,6 +55,9 @@ case "$*" in
         printf '%s\\n' "$FAKE_UNSEAL_KEY" "$FAKE_ROOT_TOKEN" ;;
     *"vault-admin unseal"*)
         cat >> "$FAKE_VAULT.stdin"; echo unsealed > "$FAKE_VAULT" ;;
+    *"vault-admin root-ok"*)
+        IFS= read -r root; printf '%s\\n' "$root" >> "$FAKE_VAULT.stdin"
+        [ "$root" = "$FAKE_ROOT_TOKEN" ] || exit 4 ;;
     *"vault-admin configure"*)
         IFS= read -r root; IFS= read -r current
         printf '%s\\n' "$root" "$current" >> "$FAKE_VAULT.stdin"
@@ -536,16 +539,26 @@ def test_status_reports_a_failing_docker(checkout):
     assert "stopped" not in result.stdout
 
 
-def test_reset_keeps_a_key_file_of_another_projects_vault(checkout):
-    """A key file whose Vault volume this project does not have (a renamed
-    folder): its Vault's data may still exist elsewhere."""
+@pytest.mark.parametrize("vault", ["uninitialized", "other-root"])
+def test_reset_refuses_a_key_file_that_does_not_open_this_vault(checkout, vault):
+    """A key file of another project's Vault (a renamed folder: this project
+    has an empty one, or none): its Vault's data may still exist elsewhere,
+    so nothing is deleted."""
     assert run(checkout).returncode == 0
     keys = (checkout / ".vault-unseal-key").read_text()
-    (checkout.parent / "vault.state").unlink()  # no volume of this project
-    output = run_tty(checkout, ["reset"], [("Type delete to go on: ", "delete")])
-    assert "Kept .vault-unseal-key" in output
+    state = checkout.parent / "vault.state"
+    if vault == "uninitialized":
+        state.write_text("uninitialized\n")
+    (checkout.parent / "docker.log").unlink()
+    extra = {"FAKE_ROOT_TOKEN": "hvs.another-root"} if vault == "other-root" else {}
+    output = run_tty(
+        checkout, ["reset"], [("Type delete to go on: ", "delete")], extra_env=extra
+    )
+    assert "does not open this project's Vault" in output
+    assert "Nothing deleted" in output
     assert (checkout / ".vault-unseal-key").read_text() == keys
-    assert env_of(checkout)["HASHICORP_TOKEN"].startswith("hvs.backend-")
+    calls = docker_calls(checkout)
+    assert not any(compose_down(c) or "compose run" in c for c in calls)
 
 
 def test_reset_ends_with_how_to_set_up_again(checkout):
@@ -663,12 +676,22 @@ def test_vault_and_its_key_file_must_belong_together(checkout):
     assert not keys.exists()
     assert (checkout / ".env").read_bytes() == before
 
-    # A key file, but Vault without data (its volume deleted): refused, and
-    # Vault is not set up anew over the key file.
+    # A key file, but no Vault volume (deleted, or another project's): refused
+    # before an empty Vault starts next to it.
     keys.write_text(saved)
     keys.chmod(0o600)
     (checkout.parent / "vault.state").unlink()
     (checkout.parent / "docker.log").unlink()
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "has no Vault volume" in result.stderr
+    assert keys.read_text() == saved
+    calls = docker_calls(checkout)
+    assert "compose up -d vault" not in calls
+    assert not any("vault-admin init" in c for c in calls)
+
+    # A volume, but a Vault without data: refused too, never set up anew.
+    (checkout.parent / "vault.state").write_text("uninitialized\n")
     result = run(checkout)
     assert result.returncode == 1
     assert "Vault has no data" in result.stderr
@@ -1007,7 +1030,7 @@ def run_admin(tmp_path, action, stdin, tokens=None, mounts=None):
             )
         )
     result = subprocess.run(
-        ["sh", "-c", admin_script(), "vault-admin", action, "720h"],
+        ["sh", "-c", admin_script(), "vault-admin", action, "2592000"],
         input=stdin,
         env={
             "PATH": f"{bin_dir}:/usr/bin:/bin",
@@ -1029,7 +1052,7 @@ def test_admin_script_creates_the_mount_policy_and_token(tmp_path):
     assert 'path "secret/data/*"' in db["policies"]["sindit"]
     assert db["tokens"][token]["created_with"] == [
         "-policy=sindit",
-        "-period=720h",
+        "-period=2592000",
         "-orphan",
         "-field=token",
     ]
@@ -1051,6 +1074,7 @@ def test_admin_script_keeps_and_renews_a_valid_backend_token(tmp_path):
         {**SINDIT_TOKEN, "policies": ["root"]},
         {**SINDIT_TOKEN, "orphan": False},
         {**SINDIT_TOKEN, "period": 0},
+        {**SINDIT_TOKEN, "period": 30},
         {**SINDIT_TOKEN, "explicit_max_ttl": 86400},
         {**SINDIT_TOKEN, "renewable": False},
     ],
