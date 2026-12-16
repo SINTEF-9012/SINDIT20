@@ -229,12 +229,18 @@ What holds data:
 | Keycloak's realm and users | volume `keycloak_postgres` (named after the Compose project, e.g. `sindit_keycloak_postgres`) | your Keycloak |
 | Settings and secrets | `.env` | your shell |
 
-Back up while everything is stopped: `./setup.sh stop`, and for D5 and the runs without Docker also the backend (Ctrl+C). The backups hold secrets and password hashes: keep them in a folder only you can open, outside the checkout. From the `sindit` folder (the Docker folders belong to root: `sudo`):
+Back up while everything is stopped: `./setup.sh stop`, and for D5 and the runs without Docker also the backend (Ctrl+C). The backups hold secrets and password hashes: each goes into a new folder only you can open, outside the checkout, and nothing is archived if that folder cannot be created. From the `sindit` folder (the Docker folders belong to root: `sudo`):
 ```bash
-mkdir -m 700 ../sindit-backup
-sudo tar -czf ../sindit-backup/sindit.tar.gz .env data_sindit GraphDB/home/data
+backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
+# D1 to D4 (D5: src/sindit/environment_and_configuration instead of data_sindit)
+mkdir -m 700 "$backup" &&
+sudo tar -czf "$backup/sindit.tar.gz" .env data_sindit GraphDB/home/data &&
 # Keycloak in Docker: its database volume, through its stopped container
-docker run --rm --volumes-from "$(docker compose ps -a -q keycloak)" -v "$(cd ../sindit-backup && pwd)":/backup \
+docker run --rm --volumes-from "$(docker compose ps -a -q keycloak)" -v "$(cd "$backup" && pwd)":/backup \
     alpine tar -czf /backup/keycloak.tar.gz -C /var/lib/postgresql/data .
+
+# L1, L2
+mkdir -m 700 "$backup" &&
+tar -czf "$backup/sindit.tar.gz" GraphDB/home src/sindit/environment_and_configuration
 ```
-The second command fails when this project has no Keycloak container. For D5's backend and the runs without Docker, also `src/sindit/environment_and_configuration` (its `user.json`, `workspace.json`, vault files and `refresh_tokens.json`) and `GraphDB/home` (L1, L2). `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).
+The Keycloak command fails when this project has no Keycloak container (D2, D3). `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).
