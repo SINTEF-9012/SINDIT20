@@ -129,7 +129,7 @@ def test_upload_prints_no_signed_value(monkeypatch, capsys, node):
     api = FakeAPI([node, DOWNLOAD])
     assert _run(module, monkeypatch, api, ARGS) == 0
     printed = _printed(capsys)
-    assert SIGNATURE not in printed and TOKEN not in printed
+    assert SIGNATURE not in printed and TOKEN[:20] not in printed
     method = "POST" if node is UPLOAD_POST else "PUT"
     assert (method, UPLOAD_URL) in api.calls
 
@@ -143,7 +143,7 @@ def test_failed_upload_prints_no_signed_value(monkeypatch, capsys, failure):
     api = FakeAPI([UPLOAD_POST], upload=upload)
     assert _run(module, monkeypatch, api, ARGS) == 1
     printed = _printed(capsys)
-    assert SIGNATURE not in printed and TOKEN not in printed
+    assert SIGNATURE not in printed and TOKEN[:20] not in printed
 
 
 def test_download_mode_is_not_uploaded_to(monkeypatch):
