@@ -3,7 +3,7 @@
 Before this fix, the SPARQL query templates (``knowledge_graph/queries``) and
 ``config.cfg`` were opened by paths relative to the working directory, so a
 backend started from the repository root (``python src/sindit/run_sindit.py``,
-as the README says) answered 500 (``FileNotFoundError``) on every graph query,
+as docs/install.md says) answered 500 (``FileNotFoundError``) on every graph query,
 and the configuration was empty. Only a start in ``src/sindit`` (the Docker
 image's working directory) worked.
 """

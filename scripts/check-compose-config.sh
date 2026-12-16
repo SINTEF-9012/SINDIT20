@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks that docker-compose.yaml renders for every Docker option of the README ("Run with Docker Compose"),
+# Checks that docker-compose.yaml renders for every Docker option of docs/install.md ("Run with Docker Compose"),
 # with .env.example and placeholder secrets, and runs the services the option
 # names; and that Compose refuses to start without the Keycloak secrets.
 # Needs the docker CLI with Compose v2, no Docker daemon and no frontend

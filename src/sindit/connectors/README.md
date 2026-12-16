@@ -39,9 +39,6 @@ df.plot(x='_time', y=field, kind='line')
 client.disconnect()
 ```
 
-![Image](../docs/img/humidity_output.png)
-
-
 ## S3Connector
 
 For testing using a local minio instance. Start a minio docker container:

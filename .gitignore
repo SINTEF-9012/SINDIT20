@@ -47,5 +47,5 @@ Thumbs.db
 .setup.lock/
 
 # Local development accounts (password hashes): each developer creates their
-# own from user.example.json (README: "Local account").
+# own from user.example.json (docs/operations.md: "Local account").
 src/sindit/environment_and_configuration/user.json

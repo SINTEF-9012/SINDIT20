@@ -533,7 +533,7 @@ keycloak_admin() {
 }
 
 create_keycloak_user() {
-    count=$(keycloak_admin count) || die "could not read Keycloak's users: KC_BOOTSTRAP_ADMIN_PASSWORD in .env counts on Keycloak's first start only. Add a user in the admin console (README)."
+    count=$(keycloak_admin count) || die "could not read Keycloak's users: KC_BOOTSTRAP_ADMIN_PASSWORD in .env counts on Keycloak's first start only. Add a user in the admin console (docs/install.md, D1)."
     case $count in
         *[!0-9]* | '') die "unexpected answer from Keycloak: $count" ;;
     esac
@@ -542,7 +542,7 @@ create_keycloak_user() {
         return 0
     fi
     if ! interactive; then
-        say "No user created (no terminal): run ./setup.sh again in a terminal, or add one in Keycloak's admin console (README)."
+        say "No user created (no terminal): run ./setup.sh again in a terminal, or add one in Keycloak's admin console (docs/install.md, D1)."
         return 0
     fi
     say ""
@@ -575,7 +575,7 @@ create_account() {
         *) die "could not read the accounts file (./data_sindit/user.json)." ;;
     esac
     if ! interactive; then
-        say "No account created (no terminal): run ./setup.sh again in a terminal, or add one as README, Add a user, says."
+        say "No account created (no terminal): run ./setup.sh again in a terminal, or add one as docs/operations.md, Add a user, says."
         return 0
     fi
     say ""
@@ -649,7 +649,7 @@ print_host_commands() {
     say "  uv sync --locked"
     say "  ${settings}uv run --env-file .env --no-sync python src/sindit/run_sindit.py"
     if ! uses_keycloak; then
-        say "  with your account in src/sindit/environment_and_configuration/user.json (README, Local account)."
+        say "  with your account in src/sindit/environment_and_configuration/user.json (docs/operations.md, Local account)."
     fi
     dir=$(env_get SINDIT_FRONTEND_DIR)
     say "Run the frontend from ${dir:-../sindit-frontend} (needs Node.js), with these lines in its .env:"

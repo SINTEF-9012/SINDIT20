@@ -228,7 +228,7 @@ def test_damaged_hash_is_reported_and_login_gives_401(
 
 
 def test_account_with_a_real_hash_logs_in(monkeypatch, tmp_path, signing_key):
-    """The README's steps: copy the example, put in a hash made like
+    """The steps of docs/operations.md: copy the example, put in a hash made like
     password_hash.py makes it."""
     password = "pw-" + tmp_path.name
     accounts = json.loads(EXAMPLE_USER_FILE.read_text())
