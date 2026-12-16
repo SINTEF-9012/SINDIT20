@@ -231,7 +231,7 @@ def test_seed_without_mqtt_host_leaves_out_mqtt(monkeypatch, capsys):
     paths = [path for method, path in api.calls if method == "POST"]
     assert not MQTT_WRITES & set(paths)
     assert paths.count("/kg/asset") == 3
-    assert "no --mqtt-host: no MQTT connection" in capsys.readouterr().out
+    assert "no --mqtt-host: no new MQTT connection" in capsys.readouterr().out
 
 
 def test_seed_without_a_broker_keeps_an_earlier_runs_live_properties(

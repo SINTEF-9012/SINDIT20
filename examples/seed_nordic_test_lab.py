@@ -280,7 +280,7 @@ def seed(api: Api, prefix: str, args) -> None:
         )
     elif not args.mqtt_host:
         print(
-            "  mqtt   no --mqtt-host: no MQTT connection and no live properties"
+            "  mqtt   no --mqtt-host: no new MQTT connection or live properties"
             " (run again with --mqtt-host <broker> to add them)"
         )
 
@@ -409,7 +409,7 @@ def parser() -> argparse.ArgumentParser:
         "--mqtt-host",
         default=os.environ.get("SINDIT_MQTT_HOST"),
         help="the MQTT broker's host as the backend reaches it (or"
-        " SINDIT_MQTT_HOST); without it, no MQTT connection and no live"
+        " SINDIT_MQTT_HOST); without it, no new MQTT connection or live"
         " properties",
     )
     ap.add_argument(
