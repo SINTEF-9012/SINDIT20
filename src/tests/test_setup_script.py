@@ -70,6 +70,18 @@ case "$*" in
     *"config --format json"*) printf '{\\n  "name": "sindit",\\n  "x": 1\\n}\\n' ;;
     "volume ls -q"*) [ ! -e "$FAKE_VAULT" ] || echo sindit_vault_data ;;
     *" down --volumes"*) rm -f "$FAKE_VAULT" ;;
+    *"config --services"*)
+        if [ -n "${FAKE_COMPOSE_SERVICES:-}" ]; then
+            printf '%s\\n' $FAKE_COMPOSE_SERVICES
+        else
+            echo graphdb
+            for p in $(sed -n 's/^COMPOSE_PROFILES=//p' .env | tail -n 1 | tr , ' '); do
+                case $p in
+                    vault) printf 'vault\\nvault-unseal\\n' ;;
+                    keycloak) echo keycloak ;; backend) echo sindit ;; frontend) echo frontend ;;
+                esac
+            done
+        fi ;;
     *"config sindit"*)
         v=${FAKE_COMPOSE_STORE:-$(sed -n 's/^USE_HASHICORP_VAULT=//p' .env | tail -n 1 |
             sed 's/[[:space:]]*#.*//; s/"//g')}
@@ -1377,10 +1389,18 @@ def test_profiles_with_a_variable_are_refused_for_a_move(checkout):
         "COMPOSE_PROFILES=backend,${EXTRA_PROFILE:-vault}\nUSE_HASHICORP_VAULT=false\n"
     )
     before = (checkout / ".env").read_bytes()
-    result = run(checkout, "--no-frontend", "--vault")
+    compose_runs = {"FAKE_COMPOSE_SERVICES": "graphdb sindit vault vault-unseal"}
+    result = run(checkout, "--no-frontend", "--vault", extra_env=compose_runs)
     assert result.returncode == 1
-    assert "COMPOSE_PROFILES in .env uses a variable" in result.stderr
+    assert "reads COMPOSE_PROFILES in .env differently" in result.stderr
     assert (checkout / ".env").read_bytes() == before
+    # So is an exported assignment, which setup.sh does not read.
+    (checkout / ".env").write_text(
+        "export COMPOSE_PROFILES=vault,backend\nUSE_HASHICORP_VAULT=false\n"
+    )
+    result = run(checkout, "--no-frontend", "--vault", extra_env=compose_runs)
+    assert result.returncode == 1
+    assert "reads COMPOSE_PROFILES in .env differently" in result.stderr
     assert not any(
         "compose up" in c or "migrate.py" in c for c in docker_calls(checkout)
     )

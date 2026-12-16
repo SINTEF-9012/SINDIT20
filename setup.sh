@@ -376,10 +376,10 @@ prepare_env() {
         fi
         storage=$storage_wanted
     elif [ -n "$storage_wanted" ]; then
-        # Profiles setup reads literally: Compose would expand a variable.
-        case $(env_get COMPOSE_PROFILES) in
-            *'$'*) die "COMPOSE_PROFILES in .env uses a variable, which setup.sh cannot follow: write the profiles out (docs/install.md, Other options in .env). Nothing changed." ;;
-        esac
+        # The services Compose runs must be those setup reads from
+        # COMPOSE_PROFILES (a variable, or export, would differ).
+        compose_profiles_match ||
+            die "Compose reads COMPOSE_PROFILES in .env differently from setup.sh (write it as NAME=a,b,c, without export, quotes or variables): nothing changed."
         # The store as Compose reads the current .env must be setup's view,
         # before deciding anything: never move from (or skip moving out of)
         # a store the backend does not use.
@@ -449,6 +449,21 @@ compose_store() {
         True | true | t | TRUE) printf vault ;;
         *) printf files ;;
     esac
+}
+
+# compose_profiles_match: whether the services Compose runs with the current
+# .env are those of the profiles setup.sh reads there.
+compose_profiles_match() {
+    services=$(docker compose config --services 2>/dev/null) || return 1
+    services=$(printf '%s\n' "$services" | sort | tr '\n' ' ')
+    expected=graphdb
+    ! has_profile vault || expected="$expected vault vault-unseal"
+    ! has_profile keycloak || expected="$expected keycloak"
+    ! has_profile backend || expected="$expected sindit"
+    ! has_profile frontend || expected="$expected frontend"
+    # shellcheck disable=SC2086 # a list of service names
+    expected=$(printf '%s\n' $expected | sort | tr '\n' ' ')
+    [ "$services" = "$expected" ]
 }
 
 # storage_option vault|files: the option that chooses a store.
