@@ -104,7 +104,7 @@ What runs where (host ports in `.env`; every port is published on `127.0.0.1` on
 | Everything, with Keycloak (default; `./setup.sh`) | `COMPOSE_PROFILES=vault,keycloak,backend,frontend` | Keycloak in Docker |
 | Everything, without Keycloak (`./setup.sh --accounts`) | `COMPOSE_PROFILES=vault,backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json`: `setup.sh` asks for the first one (username, password twice) and adds it; more as in [Add a user](operations.md#add-a-user) (restart the backend after adding one) |
 | Everything, with your own Keycloak (`./setup.sh --keycloak-url <url>`) | `COMPOSE_PROFILES=vault,backend,frontend`; `KEYCLOAK_SERVER_URL` (the URL the backend container reaches it at; `http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`); `KC_HOSTNAME` (its public URL, for the account link; `setup.sh` sets the URL given unless one is set); `KEYCLOAK_CLIENT_SECRET` (its `sindit` client's secret: `setup.sh` asks for it, Enter keeps the one in `.env`) | that Keycloak, with the realm of `keycloak/import` or one set up as [`keycloak/README.md`](../keycloak/README.md#realm-import) says; add users there |
-| Backend only (`./setup.sh --no-frontend`, with `--accounts` or `--keycloak-url` too) | `COMPOSE_PROFILES=vault,keycloak,backend`, or `vault,backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
+| Backend only (`./setup.sh --no-frontend`, with `--accounts` or `--keycloak-url` too) | `COMPOSE_PROFILES=vault,keycloak,backend`, or `vault,backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run from source ([D4](#d4-backend-only) step 4) |
 | Services only, development (`./setup.sh --services-only`, prints the commands of [D5](#d5-services-in-docker-code-from-source)) | `COMPOSE_PROFILES=vault,keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts |
 
 ### D2 Everything, without Keycloak
@@ -133,7 +133,7 @@ An existing Keycloak server signs users in; no Keycloak container runs here.
 4. Open `http://localhost:5173` and sign in with that Keycloak's user.
 
 ### D4 Backend only
-GraphDB and the backend, without the frontend: for API use, or a frontend run elsewhere ([D6](#d6-frontend-only-in-docker), a server). Only this checkout is needed.
+GraphDB and the backend, without the frontend: for API use, or a frontend run from source (step 4). Only this checkout is needed.
 
 1. Clone this repository: `git clone https://gitlab.sintef.no/sct/sd/sindit/sindit.git sindit && cd sindit`.
 2. Set up and start, with Keycloak in Docker (it asks for the first user, as in D1), or with `--accounts` or `--keycloak-url <url>` as in D2 and D3:
@@ -141,6 +141,7 @@ GraphDB and the backend, without the frontend: for API use, or a frontend run el
    ./setup.sh --no-frontend
    ```
 3. Sign in at the API: `POST http://localhost:9017/token` with the user's name and password returns a token (see [Authentication](api.md#authentication)); `http://localhost:9017/docs` lists the routes.
+4. A frontend: the API is published on `127.0.0.1` only (port `SINDIT_API_PORT` of `.env`, default 9017), so programs on this machine reach it, but not a container (with Docker on Linux, also not through `host.docker.internal`): the frontend in Docker on its own ([D6](#d6-frontend-only-in-docker)) cannot use it. Run the frontend from source instead, as the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/develop/README.md#run-from-source) says in *Run from source*, its `.env` naming `PUBLIC_SINDIT_BACKEND_API=http://localhost:9017` (or that port) and the sign-in settings it gives for D5 (Keycloak in Docker), L1 (`--accounts`) or L2 (`--keycloak-url`). Or let `setup.sh` run the frontend in Docker, as in D1 to D3: with the frontend's checkout beside this one, `./setup.sh --keycloak`, `--accounts` or `--keycloak-url <url>` (the sign-in of this installation, without `--no-frontend`) adds it. A frontend on another machine reaches the API only through a reverse proxy on this one ([Running on a server](#running-on-a-server)).
 
 ### D5 Services in Docker, code from source
 For development: GraphDB, Vault and Keycloak in Docker, the backend (uv) and the frontend (`npm run dev`) from the checkouts. Besides Docker, it needs [uv](https://docs.astral.sh/uv/) and Node.js (see the frontend's README).
@@ -166,7 +167,7 @@ For development: GraphDB, Vault and Keycloak in Docker, the backend (uv) and the
 5. Open `http://localhost:5173` and sign in with that user.
 
 ### D6 Frontend only, in Docker
-The frontend on its own, built from its checkout with its own Compose file, against any backend (D4, L1, a server): see the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/develop/README.md), *Run frontend in docker*.
+The frontend on its own, built from its checkout with its own Compose file, against a backend at a URL its container reaches: see the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/develop/README.md#run-frontend-in-docker), *Run frontend in docker*. Such a backend is a server's (its public URL), or an L1 or L2 backend on this machine at `http://host.docker.internal:9017`: it listens on every address (`FAST_API_HOST=0.0.0.0`, unless you start it with `127.0.0.1`), and the frontend's Compose file maps `host.docker.internal` to this machine; a firewall on this machine must let the container's traffic through. Not a D4 backend on this machine: it publishes its API on `127.0.0.1` only, which the container does not reach; run the frontend from source against it ([D4](#d4-backend-only) step 4).
 
 ## Without Docker
 
