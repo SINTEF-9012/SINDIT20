@@ -51,7 +51,7 @@ Tests marked `slow` take long, and `gitlab_exempt` ones need services such as Gr
 
 After changing the dependencies or the version in `pyproject.toml`, run `uv lock` and commit `uv.lock` with it. The Docker image and CI also pin uv itself (`pip install uv==<version>` in the `Dockerfile` and in the `.locked-install` template of `.gitlab-ci.yml`); upgrade it in both places in one change.
 
-The pre-commit hooks (black, flake8, gitleaks, gitlint for Conventional Commits titles, YAML and JSON checks) run in CI too; install them once with `uvx pre-commit install --hook-type pre-commit --hook-type commit-msg`. A running backend for development: [D5](docs/install.md#d5-services-in-docker-code-from-source) or [L1](docs/install.md#l1-everything-local-without-keycloak). [AGENTS.md](AGENTS.md) describes the code's structure and conventions.
+The pre-commit hooks (black, flake8, gitleaks, gitlint for Conventional Commits titles, YAML and JSON checks) run in CI too, and so does shellcheck on `setup.sh` and `scripts/*.sh` (the `shellcheck` job; the test that runs it is skipped where shellcheck is not installed); install them once with `uvx pre-commit install --hook-type pre-commit --hook-type commit-msg`. A running backend for development: [D5](docs/install.md#d5-services-in-docker-code-from-source) or [L1](docs/install.md#l1-everything-local-without-keycloak). [AGENTS.md](AGENTS.md) describes the code's structure and conventions.
 
 ### Run using vscode launcher
 
