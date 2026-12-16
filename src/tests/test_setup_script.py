@@ -72,7 +72,7 @@ case "$*" in
     *" down --volumes"*) rm -f "$FAKE_VAULT" ;;
     *"config sindit"*)
         v=${FAKE_COMPOSE_STORE:-$(sed -n 's/^USE_HASHICORP_VAULT=//p' .env | tail -n 1 |
-            sed 's/[[:space:]]#.*//; s/"//g')}
+            sed 's/[[:space:]]*#.*//; s/"//g')}
         echo "      USE_HASHICORP_VAULT: \\"${v:-false}\\"" ;;
     *"printenv USE_HASHICORP_VAULT"*)
         if [ -n "${FAKE_BACKEND_STORE:-}" ]; then echo "$FAKE_BACKEND_STORE"
@@ -1331,6 +1331,39 @@ def test_a_failed_move_keeps_a_vault_that_ran_before(checkout):
     assert result.returncode == 1
     env = env_of(checkout)
     assert env["COMPOSE_PROFILES"] == "vault,keycloak,backend,frontend"
+    assert env["USE_HASHICORP_VAULT"] == "false"
+    calls = docker_calls(checkout)
+    move = _index(calls, "migrate.py")
+    assert not any(" stop vault vault-unseal" in c for c in calls[move:])
+
+
+def test_a_store_setup_cannot_read_stops_also_without_a_move(checkout):
+    """Compose takes USE_HASHICORP_VAULT=${USE_KEYCLOAK} as true; setup
+    reads it as false: --file-vault must not switch without moving."""
+    assert run(checkout).returncode == 0
+    _set_env(checkout, "USE_HASHICORP_VAULT", "${USE_KEYCLOAK}")
+    before = (checkout / ".env").read_bytes()
+    result = run(
+        checkout,
+        "--no-frontend",
+        "--file-vault",
+        extra_env={"FAKE_COMPOSE_STORE": "true"},
+    )
+    assert result.returncode == 1
+    assert "reads USE_HASHICORP_VAULT in .env differently" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+
+
+def test_a_failed_move_with_other_options_keeps_a_running_vault(checkout):
+    (checkout / ".env").write_text(
+        "COMPOSE_PROFILES=vault,keycloak,backend,frontend\nUSE_HASHICORP_VAULT=false\n"
+    )
+    result = run(
+        checkout, "--no-frontend", "--vault", extra_env={"FAKE_MIGRATE_EXIT": "1"}
+    )
+    assert result.returncode == 1
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "vault,keycloak,backend"
     assert env["USE_HASHICORP_VAULT"] == "false"
     calls = docker_calls(checkout)
     move = _index(calls, "migrate.py")

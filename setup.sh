@@ -351,8 +351,10 @@ prepare_env() {
         [ "$storage_wanted" = vault ] ||
             say "./data_sindit has a file vault: its secrets stay there (USE_HASHICORP_VAULT=false; ./setup.sh --vault moves them to HashiCorp Vault)."
     fi
+    vault_on_before=
     if [ -z "$new_env" ]; then
         chmod 600 .env
+        has_profile vault && vault_on_before=1
         old_signin=$(current_signin)
         old_url=$(env_get KEYCLOAK_SERVER_URL)
         uses_vault || storage=files
@@ -373,15 +375,18 @@ prepare_env() {
             die "this folder has users' secrets (./data_sindit's file vault, or Vault's $VAULT_KEY_FILE) but no .env, so which store the backend used is unknown: restore .env from your backup, then run ./setup.sh $(storage_option "$storage_wanted") again."
         fi
         storage=$storage_wanted
-    elif [ -n "$storage_wanted" ] && [ "$storage_wanted" != "$storage" ]; then
-        move=$storage_wanted
-        # The store as Compose reads the current .env must be setup's view:
-        # never move from a store the backend does not use.
-        effective=$(compose_store) ||
-            die "Compose could not read the backend's store from .env (docker compose config): nothing changed. Run ./setup.sh first, then $(storage_option "$move")."
-        [ "$effective" = "$storage" ] ||
-            die "Compose reads USE_HASHICORP_VAULT in .env differently from setup.sh (write it as true or false, without quotes or a comment): nothing changed."
     elif [ -n "$storage_wanted" ]; then
+        # The store as Compose reads the current .env must be setup's view,
+        # before deciding anything: never move from (or skip moving out of)
+        # a store the backend does not use.
+        effective=$(compose_store) ||
+            die "Compose could not read the backend's store from .env (docker compose config): nothing changed. Run ./setup.sh first, then $(storage_option "$storage_wanted")."
+        [ "$effective" = "$storage" ] ||
+            die "Compose reads USE_HASHICORP_VAULT in .env differently from setup.sh (write it as true or false, without quotes, a comment or a variable): nothing changed."
+    fi
+    if [ -n "$storage_wanted" ] && [ -z "$new_env" ] && [ "$storage_wanted" != "$storage" ]; then
+        move=$storage_wanted
+    elif [ -n "$storage_wanted" ] && [ -z "$new_env" ]; then
         say "Users' secrets are in $(storage_name "$storage") already: nothing to move."
     fi
     # Everything that can refuse is asked before .env changes.
@@ -466,7 +471,11 @@ set_profile() {
 
 apply_option() {
     profiles=
-    [ "$storage" != vault ] || profiles=vault
+    # Vault runs with its store; one that ran before keeps running (a move
+    # back to it, or one that failed, finds it).
+    if [ "$storage" = vault ] || [ -n "$vault_on_before" ]; then
+        profiles=vault
+    fi
     [ "$signin" != keycloak ] || profiles=${profiles:+$profiles,}keycloak
     case $scope in
         all) profiles=${profiles:+$profiles,}backend,frontend ;;
