@@ -112,8 +112,9 @@ env_get() {
         done <.env
     fi
     case $value in
-        \"*\") value=${value#\"} value=${value%\"} ;;
-        \'*\') value=${value#\'} value=${value%\'} ;;
+        # Quoted: up to the closing quote (a comment may follow).
+        \"*) value=${value#\"} value=${value%%\"*} ;;
+        \'*) value=${value#\'} value=${value%%\'*} ;;
         *)
             # As Compose reads an unquoted value: a comment after a blank
             # ends it, and blanks around it do not count.
@@ -366,12 +367,20 @@ prepare_env() {
     if [ -n "$storage_wanted" ] && [ -n "$new_env" ]; then
         # Without .env, which store the backend used is unknown: never
         # mirror one over the other.
-        if has_file_vault || [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ]; then
+        volume=$(vault_volume) ||
+            die "Docker did not say whether this project has a Vault volume (docker volume ls): nothing changed, run ./setup.sh again."
+        if has_file_vault || [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ] || [ -n "$volume" ]; then
             die "this folder has users' secrets (./data_sindit's file vault, or Vault's $VAULT_KEY_FILE) but no .env, so which store the backend used is unknown: restore .env from your backup, then run ./setup.sh $(storage_option "$storage_wanted") again."
         fi
         storage=$storage_wanted
     elif [ -n "$storage_wanted" ] && [ "$storage_wanted" != "$storage" ]; then
         move=$storage_wanted
+        # The store as Compose reads the current .env must be setup's view:
+        # never move from a store the backend does not use.
+        effective=$(compose_store) ||
+            die "Compose could not read the backend's store from .env (docker compose config): nothing changed. Run ./setup.sh first, then $(storage_option "$move")."
+        [ "$effective" = "$storage" ] ||
+            die "Compose reads USE_HASHICORP_VAULT in .env differently from setup.sh (write it as true or false, without quotes or a comment): nothing changed."
     elif [ -n "$storage_wanted" ]; then
         say "Users' secrets are in $(storage_name "$storage") already: nothing to move."
     fi
@@ -419,6 +428,18 @@ storage_name() {
     else
         printf 'the file vault'
     fi
+}
+
+# compose_store: vault or files, as Compose gives USE_HASHICORP_VAULT to the
+# backend with the current .env (the backend's test: True, true, t, TRUE).
+compose_store() {
+    rendered=$(docker compose --profile backend config sindit 2>/dev/null) || return 1
+    value=$(printf '%s\n' "$rendered" |
+        sed -n 's/^ *USE_HASHICORP_VAULT: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' | head -n 1)
+    case $value in
+        True | true | t | TRUE) printf vault ;;
+        *) printf files ;;
+    esac
 }
 
 # storage_option vault|files: the option that chooses a store.
@@ -730,8 +751,11 @@ vault_state() {
 # vault_volume: the volume of this Compose project that Vault keeps its data
 # in, if it exists (empty otherwise). Fails when Docker cannot say.
 vault_volume() {
+    # Placeholders for the secrets Compose requires (only the project name is
+    # read), so that this works before .env exists too.
     # shellcheck disable=SC2086 # the profile options
-    config=$(docker compose $ALL_PROFILES config --format json 2>/dev/null) || return 1
+    config=$(KC_DB_PASSWORD=x KC_BOOTSTRAP_ADMIN_PASSWORD=x KEYCLOAK_CLIENT_SECRET=x \
+        docker compose $ALL_PROFILES config --format json 2>/dev/null) || return 1
     project=$(printf '%s\n' "$config" | sed -n 's/^  "name": "\([^"]*\)",$/\1/p' | head -n 1)
     [ -n "$project" ] || return 1
     docker volume ls -q --filter "label=com.docker.compose.project=$project" \
@@ -1082,8 +1106,9 @@ move_secrets() {
         fi
     else
         if [ "$move" = vault ]; then
+            # The profiles as they were (Vault may have run before).
+            env_set COMPOSE_PROFILES "${restore_profiles#x}"
             restore_profiles=
-            set_profile vault off
         fi
         warn "Nothing switched: the backend keeps $(storage_name "$from") (see above)."
         start_services
