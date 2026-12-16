@@ -59,7 +59,6 @@ def _query_path(name: str) -> str:
 load_node_query_file = _query_path("load_node.sparql")
 load_nodes_query_file = _query_path("load_nodes.sparql")
 delete_node_query_file = _query_path("delete_node.sparql")
-delete_nodes_query_file = _query_path("delete_nodes.sparql")
 insert_data_query_file = _query_path("insert_data.sparql")
 insert_delete_query_file = _query_path("insert_delete.sparql")
 insert_delete_data_query_file = _query_path("insert_delete_data.sparql")

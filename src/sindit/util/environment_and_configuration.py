@@ -111,11 +111,3 @@ def get_environment_variable_bool(
 
 def get_configuration(group: ConfigGroups, key: str):
     return config[group.value][key]
-
-
-def get_configuration_int(group: ConfigGroups, key: str):
-    return int(config[group.value][key])
-
-
-def get_configuration_float(group: ConfigGroups, key: str):
-    return float(config[group.value][key])
