@@ -36,6 +36,9 @@ printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 case "$*" in
     "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
     *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
+    *"first_account.py has-accounts"*)
+        if [ -e "$FAKE_ACCOUNTS" ]; then echo accounts; else echo none; fi ;;
+    *"first_account.py add"*) cat > "$FAKE_ACCOUNTS"; env > "$FAKE_ACCOUNTS.env" ;;
 esac
 exit 0
 """
@@ -65,6 +68,8 @@ def _env(repo, compose_version=None, extra_env=None):
         "PATH": f"{repo.parent / 'bin'}:/usr/bin:/bin",
         "HOME": str(repo.parent),
         "FAKE_DOCKER_LOG": str(repo.parent / "docker.log"),
+        # What the backend container's first_account.py add read.
+        "FAKE_ACCOUNTS": str(repo.parent / "accounts.stdin"),
     }
     if compose_version:
         env["FAKE_COMPOSE_VERSION"] = compose_version
@@ -85,13 +90,14 @@ def run(repo, *args, compose_version=None, extra_env=None):
     )
 
 
-def run_tty(repo, args, answers):
+def run_tty(repo, args, answers, extra_env=None):
     """Run setup.sh in a pseudo-terminal, answering each prompt in turn
     (prompt suffix, reply); returns what the terminal showed."""
+    env = _env(repo, extra_env=extra_env)
     pid, fd = pty.fork()
     if pid == 0:  # pragma: no cover - the child
         os.chdir(repo.parent)
-        os.execve("/bin/sh", ["sh", str(repo / "setup.sh"), *args], _env(repo))
+        os.execve("/bin/sh", ["sh", str(repo / "setup.sh"), *args], env)
     shown = b""
     pending = list(answers)
     deadline = time.monotonic() + 60
@@ -391,6 +397,7 @@ def test_a_sign_in_change_with_data_asks_first(checkout):
     # Same sign-in, other services: no question.
     assert run(checkout, "--no-frontend").returncode == 0
 
+    (checkout.parent / "accounts.stdin").write_text("an account\n")
     output = run_tty(checkout, ["--accounts"], [("Type switch to go on: ", "switch")])
     assert env_of(checkout)["USE_KEYCLOAK"] == "false", output
 
@@ -440,16 +447,77 @@ def test_secrets_never_reach_a_command_line(checkout):
     assert run(checkout, "--accounts").returncode == 0
     env = env_of(checkout)
     calls = "\n".join(docker_calls(checkout))
-    assert "exec -T keycloak" in calls
+    assert "exec -T keycloak" in calls and "exec -T sindit" in calls
     for name in SECRETS:
         assert env[name] not in calls, name
 
 
-def test_accounts_file_option_says_how_to_add_an_account(checkout):
+ACCOUNT_PASSWORD = "a test password"
+
+
+def test_accounts_file_option_creates_the_first_account(checkout):
+    output = run_tty(
+        checkout,
+        ["--accounts"],
+        [
+            ("Username: ", "alice"),
+            ("(not shown): ", "x" * 73),
+            ("(not shown): ", ACCOUNT_PASSWORD),
+            ("again: ", "another"),
+            ("(not shown): ", ACCOUNT_PASSWORD),
+            ("again: ", ACCOUNT_PASSWORD),
+        ],
+        # Exported by the calling shell: still never passed on.
+        extra_env={"PASSWORD": "exported", "REPLY": "exported"},
+    )
+    assert "Longer than 72 bytes" in output and "differ" in output
+    assert "Added the account alice" in output
+    assert ACCOUNT_PASSWORD not in output
+    assert ACCOUNT_PASSWORD not in (checkout.parent / "accounts.stdin.env").read_text()
+    # Username and password on the container's standard input only.
+    stdin = (checkout.parent / "accounts.stdin").read_text()
+    assert stdin == f"alice\n{ACCOUNT_PASSWORD}\n"
+    calls = docker_calls(checkout)
+    assert not any(ACCOUNT_PASSWORD in c for c in calls)
+    add = next(i for i, c in enumerate(calls) if "first_account.py add" in c)
+    assert "compose restart sindit" in calls[add + 1 :]
+    assert calls[-1].startswith("compose up -d --wait")
+    assert ACCOUNT_PASSWORD not in (checkout / ".env").read_text()
+
+    # Again: an account exists, nothing asked or added.
+    (checkout.parent / "docker.log").unlink()
     result = run(checkout, "--accounts")
     assert result.returncode == 0, result.stderr
+    assert "has accounts already" in result.stdout
+    calls = docker_calls(checkout)
+    assert not any("first_account.py add" in c or "restart" in c for c in calls)
+
+
+def test_accounts_file_without_a_terminal_creates_no_account(checkout):
+    result = run(checkout, "--accounts")
+    assert result.returncode == 0, result.stderr
+    assert "No account created (no terminal)" in result.stdout
     assert "README, Add a user" in result.stdout
-    assert not any("exec" in c for c in docker_calls(checkout))
+    assert not any("first_account.py add" in c for c in docker_calls(checkout))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "exit 1",  # docker itself failed (e.g. the container stopped)
+        "exit 2",  # the helper could not read the file
+        "echo other",
+    ],
+)
+def test_an_unreadable_accounts_file_stops_setup(checkout, answer):
+    fake = checkout.parent / "bin" / "docker"
+    # The first matching pattern wins.
+    probe = f'case "$*" in\n    *"first_account.py has-accounts"*) {answer} ;;'
+    fake.write_text(FAKE_DOCKER.replace('case "$*" in', probe))
+    result = run(checkout, "--accounts")
+    assert result.returncode == 1
+    assert "could not read the accounts file" in result.stderr
+    assert not any("first_account.py add" in c for c in docker_calls(checkout))
 
 
 def test_help_lists_options_and_commands(checkout):
