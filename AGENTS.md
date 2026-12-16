@@ -248,7 +248,6 @@ uv run --extra test coverage report
 ### Test Markers
 - `slow` - Long-running tests
 - `gitlab_exempt` - Tests that don't work in CI
-- `ble` - Tests requiring Bluetooth devices
 
 ### Code Style
 - Formatter: Black (line length 88)
@@ -310,7 +309,7 @@ Routes and dependencies that call GraphDB, Keycloak, EDC, a model endpoint or th
 ## SPARQL Queries
 Query templates in `knowledge_graph/queries/`:
 - `load_node.sparql`, `load_nodes.sparql`
-- `delete_node.sparql`, `delete_nodes.sparql`, `delete_node_values.sparql` (all values of the given predicates, at write time, class-guarded)
+- `delete_node.sparql`, `delete_node_values.sparql` (all values of the given predicates, at write time, class-guarded)
 - `update_if_matches.sparql`, `change_node_values.sparql` (targeted value writes of one node, class-guarded)
 - `insert_data.sparql`, `insert_delete.sparql`
 - `get_uris_by_class_uri.sparql`, `get_uris_by_class_uri_after.sparql` (a page after the last URI read: the refresh and startup loading of connections and properties), `node_has_triples.sparql` (create-only check)

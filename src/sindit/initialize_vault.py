@@ -93,19 +93,3 @@ def resolve_user_secret(username: str | None, path: str | None) -> str | None:
             f"Secret path {str(path)!r} is empty in the user's vault"
         )
     return value
-
-
-def get_username_from_graph_uri(graph_uri: str | None) -> str | None:
-    """Extract the username from a workspace graph URI.
-
-    Workspace URIs have the form ``http://sindit.sintef.no/2.0#<username>/<workspace>``.
-    Returns ``None`` if the URI cannot be parsed.
-    """
-    if not graph_uri:
-        return None
-    try:
-        fragment = str(graph_uri).split("#", 1)[1]  # "<username>/<workspace>"
-        username = fragment.split("/")[0]
-        return username or None
-    except (IndexError, Exception):
-        return None
