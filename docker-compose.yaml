@@ -153,6 +153,11 @@ services:
     environment:
       PUBLIC_SINDIT_BACKEND_API: http://sindit:9017
       PUBLIC_SINDIT_BACKEND_API_BASE_URI: http://
+      # The backend's URL as an EDC connector or a browser reaches it: the
+      # default of the dataspace form's "SINDIT API Base URL" and the About
+      # page's backend link. Empty: the frontend uses PUBLIC_SINDIT_BACKEND_API
+      # (http://sindit:9017, which only this network reaches).
+      PUBLIC_SINDIT_BACKEND_PUBLIC_URL: ${SINDIT_API_PUBLIC_URL:-}
       # Shows the link to Keycloak's account console (password, profile).
       PUBLIC_USE_KEYCLOAK: ${USE_KEYCLOAK:-true}
       PUBLIC_KEYCLOAK_ACCOUNT_URL: ${KC_HOSTNAME:-http://localhost:${KC_HTTP_HOST_PORT:-8081}}/realms/sindit/account

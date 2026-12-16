@@ -73,6 +73,26 @@ check d4-backend-only "graphdb keycloak sindit"
 env_file d5-services-only $secrets COMPOSE_PROFILES=keycloak
 check d5-services-only "graphdb keycloak"
 
+# The frontend's public backend URL (the dataspace form's default): empty
+# unless SINDIT_API_PUBLIC_URL is set, then that value.
+# public_url <option> <expected value as rendered>
+public_url() {
+    if ! rendered=$(compose "$work/$1" config frontend); then
+        echo "FAIL $1: docker compose config failed" >&2
+        failed=1
+    elif printf '%s\n' "$rendered" | sed 's/^ *//' |
+        grep -qxF "PUBLIC_SINDIT_BACKEND_PUBLIC_URL: $2"; then
+        echo "ok   $1: PUBLIC_SINDIT_BACKEND_PUBLIC_URL: $2"
+    else
+        echo "FAIL $1: PUBLIC_SINDIT_BACKEND_PUBLIC_URL is not $2" >&2
+        failed=1
+    fi
+}
+public_url d1-keycloak '""'
+# shellcheck disable=SC2086
+env_file d1-public-url $secrets SINDIT_API_PUBLIC_URL=https://sindit-api.example.org
+public_url d1-public-url https://sindit-api.example.org
+
 # Without any one of the Keycloak secrets, the others set: Compose must refuse
 # to start, naming it.
 for missing in KC_DB_PASSWORD KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD \
