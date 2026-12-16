@@ -431,6 +431,66 @@ def test_a_failed_stop_is_reported(checkout):
     assert not any(c.startswith("compose up") for c in docker_calls(checkout))
 
 
+def test_a_failed_build_ends_with_what_to_do(checkout):
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace("exit 0", 'case "$*" in "compose build") exit 1 ;; esac')
+    )
+    result = run(checkout)
+    assert result.returncode == 1
+    last = result.stderr.strip().splitlines()[-1]
+    assert "did not build" in last and "./setup.sh again" in last
+    assert ".env is kept" in last
+    assert (checkout / ".env").exists()
+    assert not any(c.startswith("compose up") for c in docker_calls(checkout))
+
+
+def test_status_when_stopped_says_so(checkout):
+    assert run(checkout).returncode == 0
+    result = run(checkout, "status")
+    assert result.returncode == 0
+    assert result.stdout.strip() == "SINDIT is stopped: ./setup.sh start starts it."
+    assert "compose ps" not in docker_calls(checkout)
+
+
+def test_status_when_running_shows_the_services_and_urls(checkout):
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace(
+            'case "$*" in', 'case "$*" in\n    "compose ps --quiet") echo c0ffee ;;'
+        )
+    )
+    assert run(checkout).returncode == 0
+    result = run(checkout, "status")
+    assert result.returncode == 0
+    assert "stopped" not in result.stdout
+    assert "Open SINDIT:" in result.stdout
+    assert "compose ps" in docker_calls(checkout)
+
+
+def test_status_reports_a_failing_docker(checkout):
+    assert run(checkout).returncode == 0
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace("exit 0", 'case "$*" in "compose ps"*) exit 1 ;; esac')
+    )
+    result = run(checkout, "status")
+    assert result.returncode == 1
+    assert "docker compose ps failed" in result.stderr
+    assert "stopped" not in result.stdout
+
+
+def test_reset_ends_with_how_to_set_up_again(checkout):
+    assert run(checkout).returncode == 0
+    output = run_tty(checkout, ["reset"], [("Type delete to go on: ", "delete")])
+    assert (
+        output.strip()
+        .splitlines()[-1]
+        .startswith("Deleted. ./setup.sh sets SINDIT up again")
+    )
+    assert any("down --volumes" in c for c in docker_calls(checkout))
+
+
 def test_one_setup_at_a_time(checkout):
     (checkout / ".setup.lock").mkdir()
     result = run(checkout)

@@ -160,14 +160,68 @@ def test_upload_mode_url_is_not_a_verified_upload(monkeypatch):
     assert _run(module, monkeypatch, api, ARGS) == 1
 
 
-def test_seed_without_mqtt_host_sends_nothing(monkeypatch):
+class FakeSeedAPI:
+    """The seeder's Api: records each call; a node read answers connected."""
+
+    def __init__(self):
+        self.calls = []
+
+    def post(self, path, body=None, **params):
+        self.calls.append(("POST", path))
+
+    def get(self, path, **params):
+        self.calls.append(("GET", path))
+        return {"isConnected": "true"}
+
+    def delete(self, path, **params):
+        self.calls.append(("DELETE", path))
+
+
+PREFIX = "http://example.org/ws/"
+
+
+def test_seed_options_all_have_help(monkeypatch):
     module = _load("seed_nordic_test_lab", monkeypatch)
-    monkeypatch.delenv("SINDIT_MQTT_HOST", raising=False)
+    actions = module.parser()._actions
+    assert len(actions) > 5
+    for action in actions:
+        assert action.help, action.option_strings
+
+
+def test_seed_has_no_password_option(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
     monkeypatch.setattr(
         module.urllib.request,
         "urlopen",
         lambda *a, **k: pytest.fail("a request was sent"),
     )
-    monkeypatch.setattr("sys.argv", ["seed", "--username", "tester"])
+    argv = ["seed", "--username", "u", "--mqtt-host", "h", "--password", "p"]
+    monkeypatch.setattr("sys.argv", argv)
     with pytest.raises(SystemExit):
         module.main()
+    assert "unrecognized arguments: --password" in capsys.readouterr().err
+
+
+def test_seed_without_mqtt_host_leaves_out_mqtt(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    monkeypatch.delenv("SINDIT_MQTT_HOST", raising=False)
+    args = module.parser().parse_args(["--username", "tester"])
+    api = FakeSeedAPI()
+    module.seed(api, PREFIX, args)
+    paths = [path for _, path in api.calls]
+    assert "/kg/connection" not in paths
+    assert "/kg/streaming_property" not in paths
+    assert paths.count("/kg/asset") == 3
+    assert "no --mqtt-host" in capsys.readouterr().out
+
+
+def test_seed_says_it_waits_for_the_broker(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    args = module.parser().parse_args(["--username", "t", "--mqtt-host", "broker"])
+    api = FakeSeedAPI()
+    module.seed(api, PREFIX, args)
+    out = capsys.readouterr().out
+    waiting = out.index("waiting up to 60 s")
+    assert waiting < out.index("connected=True")
+    assert ("POST", "/kg/connection") in api.calls
+    assert [c for c in api.calls if c[1] == "/kg/streaming_property"]
