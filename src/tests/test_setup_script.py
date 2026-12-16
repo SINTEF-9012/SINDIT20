@@ -109,10 +109,17 @@ def run_tty(repo, args, answers):
         if pending and shown.decode(errors="replace").endswith(pending[0][0]):
             os.write(fd, pending.pop(0)[1].encode() + b"\n")
     # A prompt nobody answers fails the test instead of hanging it.
-    if os.waitpid(pid, os.WNOHANG) == (0, 0):
+    # (Its terminal closes as it exits: a moment for it to finish.)
+    end = time.monotonic() + 5
+    while (timed_out := os.waitpid(pid, os.WNOHANG) == (0, 0)) and (
+        time.monotonic() < end
+    ):
+        time.sleep(0.05)
+    if timed_out:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     os.close(fd)
+    assert not timed_out, "setup.sh did not end: " + shown.decode(errors="replace")
     return shown.decode(errors="replace")
 
 
