@@ -201,7 +201,7 @@ python3 examples/seed_nordic_test_lab.py --api http://localhost:9017 \
 For any of the options above.
 
 ### Secrets: file vault or HashiCorp Vault
-The secrets of connections, dataspaces and AI deployments (passwords, tokens, API keys) are stored per user in a vault, through the API's `/vault` routes (see [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments)). By default it is a file vault: `FSVAULT_PATH` (in `./data_sindit` with Docker Compose), see [Vault and workspace files](operations.md#vault-and-workspace-files). For HashiCorp Vault (a KV version 2 mount), set `USE_HASHICORP_VAULT=True`, `HASHICORP_URL` and `HASHICORP_TOKEN` (in `.env` for Docker Compose, in the shell for a run outside Docker); how users' paths map to it and what its token needs: [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments).
+The secrets of connections, dataspaces and AI deployments (passwords, tokens, API keys) are stored per user in a vault, through the API's `/vault` routes (see [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments)). By default it is a file vault: `FSVAULT_PATH` (in `./data_sindit` with Docker Compose), see [Vault and workspace files](operations.md#vault-and-workspace-files). For HashiCorp Vault (a KV version 2 mount), start the backend with `USE_HASHICORP_VAULT=True`, `HASHICORP_URL` and `HASHICORP_TOKEN` set in the shell (L1, L2, D5's backend); how users' paths map to it and what its token needs: [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments). The Docker Compose setup (D1 to D4) uses the file vault: its backend container reads these three settings from `docker_environment_backend.env`, and Compose passes none of them from `.env`, so setting them in `.env` changes nothing.
 
 ### Dataspace (EDC)
 An EDC connector (run elsewhere; SINDIT does not include one) calls the backend's API (`GET /dataspace/node`) at the URL a dataspace names as its *SINDIT API Base URL*. In Compose, the frontend reaches the backend at `http://sindit:9017`, which no EDC outside the Compose network reaches, and the API's host port is on `127.0.0.1` only. For a dataspace, put an HTTPS reverse proxy in front of the API (as for the frontend in [Running on a server](#running-on-a-server); set `TRUSTED_PROXIES`, see [Browser origins and reverse proxies](configuration.md#browser-origins-and-reverse-proxies)) and set its public URL in `.env` as `SINDIT_API_PUBLIC_URL` (for example `SINDIT_API_PUBLIC_URL=https://sindit-api.example.org`), then `docker compose up -d` (or `./setup.sh`). The frontend then offers it as the dataspace form's default *SINDIT API Base URL* and links it on its About page (frontend 35be961 or later); empty or unset, the form offers `http://sindit:9017` as before. `setup.sh` does not ask for it. The EDC's management endpoint must be a destination the backend may reach ([Services on private networks](#services-on-private-networks)). How offers are published and withdrawn: [Dataspace offers (EDC)](api.md#dataspace-offers-edc).
@@ -222,11 +222,19 @@ With Docker: `git pull` in both checkouts, then `./setup.sh` (it rebuilds the im
 ### Backup and reset
 What holds data:
 
-| Data | Docker Compose | Without Docker |
+| Data | Docker Compose | Without Docker (and D5's backend) |
 |---|---|---|
 | The knowledge graph (GraphDB's repository) | `./GraphDB/home/data` | `GraphDB/home` |
 | Accounts, workspaces, the file vaults, refresh tokens | `./data_sindit` | `src/sindit/environment_and_configuration` (`user.json`, `workspace.json`, `vault*.properties`, `refresh_tokens.json`) |
 | Keycloak's realm and users | volume `keycloak_postgres` (named after the Compose project, e.g. `sindit_keycloak_postgres`) | your Keycloak |
 | Settings and secrets | `.env` | your shell |
 
-Back up while the services are stopped (`./setup.sh stop`; the Docker folders belong to root: use `sudo`), for example `sudo tar -czf sindit-backup.tar.gz .env data_sindit GraphDB/home/data`, and Keycloak's volume with a throwaway container: `docker run --rm -v sindit_keycloak_postgres:/v:ro -v "$PWD":/backup alpine tar -czf /backup/keycloak-backup.tar.gz -C /v .`. `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).
+Back up while everything is stopped: `./setup.sh stop`, and for D5 and the runs without Docker also the backend (Ctrl+C). The backups hold secrets and password hashes: keep them in a folder only you can open, outside the checkout. From the `sindit` folder (the Docker folders belong to root: `sudo`):
+```bash
+mkdir -m 700 ../sindit-backup
+sudo tar -czf ../sindit-backup/sindit.tar.gz .env data_sindit GraphDB/home/data
+# Keycloak in Docker: its database volume, through its stopped container
+docker run --rm --volumes-from "$(docker compose ps -a -q keycloak)" -v "$(cd ../sindit-backup && pwd)":/backup \
+    alpine tar -czf /backup/keycloak.tar.gz -C /var/lib/postgresql/data .
+```
+The second command fails when this project has no Keycloak container. For D5's backend and the runs without Docker, also `src/sindit/environment_and_configuration` (its `user.json`, `workspace.json`, vault files and `refresh_tokens.json`) and `GraphDB/home` (L1, L2). `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).

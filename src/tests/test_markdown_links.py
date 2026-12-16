@@ -84,7 +84,8 @@ def slug(heading):
 def anchors(path):
     text = Path(path).read_text(encoding="utf-8")
     seen = {}
-    ids = set(EXPLICIT_ID.findall(text))
+    # Ids of anchors in the rendered prose only, not in code examples.
+    ids = set(EXPLICIT_ID.findall("\n".join(_prose_lines(text))))
     for line in _prose_lines(text, keep_code=True):
         match = HEADING.match(line)
         if not match:
@@ -136,16 +137,18 @@ def test_the_checker_finds_a_broken_anchor_and_file(tmp_path, monkeypatch):
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs" / "a.md").write_text(
         '# Using the API\n\n## Dataspace offers (EDC)\n\n<a id="client-secret"></a>\n'
-        "```\n## Not a heading\n```\n"
+        '```\n## Not a heading\n<a id="in-code"></a>\n```\n'
     )
     (tmp_path / "README.md").write_text(
         "[ok](docs/a.md#dataspace-offers-edc) [ok](docs/a.md#client-secret) "
         "[ok](https://example.org/x.md#y) [ok](#top)\n# Top\n"
         "[bad](docs/a.md#not-a-heading) [bad](docs/missing.md) `[code](nowhere.md)`\n"
+        "[bad](docs/a.md#in-code)\n"
     )
     assert broken_links("README.md") == [
         "docs/a.md#not-a-heading (no such anchor)",
         "docs/missing.md (no such file)",
+        "docs/a.md#in-code (no such anchor)",
     ]
 
 
