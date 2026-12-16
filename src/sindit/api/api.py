@@ -1,11 +1,10 @@
+import tomllib
 from pathlib import Path
 
 import fastapi
-import tomli
 
 from sindit.api.errors import install_error_handlers
 from sindit.api.network_access import install_from_environment
-
 from sindit.util.environment_and_configuration import (
     ConfigGroups,
     get_configuration,
@@ -74,7 +73,7 @@ def get_version_from_pyproject():
 
         if pyproject_path.exists():
             with open(pyproject_path, "rb") as f:
-                pyproject_data = tomli.load(f)
+                pyproject_data = tomllib.load(f)
                 return pyproject_data.get("project", {}).get("version", "unknown")
     except Exception as e:
         print(f"Failed to read version from pyproject.toml: {e}")
