@@ -36,8 +36,9 @@ printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 case "$*" in
     "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
     *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
-    *"first_account.py has-accounts"*) [ -e "$FAKE_ACCOUNTS" ] || exit 1 ;;
-    *"first_account.py add"*) cat > "$FAKE_ACCOUNTS" ;;
+    *"first_account.py has-accounts"*)
+        if [ -e "$FAKE_ACCOUNTS" ]; then echo accounts; else echo none; fi ;;
+    *"first_account.py add"*) cat > "$FAKE_ACCOUNTS"; env > "$FAKE_ACCOUNTS.env" ;;
 esac
 exit 0
 """
@@ -89,13 +90,14 @@ def run(repo, *args, compose_version=None, extra_env=None):
     )
 
 
-def run_tty(repo, args, answers):
+def run_tty(repo, args, answers, extra_env=None):
     """Run setup.sh in a pseudo-terminal, answering each prompt in turn
     (prompt suffix, reply); returns what the terminal showed."""
+    env = _env(repo, extra_env=extra_env)
     pid, fd = pty.fork()
     if pid == 0:  # pragma: no cover - the child
         os.chdir(repo.parent)
-        os.execve("/bin/sh", ["sh", str(repo / "setup.sh"), *args], _env(repo))
+        os.execve("/bin/sh", ["sh", str(repo / "setup.sh"), *args], env)
     shown = b""
     pending = list(answers)
     deadline = time.monotonic() + 60
@@ -465,9 +467,13 @@ def test_accounts_file_option_creates_the_first_account(checkout):
             ("(not shown): ", ACCOUNT_PASSWORD),
             ("again: ", ACCOUNT_PASSWORD),
         ],
+        # Exported by the calling shell: still never passed on.
+        extra_env={"PASSWORD": "exported", "REPLY": "exported"},
     )
     assert "Longer than 72 bytes" in output and "differ" in output
     assert "Added the account alice" in output
+    assert ACCOUNT_PASSWORD not in output
+    assert ACCOUNT_PASSWORD not in (checkout.parent / "accounts.stdin.env").read_text()
     # Username and password on the container's standard input only.
     stdin = (checkout.parent / "accounts.stdin").read_text()
     assert stdin == f"alice\n{ACCOUNT_PASSWORD}\n"
@@ -495,9 +501,19 @@ def test_accounts_file_without_a_terminal_creates_no_account(checkout):
     assert not any("first_account.py add" in c for c in docker_calls(checkout))
 
 
-def test_an_unreadable_accounts_file_stops_setup(checkout):
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "exit 1",  # docker itself failed (e.g. the container stopped)
+        "exit 2",  # the helper could not read the file
+        "echo other",
+    ],
+)
+def test_an_unreadable_accounts_file_stops_setup(checkout, answer):
     fake = checkout.parent / "bin" / "docker"
-    fake.write_text(FAKE_DOCKER.replace("|| exit 1 ;;", "|| exit 2 ;;"))
+    # The first matching pattern wins.
+    probe = f'case "$*" in\n    *"first_account.py has-accounts"*) {answer} ;;'
+    fake.write_text(FAKE_DOCKER.replace('case "$*" in', probe))
     result = run(checkout, "--accounts")
     assert result.returncode == 1
     assert "could not read the accounts file" in result.stderr

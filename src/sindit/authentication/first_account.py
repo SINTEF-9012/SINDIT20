@@ -7,11 +7,12 @@ never in a command line, a file or a log:
     python /app/sindit/authentication/first_account.py has-accounts
     python /app/sindit/authentication/first_account.py add < username, password
 
-The account file is ``USER_PATH``. ``has-accounts`` exits 0 when the file holds
-an account, 1 when it does not. ``add`` adds the account only to a file without
-accounts (exit 0), else changes nothing (exit 3); an invalid username or
-password exits 1. A file that cannot be read or written, or a usage error,
-exits 2. The backend reads the file when it starts: restart it afterwards.
+The account file is ``USER_PATH``. ``has-accounts`` prints ``accounts`` when the
+file holds an account, ``none`` when it does not (exit 0 for both). ``add``
+adds the account only to a file without accounts (exit 0), else changes nothing
+(exit 3); an invalid username or password exits 1. A file that cannot be read
+or written, or a usage error, exits 2. The backend reads the file when it
+starts: restart it afterwards.
 """
 
 import json
@@ -19,6 +20,7 @@ import os
 import sys
 
 from sindit.authentication.password_hash import MAX_PASSWORD_BYTES, pwd_context
+from sindit.common.vault.vault import InvalidSecretPath, check_vault_owner
 from sindit.util.private_file import read_private_file, write_private_file
 
 INVALID = 1
@@ -51,6 +53,14 @@ def check(username: str, password: str) -> None:
         raise InvalidAccount("The username is empty or has spaces around it.")
     if any(ord(c) < 32 or ord(c) == 127 for c in username + password):
         raise InvalidAccount("The username or password has a control character.")
+    try:
+        check_vault_owner(username)
+    except InvalidSecretPath:
+        # Its vault could not be named: no secrets, no connections needing one.
+        raise InvalidAccount(
+            "The username cannot name the account's vault: no '/' or '\\' "
+            "(also percent-encoded), not '.' or '..'."
+        ) from None
     if not password:
         raise InvalidAccount("No password given.")
     if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
@@ -87,7 +97,8 @@ def main(argv: list[str], stdin=sys.stdin) -> int:
         return FAILED
     try:
         if argv[0] == "has-accounts":
-            return 0 if has_accounts(path) else 1
+            print("accounts" if has_accounts(path) else "none")
+            return 0
         username = stdin.readline().rstrip("\n")
         password = stdin.readline().rstrip("\n")
         if not add_first_account(path, username, password):

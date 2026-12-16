@@ -8,6 +8,8 @@
 # container's standard input.
 set -eu
 umask 077
+# Typed secrets go into these: never exported, even if the calling shell did.
+unset PASSWORD REPLY new_secret
 
 cd "$(dirname -- "$0")"
 REPO=$(pwd)
@@ -552,14 +554,15 @@ create_keycloak_user() {
 }
 
 create_account() {
-    rc=0
-    docker compose exec -T sindit python /app/sindit/authentication/first_account.py has-accounts || rc=$?
-    case $rc in
-        0)
-            say "The accounts file has accounts already: none created."
+    # Any failure, of the helper or of docker itself, stops: never "no account".
+    state=$(docker compose exec -T sindit python /app/sindit/authentication/first_account.py has-accounts) ||
+        state=
+    case $state in
+        accounts)
+            say "The accounts file has accounts already: none created (after adding one by hand: docker compose restart sindit)."
             return 0
             ;;
-        1) ;;
+        none) ;;
         *) die "could not read the accounts file (./data_sindit/user.json)." ;;
     esac
     if ! interactive; then
@@ -576,7 +579,8 @@ create_account() {
         die "the account was not added (see above)."
     PASSWORD=
     say "Added the account $username; restarting the backend to read it..."
-    docker compose restart sindit >/dev/null
+    docker compose restart sindit >/dev/null ||
+        die "the backend did not restart: run docker compose restart sindit, it reads the account then."
     docker compose up -d --wait --wait-timeout "$WAIT_TIMEOUT" ||
         die "the backend did not become healthy again: see docker compose logs sindit."
 }
