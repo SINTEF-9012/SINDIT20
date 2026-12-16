@@ -7,6 +7,7 @@ from sindit.common.vault.vault import (
     HashiCorpVaultService,
     Vault,
     VaultService,
+    wait_until_unsealed,
 )
 from sindit.common.vault.token_renewal import VaultTokenRenewer
 from sindit.util.environment_and_configuration import (
@@ -37,6 +38,14 @@ else:
     # One token for both clients: renewing it through one renews it for both.
     # The app starts the renewal at startup and stops it at shutdown (B9.8a).
     token_renewer: VaultTokenRenewer | None = VaultTokenRenewer(secret_vault.client)
+
+
+def wait_for_vault_at_startup() -> None:
+    """With HashiCorp Vault, wait until it is unsealed before the API starts
+    (run_sindit.py; exit status 1 if it stays sealed or unreachable). The
+    file vault needs no wait (B9.8b)."""
+    if use_hashicorp_vault:
+        wait_until_unsealed(secret_vault.client)
 
 
 class VaultOwnerRequired(ValueError):

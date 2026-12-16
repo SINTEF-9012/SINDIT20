@@ -7,6 +7,7 @@ setup.sh and .env.example, with no terminal: what needs Docker or a person
 request says how). Secret values are never printed by a failing check.
 """
 
+import json
 import os
 import pty
 import re
@@ -45,7 +46,12 @@ case "$*" in
     *"vault-admin state"*)
         cat >/dev/null; cat "$FAKE_VAULT" 2>/dev/null || echo uninitialized ;;
     *"vault-admin init"*)
-        cat >/dev/null; echo sealed > "$FAKE_VAULT"
+        cat >/dev/null
+        case ${FAKE_VAULT_INIT:-} in
+            fails) exit 2 ;;
+            lost) echo sealed > "$FAKE_VAULT"; exit 2 ;;
+        esac
+        echo sealed > "$FAKE_VAULT"
         printf '%s\\n' "$FAKE_UNSEAL_KEY" "$FAKE_ROOT_TOKEN" ;;
     *"vault-admin unseal"*)
         cat >> "$FAKE_VAULT.stdin"; echo unsealed > "$FAKE_VAULT" ;;
@@ -57,6 +63,10 @@ case "$*" in
             hvs.backend-*) echo "$current" ;;
             *) echo "hvs.backend-$(od -An -tx1 -N4 /dev/urandom | tr -d ' ')" ;;
         esac ;;
+    # Vault's volume exists while the fake Vault has a state.
+    *"config --format json"*) printf '{\\n  "name": "sindit",\\n  "x": 1\\n}\\n' ;;
+    "volume ls -q"*) [ ! -e "$FAKE_VAULT" ] || echo sindit_vault_data ;;
+    *" down --volumes"*) rm -f "$FAKE_VAULT" ;;
     *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
     *"first_account.py has-accounts"*)
         if [ -e "$FAKE_ACCOUNTS" ]; then echo accounts; else echo none; fi ;;
@@ -526,6 +536,18 @@ def test_status_reports_a_failing_docker(checkout):
     assert "stopped" not in result.stdout
 
 
+def test_reset_keeps_a_key_file_of_another_projects_vault(checkout):
+    """A key file whose Vault volume this project does not have (a renamed
+    folder): its Vault's data may still exist elsewhere."""
+    assert run(checkout).returncode == 0
+    keys = (checkout / ".vault-unseal-key").read_text()
+    (checkout.parent / "vault.state").unlink()  # no volume of this project
+    output = run_tty(checkout, ["reset"], [("Type delete to go on: ", "delete")])
+    assert "Kept .vault-unseal-key" in output
+    assert (checkout / ".vault-unseal-key").read_text() == keys
+    assert env_of(checkout)["HASHICORP_TOKEN"].startswith("hvs.backend-")
+
+
 def test_reset_ends_with_how_to_set_up_again(checkout):
     assert run(checkout).returncode == 0
     output = run_tty(checkout, ["reset"], [("Type delete to go on: ", "delete")])
@@ -843,3 +865,213 @@ def test_shellcheck_is_clean():
         ["shellcheck", str(SETUP)], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stdout
+
+
+def test_the_key_file_is_a_private_regular_file(checkout, tmp_path):
+    assert run(checkout).returncode == 0
+    keys = checkout / ".vault-unseal-key"
+    # Restored with a wider mode: made owner-only before it is used.
+    keys.chmod(0o644)
+    assert run(checkout, "start").returncode == 0
+    assert stat.S_IMODE(keys.stat().st_mode) == 0o600
+    # A link (also one to nowhere) is refused.
+    elsewhere = tmp_path / "elsewhere-key"
+    elsewhere.write_text(keys.read_text())
+    keys.unlink()
+    keys.symlink_to(elsewhere)
+    result = run(checkout, "start")
+    assert result.returncode == 1
+    assert "is a link or not a file" in result.stderr
+    keys.unlink()
+    keys.symlink_to(tmp_path / "nowhere")
+    (checkout.parent / "vault.state").unlink()
+    result = run(checkout, "start")
+    assert result.returncode == 1
+    assert "is a link or not a file" in result.stderr
+    assert not (tmp_path / "nowhere").exists()
+
+
+def test_a_failed_vault_set_up_says_what_to_undo(checkout):
+    # Vault refused: nothing to undo, run again.
+    result = run(checkout, extra_env={"FAKE_VAULT_INIT": "fails"})
+    assert result.returncode == 1
+    assert "run ./setup.sh again" in result.stderr
+    assert not (checkout / ".vault-unseal-key").exists()
+    assert "reset" not in result.stderr
+    # Vault set up, but its key lost on the way: only Vault's data to delete.
+    result = run(checkout, extra_env={"FAKE_VAULT_INIT": "lost"})
+    assert result.returncode == 1
+    assert "docker volume rm sindit_vault_data" in result.stderr
+    assert "reset" not in result.stderr
+    # Now set up: a key file is never written over.
+    (checkout / ".vault-unseal-key").unlink()
+    (checkout.parent / "vault.state").unlink()
+    assert run(checkout).returncode == 0
+
+
+# ---- The Vault admin script itself, with a fake vault CLI (B9.8b) ----------
+
+FAKE_VAULT_CLI = r'''#!/usr/bin/env python3
+"""A fake vault CLI: its state (tokens, mounts, policies) in $FAKE_VAULT_DB."""
+import json, os, sys
+
+db_path = os.environ["FAKE_VAULT_DB"]
+db = json.load(open(db_path))
+args = sys.argv[1:]
+token = db["tokens"].get(os.environ.get("VAULT_TOKEN", ""))
+
+
+def save():
+    json.dump(db, open(db_path, "w"))
+
+
+def field(name):
+    for arg in args:
+        if arg.startswith("-field="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+if args[:2] == ["token", "lookup"]:
+    sys.exit(0 if token else 2)
+if args[:1] == ["read"] and args[-1] == "auth/token/lookup-self":
+    if not token:
+        sys.exit(2)
+    value = token[field(args[1])]
+    print(f"[{' '.join(value)}]" if isinstance(value, list) else str(value).lower())
+    sys.exit(0)
+if args[:1] == ["read"] and args[-1] == "sys/mounts/secret":
+    mount = db["mounts"].get("secret")
+    if not mount:
+        sys.exit(2)
+    print(mount[field(args[1])])
+    sys.exit(0)
+if args[:2] == ["secrets", "enable"]:
+    db["mounts"]["secret"] = {"type": "kv", "options": "map[version:2]"}
+    save()
+    sys.exit(0)
+if args[:2] == ["policy", "write"]:
+    db["policies"][args[2]] = sys.stdin.read()
+    save()
+    sys.exit(0)
+if args[:2] == ["token", "renew"]:
+    if not token or not token.get("renewable", True):
+        sys.exit(2)
+    token["renewals"] = token.get("renewals", 0) + 1
+    save()
+    sys.exit(0)
+if args[:2] == ["token", "create"]:
+    new = f"hvs.new-{len(db['tokens'])}"
+    db["tokens"][new] = {"policies": ["default", "sindit"], "orphan": True,
+        "explicit_max_ttl": 0, "period": 2592000, "created_with": args[2:]}
+    save()
+    sys.stdout.write(new)
+    sys.exit(0)
+if args[:1] == ["operator"] and args[1] == "init":
+    print(json.dumps({"unseal_keys_b64": ["a2V5PQ=="], "unseal_keys_hex": ["6b"],
+        "unseal_shares": 1, "root_token": "hvs.root-from-init"}, indent=2))
+    sys.exit(0)
+sys.exit(f"fake vault: unexpected {args}")
+'''
+
+ROOT = "hvs.the-root"
+SINDIT_TOKEN = {
+    "policies": ["default", "sindit"],
+    "orphan": True,
+    "explicit_max_ttl": 0,
+    "period": 2592000,
+}
+
+
+def admin_script():
+    """VAULT_ADMIN_SCRIPT as setup.sh has it."""
+    text = SETUP.read_text()
+    return re.search(r"\nVAULT_ADMIN_SCRIPT='\n(.*?)\n'\n", text, re.S).group(1)
+
+
+def run_admin(tmp_path, action, stdin, tokens=None, mounts=None):
+    bin_dir = tmp_path / "vault-bin"
+    bin_dir.mkdir(exist_ok=True)
+    cli = bin_dir / "vault"
+    cli.write_text(FAKE_VAULT_CLI)
+    cli.chmod(0o755)
+    db = tmp_path / "vault-db.json"
+    if not db.exists():
+        db.write_text(
+            json.dumps(
+                {
+                    "tokens": {ROOT: {"policies": ["root"]}, **(tokens or {})},
+                    "mounts": mounts if mounts is not None else {},
+                    "policies": {},
+                }
+            )
+        )
+    result = subprocess.run(
+        ["sh", "-c", admin_script(), "vault-admin", action, "720h"],
+        input=stdin,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "FAKE_VAULT_DB": str(db),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return result, json.loads(db.read_text())
+
+
+def test_admin_script_creates_the_mount_policy_and_token(tmp_path):
+    result, db = run_admin(tmp_path, "configure", f"{ROOT}\n\n")
+    assert result.returncode == 0, result.stderr
+    token = result.stdout.strip()
+    assert token.startswith("hvs.new-")
+    assert db["mounts"]["secret"]["options"] == "map[version:2]"
+    assert 'path "secret/data/*"' in db["policies"]["sindit"]
+    assert db["tokens"][token]["created_with"] == [
+        "-policy=sindit",
+        "-period=720h",
+        "-orphan",
+        "-field=token",
+    ]
+
+
+def test_admin_script_keeps_and_renews_a_valid_backend_token(tmp_path):
+    tokens = {"hvs.backend": dict(SINDIT_TOKEN)}
+    result, db = run_admin(tmp_path, "configure", f"{ROOT}\nhvs.backend\n", tokens)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "hvs.backend"
+    assert db["tokens"]["hvs.backend"]["renewals"] == 1
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        None,  # expired or revoked: unknown to Vault
+        {**SINDIT_TOKEN, "policies": ["default", "sindit", "admin"]},
+        {**SINDIT_TOKEN, "policies": ["root"]},
+        {**SINDIT_TOKEN, "orphan": False},
+        {**SINDIT_TOKEN, "period": 0},
+        {**SINDIT_TOKEN, "explicit_max_ttl": 86400},
+        {**SINDIT_TOKEN, "renewable": False},
+    ],
+)
+def test_admin_script_replaces_any_other_backend_token(tmp_path, token):
+    tokens = {"hvs.backend": token} if token else {}
+    result, db = run_admin(tmp_path, "configure", f"{ROOT}\nhvs.backend\n", tokens)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().startswith("hvs.new-")
+
+
+def test_admin_script_refuses_a_secret_mount_other_than_kv2(tmp_path):
+    mounts = {"secret": {"type": "kv", "options": "map[version:1]"}}
+    result, db = run_admin(tmp_path, "configure", f"{ROOT}\n\n", mounts=mounts)
+    assert result.returncode != 0
+    assert "not KV version 2" in result.stderr
+    assert db["mounts"] == mounts and db["policies"] == {}
+    assert result.stdout == ""
+
+
+def test_admin_script_reads_the_keys_from_vaults_init_answer(tmp_path):
+    result, _ = run_admin(tmp_path, "init", "\n")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "a2V5PQ==\nhvs.root-from-init\n"
