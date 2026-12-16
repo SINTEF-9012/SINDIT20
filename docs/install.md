@@ -229,18 +229,30 @@ What holds data:
 | Keycloak's realm and users | volume `keycloak_postgres` (named after the Compose project, e.g. `sindit_keycloak_postgres`) | your Keycloak |
 | Settings and secrets | `.env` | your shell |
 
-Back up while everything is stopped: `./setup.sh stop`, and for D5 and the runs without Docker also the backend (Ctrl+C). The backups hold secrets and password hashes: each goes into a new folder only you can open, outside the checkout, and nothing is archived if that folder cannot be created. From the `sindit` folder (the Docker folders belong to root: `sudo`):
+Back up while everything is stopped: `./setup.sh stop`, and for D5 and the runs without Docker also the backend (Ctrl+C). The backups hold secrets and password hashes: each goes into a new folder only you can open, outside the checkout, and nothing is archived if that folder cannot be created. From the `sindit` folder, the block of your option (the Docker folders belong to root: `sudo`).
+
+D1 to D4:
 ```bash
 backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
-# D1 to D4 (D5: src/sindit/environment_and_configuration instead of data_sindit)
 mkdir -m 700 "$backup" &&
 sudo tar -czf "$backup/sindit.tar.gz" .env data_sindit GraphDB/home/data &&
-# Keycloak in Docker: its database volume, through its stopped container
 docker run --rm --volumes-from "$(docker compose ps -a -q keycloak)" -v "$(cd "$backup" && pwd)":/backup \
     alpine tar -czf /backup/keycloak.tar.gz -C /var/lib/postgresql/data .
+```
 
-# L1, L2
+D5 (the backend's files are in the checkout):
+```bash
+backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
+mkdir -m 700 "$backup" &&
+sudo tar -czf "$backup/sindit.tar.gz" .env GraphDB/home/data src/sindit/environment_and_configuration &&
+docker run --rm --volumes-from "$(docker compose ps -a -q keycloak)" -v "$(cd "$backup" && pwd)":/backup \
+    alpine tar -czf /backup/keycloak.tar.gz -C /var/lib/postgresql/data .
+```
+
+L1, L2:
+```bash
+backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
 mkdir -m 700 "$backup" &&
 tar -czf "$backup/sindit.tar.gz" GraphDB/home src/sindit/environment_and_configuration
 ```
-The Keycloak command fails when this project has no Keycloak container (D2, D3). `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).
+The last command of the Docker blocks archives Keycloak's database volume through its stopped container; it fails when this project has no Keycloak container (D2, D3). `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).
