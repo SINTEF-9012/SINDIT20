@@ -331,7 +331,7 @@ Placeholders are filled with `fill_template()` from `knowledge_graph/sparql_valu
 CI and the Docker image install the versions in `uv.lock` (`uv sync --locked`, which fails when the lock does not match `pyproject.toml`; run `uv lock` after changing either). uv itself is pinned to one version in the `Dockerfile` and in `.locked-install` in `.gitlab-ci.yml` (decision 29); upgrade both together. Tag pipelines run `pytest` before the image builds (BE-67).
 
 Stages:
-1. `test` - pytest, coverage
+1. `test` - pytest, coverage, shellcheck (`setup.sh` and `scripts/*.sh`, image `koalaman/shellcheck-alpine` pinned; MRs and branches, not tags: no image contains the scripts; B9.7)
 2. `build` - Docker images (sindit, sindit-graphdb, sindit-keycloak), push to GitHub mirror
 
 ## Common Tasks

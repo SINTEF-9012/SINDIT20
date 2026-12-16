@@ -151,6 +151,16 @@ pytest:
     reports:
       junit: junit.xml
 
+# The shell scripts pass shellcheck (pytest skips its shellcheck test where the
+# tool is missing, as in the pytest job). Not in tag pipelines: no image the
+# build stage makes contains these scripts.
+shellcheck:
+  stage: test
+  extends: .base-rules
+  image: koalaman/shellcheck-alpine:v0.11.0
+  script:
+    - shellcheck setup.sh scripts/*.sh
+
 coverage:
   stage: test
   extends: [.base-rules, .locked-install]

@@ -227,3 +227,29 @@ def test_branch_and_merge_request_pipelines_still_run_the_tests():
         assert _runs(
             job, {"CI_COMMIT_BRANCH": "develop", "CI_PIPELINE_SOURCE": "push"}
         )[0]
+
+
+# --- shellcheck runs in CI (B9.7) ----------------------------------------------
+
+
+def test_ci_runs_shellcheck_on_the_shell_scripts_outside_tags():
+    ci = _ci()
+    job = _job(ci, "shellcheck")
+    assert job["stage"] == "test"
+    # Pinned: `latest` or `stable` would change the checks under a commit.
+    assert re.fullmatch(r"koalaman/shellcheck-alpine:v\d+\.\d+\.\d+", job["image"])
+    # The options test_setup_script.py's shellcheck test uses: none.
+    assert _commands(job) == ["shellcheck setup.sh scripts/*.sh"]
+    assert not job.get("allow_failure", False)
+    for env in (
+        {"CI_DEFAULT_BRANCH": "main", "CI_PIPELINE_SOURCE": "merge_request_event"},
+        {"CI_COMMIT_BRANCH": "develop", "CI_PIPELINE_SOURCE": "push"},
+        {
+            "CI_COMMIT_BRANCH": "main",
+            "CI_DEFAULT_BRANCH": "main",
+            "CI_PIPELINE_SOURCE": "push",
+        },
+    ):
+        assert _runs(job, env)[0], env
+    # No image the tag pipelines build contains the scripts.
+    assert not _runs(job, _tag_env("v2.1.2"))[0]
