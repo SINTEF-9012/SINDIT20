@@ -75,10 +75,13 @@ case "$*" in
             printf '%s\\n' $FAKE_COMPOSE_SERVICES
         else
             echo graphdb
-            for p in $(sed -n 's/^COMPOSE_PROFILES=//p' .env | tail -n 1 | tr , ' '); do
+            profiles=$(sed -n 's/^COMPOSE_PROFILES=//p' .env | tail -n 1)
+            for p in $(echo "$profiles" | tr , ' '); do
                 case $p in
                     vault) printf 'vault\\nvault-unseal\\n' ;;
-                    keycloak) echo keycloak ;; backend) echo sindit ;; frontend) echo frontend ;;
+                    keycloak) echo keycloak ;;
+                    backend) echo sindit ;;
+                    frontend) echo frontend ;;
                 esac
             done
         fi ;;
