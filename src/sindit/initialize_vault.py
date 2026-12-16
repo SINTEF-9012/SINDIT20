@@ -93,4 +93,3 @@ def resolve_user_secret(username: str | None, path: str | None) -> str | None:
             f"Secret path {str(path)!r} is empty in the user's vault"
         )
     return value
-
