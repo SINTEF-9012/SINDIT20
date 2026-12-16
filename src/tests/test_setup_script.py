@@ -32,10 +32,31 @@ SECRETS = {
     "KEYCLOAK_CLIENT_SECRET": 64,
 }
 
+# What the fake Vault's init answers.
+VAULT_UNSEAL_KEY = "a-fake-unseal-key"
+VAULT_ROOT_TOKEN = "hvs.a-fake-root-token"
+
 FAKE_DOCKER = """#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 case "$*" in
     "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
+    # Vault (B9.8b): its state in $FAKE_VAULT; what the admin script read on
+    # its standard input appended to $FAKE_VAULT.stdin.
+    *"vault-admin state"*)
+        cat >/dev/null; cat "$FAKE_VAULT" 2>/dev/null || echo uninitialized ;;
+    *"vault-admin init"*)
+        cat >/dev/null; echo sealed > "$FAKE_VAULT"
+        printf '%s\\n' "$FAKE_UNSEAL_KEY" "$FAKE_ROOT_TOKEN" ;;
+    *"vault-admin unseal"*)
+        cat >> "$FAKE_VAULT.stdin"; echo unsealed > "$FAKE_VAULT" ;;
+    *"vault-admin configure"*)
+        IFS= read -r root; IFS= read -r current
+        printf '%s\\n' "$root" "$current" >> "$FAKE_VAULT.stdin"
+        [ "$root" = "$FAKE_ROOT_TOKEN" ] || exit 4
+        case $current in
+            hvs.backend-*) echo "$current" ;;
+            *) echo "hvs.backend-$(od -An -tx1 -N4 /dev/urandom | tr -d ' ')" ;;
+        esac ;;
     *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
     *"first_account.py has-accounts"*)
         if [ -e "$FAKE_ACCOUNTS" ]; then echo accounts; else echo none; fi ;;
@@ -72,6 +93,9 @@ def _env(repo, compose_version=None, extra_env=None):
         "FAKE_DOCKER_LOG": str(repo.parent / "docker.log"),
         # What the backend container's first_account.py add read.
         "FAKE_ACCOUNTS": str(repo.parent / "accounts.stdin"),
+        "FAKE_VAULT": str(repo.parent / "vault.state"),
+        "FAKE_UNSEAL_KEY": VAULT_UNSEAL_KEY,
+        "FAKE_ROOT_TOKEN": VAULT_ROOT_TOKEN,
     }
     if compose_version:
         env["FAKE_COMPOSE_VERSION"] = compose_version
@@ -135,6 +159,11 @@ def env_of(repo):
     return dotenv_values(repo / ".env")
 
 
+def compose_down(call):
+    """Whether a logged docker call is a `docker compose ... down`."""
+    return re.match(r"compose( --profile \S+)* down", call) is not None
+
+
 def docker_calls(repo):
     log = repo.parent / "docker.log"
     return log.read_text().splitlines() if log.exists() else []
@@ -149,12 +178,18 @@ def test_new_env_has_random_secrets_and_mode_0600(checkout):
     for name, length in SECRETS.items():
         assert re.fullmatch(f"[0-9a-f]{{{length}}}", env[name] or ""), name
     assert env["KC_BOOTSTRAP_ADMIN_USERNAME"] == "admin"
-    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    assert env["COMPOSE_PROFILES"] == "vault,keycloak,backend,frontend"
     assert env["USE_KEYCLOAK"] == "true"
+    # Vault (B9.8b): set up, its key file owner-only, the backend's own token.
+    assert env["USE_HASHICORP_VAULT"] == "true"
+    assert env["HASHICORP_TOKEN"].startswith("hvs.backend-")
+    keys = checkout / ".vault-unseal-key"
+    assert stat.S_IMODE(keys.stat().st_mode) == 0o600
+    assert keys.read_text() == f"{VAULT_UNSEAL_KEY}\n{VAULT_ROOT_TOKEN}\n"
     # Everything else is .env.example's.
     example = dotenv_values(ENV_EXAMPLE)
     for name, value in example.items():
-        if name not in SECRETS:
+        if name not in SECRETS and name != "HASHICORP_TOKEN":
             assert env[name] == value, name
 
 
@@ -207,7 +242,11 @@ def test_existing_env_is_kept_and_only_missing_values_added(checkout):
     # Every line it had is still there, but the empty secrets it filled in.
     after = text.splitlines()
     for line in kept:
-        if line not in ("KC_BOOTSTRAP_ADMIN_PASSWORD=", "KEYCLOAK_CLIENT_SECRET="):
+        if line not in (
+            "KC_BOOTSTRAP_ADMIN_PASSWORD=",
+            "KEYCLOAK_CLIENT_SECRET=",
+            "HASHICORP_TOKEN=",
+        ):
             assert line in after
     assert "Added a random KC_BOOTSTRAP_ADMIN_PASSWORD" in result.stdout
 
@@ -216,20 +255,20 @@ def test_an_existing_env_keeps_its_option_without_flags(checkout):
     assert run(checkout, "--accounts", "--no-frontend").returncode == 0
     assert run(checkout).returncode == 0
     env = env_of(checkout)
-    assert env["COMPOSE_PROFILES"] == "backend"
+    assert env["COMPOSE_PROFILES"] == "vault,backend"
     assert env["USE_KEYCLOAK"] == "false"
 
 
 @pytest.mark.parametrize(
     "flags, profiles, use_keycloak",
     [
-        ([], "keycloak,backend,frontend", "true"),
-        (["--keycloak"], "keycloak,backend,frontend", "true"),
-        (["--accounts"], "backend,frontend", "false"),
-        (["--no-frontend"], "keycloak,backend", "true"),
-        (["--accounts", "--no-frontend"], "backend", "false"),
-        (["--services-only"], "keycloak", "true"),
-        (["--services-only", "--accounts"], "", "false"),
+        ([], "vault,keycloak,backend,frontend", "true"),
+        (["--keycloak"], "vault,keycloak,backend,frontend", "true"),
+        (["--accounts"], "vault,backend,frontend", "false"),
+        (["--no-frontend"], "vault,keycloak,backend", "true"),
+        (["--accounts", "--no-frontend"], "vault,backend", "false"),
+        (["--services-only"], "vault,keycloak", "true"),
+        (["--services-only", "--accounts"], "vault", "false"),
     ],
 )
 def test_options_choose_the_services(checkout, flags, profiles, use_keycloak):
@@ -246,7 +285,13 @@ def test_options_choose_the_services(checkout, flags, profiles, use_keycloak):
         if call.startswith("compose --profile") and " stop " in call:
             stopped.update(call.split(" stop ", 1)[1].split())
     chosen = profiles.split(",")
-    expected = {"keycloak": "keycloak", "sindit": "backend", "frontend": "frontend"}
+    expected = {
+        "vault": "vault",
+        "vault-unseal": "vault",
+        "keycloak": "keycloak",
+        "sindit": "backend",
+        "frontend": "frontend",
+    }
     assert stopped == {s for s, profile in expected.items() if profile not in chosen}
 
 
@@ -269,7 +314,7 @@ def external_env(repo, secret="from-kc", url="https://auth.example.org"):
     text = text.replace(
         "KEYCLOAK_CLIENT_SECRET=\n", f"KEYCLOAK_CLIENT_SECRET={secret}\n"
     )
-    text = text.replace("COMPOSE_PROFILES=keycloak,", "COMPOSE_PROFILES=")
+    text = text.replace("COMPOSE_PROFILES=vault,keycloak,", "COMPOSE_PROFILES=vault,")
     text = text.replace("#KEYCLOAK_SERVER_URL=\n", f"KEYCLOAK_SERVER_URL={url}\n")
     text = text.replace("#KC_HOSTNAME=\n", f"KC_HOSTNAME={url}\n")
     (repo / ".env").write_text(text)
@@ -297,9 +342,9 @@ def test_own_keycloak_keeps_its_secret_from_env(checkout):
     assert env["KEYCLOAK_CLIENT_SECRET"] == "from-kc"
     assert env["KEYCLOAK_SERVER_URL"] == "https://auth.example.org"
     assert env["KC_HOSTNAME"] == "https://auth.example.org"
-    assert env["COMPOSE_PROFILES"] == "backend,frontend"
+    assert env["COMPOSE_PROFILES"] == "vault,backend,frontend"
     assert "add users there" in result.stdout
-    assert not any("exec" in c for c in docker_calls(checkout))
+    assert not any("exec -T keycloak" in c for c in docker_calls(checkout))
 
     # Another Keycloak: never with the first one's secret.
     before = (checkout / ".env").read_bytes()
@@ -489,7 +534,13 @@ def test_reset_ends_with_how_to_set_up_again(checkout):
         .splitlines()[-1]
         .startswith("Deleted. ./setup.sh sets SINDIT up again")
     )
-    assert any("down --volumes" in c for c in docker_calls(checkout))
+    assert any(
+        "--profile vault" in c and "down --volumes" in c
+        for c in (docker_calls(checkout))
+    )
+    # Vault's volume is gone: so are its key file and the backend's token.
+    assert not (checkout / ".vault-unseal-key").exists()
+    assert env_of(checkout)["HASHICORP_TOKEN"] == ""
 
 
 def test_one_setup_at_a_time(checkout):
@@ -511,7 +562,7 @@ def test_reset_never_follows_a_link(checkout, tmp_path):
     (checkout / "data_sindit").symlink_to(elsewhere)
     output = run_tty(checkout, ["reset"], [])
     assert "symbolic link" in output
-    assert not any("down" in c for c in docker_calls(checkout))
+    assert not any(compose_down(c) for c in docker_calls(checkout))
 
 
 def test_secrets_never_reach_a_command_line(checkout):
@@ -522,6 +573,129 @@ def test_secrets_never_reach_a_command_line(checkout):
     assert "exec -T keycloak" in calls and "exec -T sindit" in calls
     for name in SECRETS:
         assert env[name] not in calls, name
+    # Vault's key, root token and the backend's token: on standard input.
+    assert "exec -T vault" in calls
+    vault_secrets = [VAULT_UNSEAL_KEY, VAULT_ROOT_TOKEN, env["HASHICORP_TOKEN"]]
+    stdin = (checkout.parent / "vault.state.stdin").read_text()
+    for secret in vault_secrets:
+        assert secret not in calls
+        assert secret in stdin
+
+
+def test_vault_is_set_up_once_and_unsealed_on_every_start(checkout):
+    assert run(checkout).returncode == 0
+    token = env_of(checkout)["HASHICORP_TOKEN"]
+    keys = (checkout / ".vault-unseal-key").read_text()
+
+    # Running again: the same key and token.
+    assert run(checkout).returncode == 0
+    assert env_of(checkout)["HASHICORP_TOKEN"] == token
+    assert (checkout / ".vault-unseal-key").read_text() == keys
+    assert sum("vault-admin init" in c for c in docker_calls(checkout)) == 1
+
+    # Stopped, Vault is sealed: start unseals it before the rest starts.
+    (checkout.parent / "vault.state").write_text("sealed\n")
+    (checkout.parent / "docker.log").unlink()
+    result = run(checkout, "start")
+    assert result.returncode == 0, result.stderr
+    assert (checkout.parent / "vault.state").read_text() == "unsealed\n"
+    calls = docker_calls(checkout)
+    assert "compose up -d vault" in calls
+    started = calls.index("compose up -d vault")
+    unseal = next(i for i, c in enumerate(calls) if "vault-admin unseal" in c)
+    configure = next(i for i, c in enumerate(calls) if "vault-admin configure" in c)
+    up = next(i for i, c in enumerate(calls) if c.startswith("compose up -d --wait"))
+    assert started < unseal < configure < up
+    assert env_of(checkout)["HASHICORP_TOKEN"] == token
+
+
+def _set_env(repo, name, value):
+    lines = (repo / ".env").read_text().splitlines()
+    lines = [
+        f"{name}={value}" if line.startswith(f"{name}=") else line for line in lines
+    ]
+    (repo / ".env").write_text("\n".join(lines) + "\n")
+
+
+def test_an_expired_backend_token_is_replaced(checkout):
+    assert run(checkout).returncode == 0
+    _set_env(checkout, "HASHICORP_TOKEN", "hvs.expired")
+    result = run(checkout, "start")
+    assert result.returncode == 0, result.stderr
+    assert "new Vault token" in result.stdout
+    token = env_of(checkout)["HASHICORP_TOKEN"]
+    assert token.startswith("hvs.backend-") and token not in result.stdout
+
+
+def test_vault_and_its_key_file_must_belong_together(checkout):
+    assert run(checkout).returncode == 0
+    keys = checkout / ".vault-unseal-key"
+    saved = keys.read_text()
+
+    # Vault set up, its key file gone: refused, nothing changed.
+    keys.unlink()
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "is missing: restore it" in result.stderr
+    assert not keys.exists()
+    assert (checkout / ".env").read_bytes() == before
+
+    # A key file, but Vault without data (its volume deleted): refused, and
+    # Vault is not set up anew over the key file.
+    keys.write_text(saved)
+    keys.chmod(0o600)
+    (checkout.parent / "vault.state").unlink()
+    (checkout.parent / "docker.log").unlink()
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "Vault has no data" in result.stderr
+    assert keys.read_text() == saved
+    assert not any("vault-admin init" in c for c in docker_calls(checkout))
+
+
+def test_an_existing_installation_keeps_its_file_vault(checkout):
+    # A .env from before Vault was the default: unchanged, no Vault.
+    (checkout / ".env").write_text("COMPOSE_PROFILES=keycloak,backend,frontend\n")
+    assert run(checkout).returncode == 0
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    assert "USE_HASHICORP_VAULT" not in env
+    assert not any("exec -T vault" in c for c in docker_calls(checkout))
+    assert not (checkout / ".vault-unseal-key").exists()
+    # An option keeps the file vault too, and says so in .env.
+    assert run(checkout, "--no-frontend").returncode == 0
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "keycloak,backend"
+    assert env["USE_HASHICORP_VAULT"] == "false"
+
+    # A new .env for a folder with a file vault: its secrets stay there.
+    (checkout / ".env").unlink()
+    (checkout / "data_sindit" / "vault.properties").write_text("")
+    result = run(checkout)
+    assert result.returncode == 0, result.stderr
+    assert "has a file vault" in result.stdout
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    assert env["USE_HASHICORP_VAULT"] == "false"
+    assert not (checkout / ".vault-unseal-key").exists()
+
+
+def test_status_reports_a_sealed_vault(checkout):
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace(
+            'case "$*" in', 'case "$*" in\n    "compose ps --quiet") echo c0ffee ;;'
+        )
+    )
+    assert run(checkout).returncode == 0
+    result = run(checkout, "status")
+    assert result.returncode == 0
+    assert "Vault" not in result.stderr
+    (checkout.parent / "vault.state").write_text("sealed\n")
+    result = run(checkout, "status")
+    assert result.returncode == 0
+    assert "Vault is sealed: ./setup.sh start unseals it." in result.stderr
 
 
 ACCOUNT_PASSWORD = "a test password"
@@ -655,7 +829,7 @@ def test_without_a_terminal_no_user_is_created_and_reset_refuses(checkout):
     result = run(checkout, "reset")
     assert result.returncode == 1
     assert "run it in a terminal" in result.stderr
-    assert not any("down" in c for c in docker_calls(checkout))
+    assert not any(compose_down(c) for c in docker_calls(checkout))
 
 
 def test_setup_is_executable_and_posix():

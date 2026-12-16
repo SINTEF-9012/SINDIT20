@@ -45,6 +45,8 @@ Thumbs.db
 .env.*
 !.env.example
 .setup.lock/
+# Vault's unseal key and root token (setup.sh)
+.vault-unseal-key
 
 # Local development accounts (password hashes): each developer creates their
 # own from user.example.json (docs/operations.md: "Local account").

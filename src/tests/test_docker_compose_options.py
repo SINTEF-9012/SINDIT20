@@ -6,6 +6,7 @@ check-compose-config.sh, also a CI job) runs here only where the Docker CLI
 with the Compose plugin is installed (it does not need the daemon).
 """
 
+import json
 import re
 import shutil
 import subprocess
@@ -38,9 +39,18 @@ def _environment(service):
 
 def test_one_file_runs_graphdb_keycloak_backend_and_frontend():
     services = _services()
-    assert sorted(services) == ["frontend", "graphdb", "keycloak", "sindit"]
+    assert sorted(services) == [
+        "frontend",
+        "graphdb",
+        "keycloak",
+        "sindit",
+        "vault",
+        "vault-unseal",
+    ]
     # GraphDB always runs; the others are chosen with COMPOSE_PROFILES.
     assert "profiles" not in services["graphdb"]
+    assert services["vault"]["profiles"] == ["vault"]
+    assert services["vault-unseal"]["profiles"] == ["vault"]
     assert services["keycloak"]["profiles"] == ["keycloak"]
     assert services["sindit"]["profiles"] == ["backend"]
     assert services["frontend"]["profiles"] == ["frontend"]
@@ -48,12 +58,17 @@ def test_one_file_runs_graphdb_keycloak_backend_and_frontend():
 
 def test_env_example_starts_everything_with_keycloak():
     env = dotenv_values(ENV_EXAMPLE)
-    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    assert env["COMPOSE_PROFILES"] == "vault,keycloak,backend,frontend"
     assert env["USE_KEYCLOAK"] == "true"
+    # Users' secrets in Vault (B9.8b, decision 56): new installations.
+    assert env["USE_HASHICORP_VAULT"] == "true"
+    assert env["HASHICORP_TOKEN"] == ""
     assert env["SINDIT_FRONTEND_DIR"] == "../sindit-frontend"
 
 
-@pytest.mark.parametrize("service", ["graphdb", "keycloak", "sindit", "frontend"])
+@pytest.mark.parametrize(
+    "service", ["graphdb", "keycloak", "sindit", "frontend", "vault"]
+)
 def test_every_port_is_published_on_the_loopback_interface_by_default(service):
     ports = _services()[service].get("ports", [])
     assert ports
@@ -69,7 +84,12 @@ def test_env_example_keeps_the_ports_on_the_loopback_interface():
 
 def test_graphdb_api_and_keycloak_management_are_always_loopback_only():
     """Only the two ports a browser opens may be moved to another interface."""
-    for service, fixed in (("graphdb", 1), ("sindit", 1), ("keycloak", 1)):
+    for service, fixed in (
+        ("graphdb", 1),
+        ("sindit", 1),
+        ("keycloak", 1),
+        ("vault", 1),
+    ):
         ports = _services()[service]["ports"]
         literal = [p for p in ports if str(p).startswith("127.0.0.1:")]
         assert len(literal) == fixed, service
@@ -81,6 +101,7 @@ def test_documented_default_host_ports():
         "keycloak": ["8081", "9000"],
         "sindit": ["9017"],
         "graphdb": ["7200"],
+        "vault": ["8200"],
     }
     for service, published in expected.items():
         ports = [with_defaults(p).split(":")[1] for p in _services()[service]["ports"]]
@@ -94,8 +115,9 @@ def test_documented_default_host_ports():
             "SINDIT_API_PORT",
             "GRAPHDB_HOST_PORT",
             "KC_MANAGEMENT_HOST_PORT",
+            "VAULT_HOST_PORT",
         )
-    ] == ["5173", "8081", "9017", "7200", "9000"]
+    ] == ["5173", "8081", "9017", "7200", "9000", "8200"]
 
 
 def test_start_order_waits_for_healthy_services():
@@ -107,6 +129,8 @@ def test_start_order_waits_for_healthy_services():
     assert backend["keycloak"]["condition"] == "service_healthy"
     # Without the keycloak profile (accounts file, your own Keycloak).
     assert backend["keycloak"]["required"] is False
+    # Unsealed Vault; without the vault profile, the file vault.
+    assert backend["vault"] == {"condition": "service_healthy", "required": False}
     frontend = services["frontend"]["depends_on"]
     assert frontend["sindit"]["condition"] == "service_healthy"
 
@@ -161,6 +185,34 @@ def test_data_survives_down_and_up():
         services["keycloak"]["volumes"]
     )
     assert "keycloak_postgres" in yaml.safe_load(COMPOSE.read_text())["volumes"]
+    assert "vault_data:/vault/file" in services["vault"]["volumes"]
+    assert "vault_data" in yaml.safe_load(COMPOSE.read_text())["volumes"]
+
+
+def test_backend_uses_vault_only_where_env_says_so():
+    """Decision 56: an existing .env (without USE_HASHICORP_VAULT) keeps the
+    file vault; the token is the backend's own, from .env (B9.8b)."""
+    backend = _environment("sindit")
+    assert backend["USE_HASHICORP_VAULT"] == "${USE_HASHICORP_VAULT:-false}"
+    assert backend["HASHICORP_URL"] == "http://vault:8200"
+    assert backend["HASHICORP_TOKEN"] == "${HASHICORP_TOKEN:-}"
+
+
+def test_vault_is_pinned_and_unsealed_with_the_key_file():
+    services = _services()
+    for name in ("vault", "vault-unseal"):
+        image = services[name]["image"]
+        assert re.fullmatch(r"hashicorp/vault:\d+\.\d+\.\d+", image), name
+    assert services["vault"]["command"] == "server"
+    # Server mode, raft storage in the volume, no UI.
+    config = json.loads(services["vault"]["environment"]["VAULT_LOCAL_CONFIG"])
+    assert config["storage"]["raft"]["path"] == "/vault/file"
+    assert config["ui"] is False
+    unseal = services["vault-unseal"]
+    assert unseal["secrets"] == ["vault_unseal_key"]
+    secrets = yaml.safe_load(COMPOSE.read_text())["secrets"]
+    assert secrets["vault_unseal_key"] == {"file": "./.vault-unseal-key"}
+    assert unseal["restart"] == "unless-stopped"
 
 
 def test_env_example_names_only_variables_compose_reads():

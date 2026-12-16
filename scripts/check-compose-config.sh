@@ -11,7 +11,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
 
-# env <file> <NAME=value>...: .env.example with these values set.
+# env <file> <NAME=value | NAME>...: .env.example with these values set
+# (a NAME alone: without that setting, as in an older .env).
 env_file() {
     file="$work/$1"
     shift
@@ -20,7 +21,7 @@ env_file() {
         name=${pair%%=*}
         grep -v "^#\{0,1\}$name=" "$file" >"$file.tmp" || true
         mv "$file.tmp" "$file"
-        printf '%s\n' "$pair" >>"$file"
+        [ "$pair" = "$name" ] || printf '%s\n' "$pair" >>"$file"
     done
 }
 
@@ -54,44 +55,75 @@ secrets="KC_DB_PASSWORD=placeholder KC_BOOTSTRAP_ADMIN_PASSWORD=placeholder KEYC
 
 # shellcheck disable=SC2086 # $secrets is a list of words
 env_file d1-keycloak $secrets
-check d1-keycloak "frontend graphdb keycloak sindit"
+check d1-keycloak "frontend graphdb keycloak sindit vault vault-unseal"
 
 # shellcheck disable=SC2086
-env_file d2-accounts $secrets COMPOSE_PROFILES=backend,frontend USE_KEYCLOAK=false
-check d2-accounts "frontend graphdb sindit"
+env_file d2-accounts $secrets COMPOSE_PROFILES=vault,backend,frontend USE_KEYCLOAK=false
+check d2-accounts "frontend graphdb sindit vault vault-unseal"
 
 # shellcheck disable=SC2086
-env_file d3-own-keycloak $secrets COMPOSE_PROFILES=backend,frontend \
+env_file d3-own-keycloak $secrets COMPOSE_PROFILES=vault,backend,frontend \
     KEYCLOAK_SERVER_URL=https://auth.example.org KC_HOSTNAME=https://auth.example.org
-check d3-own-keycloak "frontend graphdb sindit"
+check d3-own-keycloak "frontend graphdb sindit vault vault-unseal"
 
 # shellcheck disable=SC2086
-env_file d4-backend-only $secrets COMPOSE_PROFILES=keycloak,backend
-check d4-backend-only "graphdb keycloak sindit"
+env_file d4-backend-only $secrets COMPOSE_PROFILES=vault,keycloak,backend
+check d4-backend-only "graphdb keycloak sindit vault vault-unseal"
 
 # shellcheck disable=SC2086
-env_file d5-services-only $secrets COMPOSE_PROFILES=keycloak
-check d5-services-only "graphdb keycloak"
+env_file d5-services-only $secrets COMPOSE_PROFILES=vault,keycloak
+check d5-services-only "graphdb keycloak vault vault-unseal"
 
-# The frontend's public backend URL (the dataspace form's default): empty
-# unless SINDIT_API_PUBLIC_URL is set, then that value.
-# public_url <option> <expected value as rendered>
-public_url() {
-    if ! rendered=$(compose "$work/$1" config frontend); then
+# The file vault instead of HashiCorp Vault (USE_HASHICORP_VAULT=false, no
+# vault profile), with any option.
+# shellcheck disable=SC2086
+env_file d1-file-vault $secrets COMPOSE_PROFILES=keycloak,backend,frontend \
+    USE_HASHICORP_VAULT=false
+check d1-file-vault "frontend graphdb keycloak sindit"
+
+# shellcheck disable=SC2086
+env_file d2-file-vault $secrets COMPOSE_PROFILES=backend USE_KEYCLOAK=false \
+    USE_HASHICORP_VAULT=false
+check d2-file-vault "graphdb sindit"
+
+# A .env from before Vault was the default: no vault profile and no Vault
+# settings.
+# shellcheck disable=SC2086
+env_file old-env $secrets COMPOSE_PROFILES=keycloak,backend,frontend \
+    USE_HASHICORP_VAULT HASHICORP_TOKEN VAULT_HOST_PORT
+check old-env "frontend graphdb keycloak sindit"
+
+# rendered <option> <service> <expected line, as rendered>
+rendered() {
+    if ! out=$(compose "$work/$1" config "$2"); then
         echo "FAIL $1: docker compose config failed" >&2
         failed=1
-    elif printf '%s\n' "$rendered" | sed 's/^ *//' |
-        grep -qxF "PUBLIC_SINDIT_BACKEND_PUBLIC_URL: $2"; then
-        echo "ok   $1: PUBLIC_SINDIT_BACKEND_PUBLIC_URL: $2"
+    elif printf '%s\n' "$out" | sed 's/^ *//' | grep -qxF "$3"; then
+        echo "ok   $1: $3"
     else
-        echo "FAIL $1: PUBLIC_SINDIT_BACKEND_PUBLIC_URL is not $2" >&2
+        echo "FAIL $1: $2 does not have $3" >&2
         failed=1
     fi
 }
-public_url d1-keycloak '""'
+
+# The backend's vault settings: Vault in Docker where .env says so, else (also
+# without the setting) the file vault.
+rendered d1-keycloak sindit 'USE_HASHICORP_VAULT: "true"'
+rendered d1-keycloak sindit 'HASHICORP_URL: http://vault:8200'
+# shellcheck disable=SC2086
+env_file d1-token $secrets HASHICORP_TOKEN=hvs.placeholder
+rendered d1-token sindit 'HASHICORP_TOKEN: hvs.placeholder'
+rendered d1-file-vault sindit 'USE_HASHICORP_VAULT: "false"'
+rendered old-env sindit 'USE_HASHICORP_VAULT: "false"'
+rendered old-env sindit 'HASHICORP_TOKEN: ""'
+
+# The frontend's public backend URL (the dataspace form's default): empty
+# unless SINDIT_API_PUBLIC_URL is set, then that value.
+rendered d1-keycloak frontend 'PUBLIC_SINDIT_BACKEND_PUBLIC_URL: ""'
 # shellcheck disable=SC2086
 env_file d1-public-url $secrets SINDIT_API_PUBLIC_URL=https://sindit-api.example.org
-public_url d1-public-url https://sindit-api.example.org
+rendered d1-public-url frontend \
+    'PUBLIC_SINDIT_BACKEND_PUBLIC_URL: https://sindit-api.example.org'
 
 # Without any one of the Keycloak secrets, the others set: Compose must refuse
 # to start, naming it.

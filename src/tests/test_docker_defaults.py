@@ -352,6 +352,7 @@ def test_image_build_context_leaves_out_development_files(name):
     "path",
     [
         ".env",  # the operator's Compose .env with KEYCLOAK_CLIENT_SECRET (README)
+        ".vault-unseal-key",  # Vault's unseal key and root token (setup.sh)
         "keycloak/.env",
         "src/sindit/.env",
         "data_sindit/vault.properties",
