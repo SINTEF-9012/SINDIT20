@@ -1368,3 +1368,19 @@ def test_a_failed_move_with_other_options_keeps_a_running_vault(checkout):
     calls = docker_calls(checkout)
     move = _index(calls, "migrate.py")
     assert not any(" stop vault vault-unseal" in c for c in calls[move:])
+
+
+def test_profiles_with_a_variable_are_refused_for_a_move(checkout):
+    """Compose expands ${...} in COMPOSE_PROFILES; setup reads it literally,
+    so its rollback could not keep a Vault the expansion runs."""
+    (checkout / ".env").write_text(
+        "COMPOSE_PROFILES=backend,${EXTRA_PROFILE:-vault}\nUSE_HASHICORP_VAULT=false\n"
+    )
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, "--no-frontend", "--vault")
+    assert result.returncode == 1
+    assert "COMPOSE_PROFILES in .env uses a variable" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    assert not any(
+        "compose up" in c or "migrate.py" in c for c in docker_calls(checkout)
+    )

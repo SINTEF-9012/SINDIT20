@@ -376,6 +376,10 @@ prepare_env() {
         fi
         storage=$storage_wanted
     elif [ -n "$storage_wanted" ]; then
+        # Profiles setup reads literally: Compose would expand a variable.
+        case $(env_get COMPOSE_PROFILES) in
+            *'$'*) die "COMPOSE_PROFILES in .env uses a variable, which setup.sh cannot follow: write the profiles out (docs/install.md, Other options in .env). Nothing changed." ;;
+        esac
         # The store as Compose reads the current .env must be setup's view,
         # before deciding anything: never move from (or skip moving out of)
         # a store the backend does not use.
