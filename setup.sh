@@ -59,7 +59,7 @@ Options (without any, a new .env gets everything with Keycloak, an existing
 Commands:
   start                 start the services again (after stop, or a reboot)
   stop                  stop the services; the data stays
-  status                show the services and the URLs
+  status                show the services and the URLs (or that they are stopped)
   reset                 delete all data (asks first); .env is kept
 EOF
 }
@@ -483,7 +483,8 @@ start_services() {
     fi
     if [ "${1:-}" = build ]; then
         say "Building the images (the first time takes several minutes)..."
-        docker compose build
+        docker compose build ||
+            die "the images did not build (see above). .env is kept: fix the cause, then run ./setup.sh again."
     fi
     say "Starting; waiting until every service is healthy..."
     if ! docker compose up -d --wait --wait-timeout "$WAIT_TIMEOUT"; then
@@ -708,6 +709,11 @@ cmd_stop() {
 cmd_status() {
     need_env
     check_no_overrides
+    running=$(docker compose ps --quiet) || die "docker compose ps failed (see above)."
+    if [ -z "$running" ]; then
+        say "SINDIT is stopped: ./setup.sh start starts it."
+        return
+    fi
     docker compose ps
     print_urls
 }
@@ -735,6 +741,7 @@ cmd_reset() {
         -c 'shopt -s dotglob nullglob; rm -rf -- /opt/graphdb/dist/data/* /sindit-data/*'
     # The network that run created.
     docker compose down >/dev/null 2>&1 || true
+    say ""
     say "Deleted. ./setup.sh sets SINDIT up again (with a new first user)."
 }
 

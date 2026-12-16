@@ -160,14 +160,115 @@ def test_upload_mode_url_is_not_a_verified_upload(monkeypatch):
     assert _run(module, monkeypatch, api, ARGS) == 1
 
 
-def test_seed_without_mqtt_host_sends_nothing(monkeypatch):
-    module = _load("seed_nordic_test_lab", monkeypatch)
+class FakeSeedAPI:
+    """The seeder's Api over a dict of stored nodes: records each call; a
+    stored node reads as connected, a missing one answers 404."""
+
+    def __init__(self, module, nodes=None):
+        self.module = module
+        self.nodes = {} if nodes is None else nodes
+        self.calls = []
+
+    def login(self, username, password):
+        self.calls.append(("LOGIN", username))
+
+    def post(self, path, body=None, **params):
+        self.calls.append(("POST", path))
+        if path == "/ws/switch":
+            return {"uri": PREFIX + params["workspace_name"]}
+        if body and "uri" in body:
+            self.nodes[body["uri"]] = body
+
+    def get(self, path, **params):
+        self.calls.append(("GET", path))
+        if params.get("node_uri") not in self.nodes:
+            raise self.module.ApiError("GET /kg/node -> HTTP 404", 404)
+        return {**self.nodes[params["node_uri"]], "isConnected": "true"}
+
+    def delete(self, path, **params):
+        self.calls.append(("DELETE", path))
+
+
+PREFIX = "http://example.org/ws/"
+CHAMBER = PREFIX + "ntl-climate-chamber-cc01"
+MQTT_WRITES = {"/kg/connection", "/kg/streaming_property"}
+
+
+def _seed_main(module, monkeypatch, api, *argv):
     monkeypatch.delenv("SINDIT_MQTT_HOST", raising=False)
-    monkeypatch.setattr(
-        module.urllib.request,
-        "urlopen",
-        lambda *a, **k: pytest.fail("a request was sent"),
-    )
-    monkeypatch.setattr("sys.argv", ["seed", "--username", "tester"])
-    with pytest.raises(SystemExit):
-        module.main()
+    monkeypatch.setattr(module, "Api", lambda base: api)
+    monkeypatch.setattr("sys.argv", ["seed", "--username", "tester", *argv])
+    return module.main()
+
+
+def test_seed_options_all_have_help(monkeypatch):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    actions = module.parser()._actions
+    assert len(actions) > 5
+    for action in actions:
+        assert action.help, action.option_strings
+
+
+@pytest.mark.parametrize(
+    "argv", [["--password", "PW-VALUE"], ["--password=PW-VALUE"], ["--pass=PW-VALUE"]]
+)
+def test_seed_refuses_a_password_option_without_echoing_it(monkeypatch, capsys, argv):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    api = FakeSeedAPI(module)
+    with pytest.raises(SystemExit) as exit_:
+        _seed_main(module, monkeypatch, api, *argv)
+    assert exit_.value.code == 2
+    printed = _printed(capsys)
+    assert "PW-VALUE" not in printed
+    assert "no --password option" in printed and "SINDIT_PASSWORD" in printed
+    assert api.calls == []
+
+
+def test_seed_without_mqtt_host_leaves_out_mqtt(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    api = FakeSeedAPI(module)
+    assert _seed_main(module, monkeypatch, api) == 0
+    paths = [path for method, path in api.calls if method == "POST"]
+    assert not MQTT_WRITES & set(paths)
+    assert paths.count("/kg/asset") == 3
+    assert "no --mqtt-host: no new MQTT connection" in capsys.readouterr().out
+
+
+def test_seed_without_a_broker_keeps_an_earlier_runs_live_properties(
+    monkeypatch, capsys
+):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    api = FakeSeedAPI(module)
+    assert _seed_main(module, monkeypatch, api, "--mqtt-host", "broker") == 0
+    linked = api.nodes[CHAMBER]["assetProperties"]
+    assert len(linked) == 3
+    capsys.readouterr()
+
+    again = FakeSeedAPI(module, api.nodes)
+    assert _seed_main(module, monkeypatch, again) == 0
+    assert again.nodes[CHAMBER]["assetProperties"] == linked
+    assert not MQTT_WRITES & {path for _, path in again.calls}
+    assert "kept 2 live properties" in capsys.readouterr().out
+
+
+def test_seed_stops_when_a_node_cannot_be_read(monkeypatch):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    api = FakeSeedAPI(module)
+
+    def unavailable(path, **params):
+        raise module.ApiError("GET /kg/node -> HTTP 503", 503)
+
+    api.get = unavailable
+    with pytest.raises(module.ApiError):
+        _seed_main(module, monkeypatch, api)
+    assert ("POST", "/kg/asset") not in api.calls
+
+
+def test_seed_says_it_waits_for_the_broker(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    api = FakeSeedAPI(module)
+    assert _seed_main(module, monkeypatch, api, "--mqtt-host", "broker") == 0
+    out = capsys.readouterr().out
+    assert out.index("waiting up to 60 s") < out.index("connected=True")
+    assert ("POST", "/kg/connection") in api.calls
+    assert ("POST", "/kg/streaming_property") in api.calls
