@@ -440,11 +440,20 @@ check_no_overrides() {
         fi
     done
     # shellcheck disable=SC2013 # variable names, one word each
-    for name in $(sed -n 's/^#\{0,1\}\([A-Z_][A-Z0-9_]*\)=.*/\1/p' .env.example); do
+    for name in $(sed -n 's/^#\{0,1\}\([A-Z_][A-Z0-9_]*\)=.*/\1/p' .env.example) \
+        $(compose_variables); do
         if eval "[ -n \"\${$name+set}\" ]"; then
             die "$name is set in your shell, and Compose would take it instead of .env: unset it (setup.sh keeps every setting in .env)."
         fi
     done
+}
+
+# compose_variables: the variables docker-compose.yaml reads (${NAME...}), also
+# those .env.example does not name.
+# shellcheck disable=SC2016 # a literal ${, not an expansion
+compose_variables() {
+    tr -c 'A-Za-z0-9_${' '\n' <docker-compose.yaml |
+        sed -n 's/^\${\([A-Za-z_][A-Za-z0-9_]*\)$/\1/p' | sort -u
 }
 
 # lock: one setup.sh at a time in this folder.

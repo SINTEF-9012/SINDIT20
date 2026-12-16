@@ -24,6 +24,7 @@ from dotenv import dotenv_values
 REPO = Path(__file__).resolve().parents[2]
 SETUP = REPO / "setup.sh"
 ENV_EXAMPLE = REPO / ".env.example"
+COMPOSE = REPO / "docker-compose.yaml"
 
 SECRETS = {
     "KC_DB_PASSWORD": 48,
@@ -46,12 +47,13 @@ exit 0
 
 @pytest.fixture
 def checkout(tmp_path):
-    """A repository copy with setup.sh and .env.example, a frontend checkout
-    next to it, and a fake docker."""
+    """A repository copy with setup.sh, .env.example and docker-compose.yaml, a
+    frontend checkout next to it, and a fake docker."""
     repo = tmp_path / "sindit"
     repo.mkdir()
     shutil.copy(SETUP, repo / "setup.sh")
     shutil.copy(ENV_EXAMPLE, repo / ".env.example")
+    shutil.copy(COMPOSE, repo / "docker-compose.yaml")
     frontend = tmp_path / "sindit-frontend"
     frontend.mkdir()
     (frontend / "package.json").write_text("{}")
@@ -377,7 +379,16 @@ def test_profiles_without_use_keycloak_create_a_keycloak_user(checkout):
 
 
 @pytest.mark.parametrize(
-    "name", ["USE_KEYCLOAK", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES", "COMPOSE_FILE"]
+    "name",
+    [
+        "USE_KEYCLOAK",
+        "COMPOSE_PROFILES",
+        "COMPOSE_ENV_FILES",
+        "COMPOSE_FILE",
+        # Read by docker-compose.yaml, not named in .env.example.
+        "SINDIT_API_PUBLIC_URL",
+        "KC_DB_USERNAME",
+    ],
 )
 def test_settings_exported_in_the_shell_are_refused(checkout, name):
     result = run(checkout, extra_env={name: "x"})

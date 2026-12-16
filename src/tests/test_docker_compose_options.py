@@ -128,6 +128,15 @@ def test_backend_and_frontend_use_keycloak_on_the_compose_network():
     assert frontend["PUBLIC_USE_KEYCLOAK"] == backend["USE_KEYCLOAK"]
 
 
+def test_frontend_gets_the_backends_public_url_from_env():
+    """The dataspace form's default API URL (B9.2b): an EDC cannot reach the
+    internal http://sindit:9017. Empty (the default) is unset for the frontend,
+    which then falls back to PUBLIC_SINDIT_BACKEND_API as before."""
+    public = _environment("frontend")["PUBLIC_SINDIT_BACKEND_PUBLIC_URL"]
+    assert public == "${SINDIT_API_PUBLIC_URL:-}"
+    assert with_defaults(public) == ""
+
+
 def test_account_link_is_keycloaks_public_url():
     """The browser's Keycloak URL is the token issuer's (KC_HOSTNAME): the
     account link uses the same default."""
