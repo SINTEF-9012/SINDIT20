@@ -198,3 +198,31 @@ def test_a_round_trip_keeps_every_secret(kv, folder):
 def test_usage_errors(kv, folder, argv, token):
     path = file_vaults(folder, {}, {})
     assert run(argv, path, token=token)[0] == migrate.FAILED
+
+
+def test_a_vault_name_that_cannot_be_mirrored_refuses_before_writing(kv, folder):
+    kv.data["alice/%2e%2e"] = "legacy"
+    path = file_vaults(folder, {}, {"alice": {"a": "1"}})
+    code, _, err = run(["to-hashicorp"], path)
+    assert code == migrate.REFUSED and "no valid path segment" in err
+    assert not [c for c in kv.calls if c[0] in ("write", "delete")]
+
+
+def test_a_file_of_no_valid_username_refuses_before_writing(kv, folder):
+    path = file_vaults(folder, {}, {})
+    stray = FsVault(str(folder / "vault_%2e%2e.properties"))
+    stray.configs["x"] = "1"
+    stray._save()
+    kv.data["alice/a"] = "1"
+    code, _, err = run(["to-files"], path)
+    assert code == migrate.REFUSED and "named after no valid username" in err
+    assert not (folder / "vault_alice.properties").exists()
+
+
+def test_a_leftover_in_vault_fails_the_check(kv, folder, monkeypatch):
+    """The listing must match too: a delete that left the path is caught."""
+    kv.data["alice/old"] = "deleted since"
+    path = file_vaults(folder, {}, {"alice": {"a": "1"}})
+    monkeypatch.setattr(kv, "delete_metadata_and_all_versions", lambda path: None)
+    code, _, err = run(["to-hashicorp"], path)
+    assert code == migrate.REFUSED and "does not hold exactly" in err

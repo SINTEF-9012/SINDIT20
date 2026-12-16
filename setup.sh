@@ -35,9 +35,18 @@ VAULT_TOKEN_PERIOD=2592000
 tmp=
 saved=
 locked=
+# COMPOSE_PROFILES as it was before a move added the vault profile: put back
+# on any exit before the move has switched the store.
+restore_profiles=
 cleanup() {
     [ -z "$saved" ] || stty "$saved" 2>/dev/null || :
     [ -z "$tmp" ] || rm -f "$tmp"
+    if [ -n "$restore_profiles" ]; then
+        profiles_back=${restore_profiles#x}
+        restore_profiles=
+        env_set COMPOSE_PROFILES "$profiles_back" 2>/dev/null || :
+        [ -z "$tmp" ] || rm -f "$tmp"
+    fi
     [ -z "$locked" ] || rmdir "$LOCK" 2>/dev/null || :
 }
 trap cleanup EXIT
@@ -105,6 +114,12 @@ env_get() {
     case $value in
         \"*\") value=${value#\"} value=${value%\"} ;;
         \'*\') value=${value#\'} value=${value%\'} ;;
+        *)
+            # As Compose reads an unquoted value: a comment after a blank
+            # ends it, and blanks around it do not count.
+            value=${value%%[[:space:]]#*}
+            value=${value%"${value##*[![:space:]]}"}
+            ;;
     esac
     printf '%s' "$value"
 }
@@ -348,18 +363,27 @@ prepare_env() {
     # --vault or --file-vault: a store with secrets has them moved (once the
     # services run: move_secrets); an empty one is just switched.
     move=
-    if [ -n "$storage_wanted" ] && [ "$storage_wanted" != "$storage" ]; then
-        if [ -z "$new_env" ] || has_file_vault; then
-            move=$storage_wanted
-        else
-            storage=$storage_wanted
+    if [ -n "$storage_wanted" ] && [ -n "$new_env" ]; then
+        # Without .env, which store the backend used is unknown: never
+        # mirror one over the other.
+        if has_file_vault || [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ]; then
+            die "this folder has users' secrets (./data_sindit's file vault, or Vault's $VAULT_KEY_FILE) but no .env, so which store the backend used is unknown: restore .env from your backup, then run ./setup.sh $(storage_option "$storage_wanted") again."
         fi
+        storage=$storage_wanted
+    elif [ -n "$storage_wanted" ] && [ "$storage_wanted" != "$storage" ]; then
+        move=$storage_wanted
     elif [ -n "$storage_wanted" ]; then
         say "Users' secrets are in $(storage_name "$storage") already: nothing to move."
     fi
     # Everything that can refuse is asked before .env changes.
-    if [ -n "$move" ] && [ "$scope" = services-only ]; then
-        die "--vault and --file-vault move the secrets of the backend in Docker (./data_sindit), and --services-only runs none: see docs/install.md, Secrets."
+    if [ -n "$move" ]; then
+        if [ "$scope" = services-only ] || { env_has COMPOSE_PROFILES && ! has_profile backend; }; then
+            die "--vault and --file-vault move the secrets of the backend in Docker (./data_sindit), and --services-only runs none: see docs/install.md, Secrets."
+        fi
+        # The source must exist: never set up an empty Vault to move from.
+        if [ "$move" = files ] && [ ! -e "$VAULT_KEY_FILE" ]; then
+            die "--file-vault moves the secrets of HashiCorp Vault, but $VAULT_KEY_FILE (its key) is missing: restore it from your backup. Nothing changed."
+        fi
     fi
     new_secret=
     [ "$signin" != external ] || ask_client_secret
@@ -394,6 +418,15 @@ storage_name() {
         printf 'HashiCorp Vault'
     else
         printf 'the file vault'
+    fi
+}
+
+# storage_option vault|files: the option that chooses a store.
+storage_option() {
+    if [ "$1" = vault ]; then
+        printf -- '--vault'
+    else
+        printf -- '--file-vault'
     fi
 }
 
@@ -1021,12 +1054,22 @@ move_secrets() {
     else
         direction=to-files from=vault
     fi
+    # The store the running backend uses, as Compose read .env: the source.
+    in_use=$(docker compose exec -T sindit printenv USE_HASHICORP_VAULT 2>/dev/null) ||
+        die "could not ask the backend which store it uses (docker compose exec sindit): nothing moved."
+    case $in_use in
+        True | true | t | TRUE) in_use=vault ;;
+        *) in_use=files ;;
+    esac
+    [ "$in_use" = "$from" ] ||
+        die "the backend uses $(storage_name "$in_use"), not $(storage_name "$from") as .env seemed to say (check USE_HASHICORP_VAULT in .env): nothing moved."
     say "Moving users' secrets from $(storage_name "$from") to $(storage_name "$move"); the backend stops meanwhile..."
     docker compose stop sindit >/dev/null 2>&1 || die "the backend did not stop: nothing moved."
     if printf '%s\n' "$(env_get HASHICORP_TOKEN)" |
         docker compose run --rm --no-deps -T sindit python /app/sindit/common/vault/migrate.py "$direction"; then
         if [ "$move" = vault ]; then
             env_set USE_HASHICORP_VAULT true
+            restore_profiles=
         else
             env_set USE_HASHICORP_VAULT false
             set_profile vault off
@@ -1038,10 +1081,13 @@ move_secrets() {
             say "Vault keeps its copy (and .vault-unseal-key) until ./setup.sh reset; it is stopped."
         fi
     else
-        [ "$move" != vault ] || set_profile vault off
+        if [ "$move" = vault ]; then
+            restore_profiles=
+            set_profile vault off
+        fi
         warn "Nothing switched: the backend keeps $(storage_name "$from") (see above)."
         start_services
-        die "the secrets were not moved: see above, then run ./setup.sh --$([ "$move" = vault ] && echo vault || echo file-vault) again."
+        die "the secrets were not moved: see above, then run ./setup.sh $(storage_option "$move") again."
     fi
     start_services
 }
@@ -1053,8 +1099,12 @@ cmd_setup() {
     check_docker
     prepare_env
     check_frontend
-    # Vault runs, with the backend still on the file vault, until the move.
-    [ "$move" != vault ] || set_profile vault on
+    # Vault runs, with the backend still on the file vault, until the move;
+    # any exit before it switches puts COMPOSE_PROFILES back.
+    if [ "$move" = vault ]; then
+        restore_profiles=x$(env_get COMPOSE_PROFILES)
+        set_profile vault on
+    fi
     start_services build
     move_secrets
     create_first_user

@@ -108,9 +108,15 @@ class FileStore:
         """Write *source* so that the files hold exactly it; return how many
         secrets the files had that *source* has not (deleted)."""
         current = self.read()
+        foreign = [o for o in current if o is not None and not _valid_owner(o)]
+        if foreign:
+            raise Unmappable(
+                f"{len(foreign)} file(s) of the file vault are named after no "
+                "valid username, so it cannot be made to match (docs/install.md, "
+                "Secrets)"
+            )
         deleted = 0
-        owners = set(source) | {o for o in current if o is None or _valid_owner(o)}
-        for owner in owners:
+        for owner in set(source) | set(current):
             wanted = source.get(owner, {})
             had = current.get(owner, {})
             deleted += len(set(had) - set(wanted))
@@ -178,6 +184,12 @@ class VaultStore:
         """Write *source* so that Vault holds exactly it; return how many
         secrets Vault had that *source* has not (deleted, every version)."""
         wanted = _flatten(source)
+        _, invalid = self.paths()
+        if invalid:
+            raise Unmappable(
+                f"{invalid} name(s) in HashiCorp Vault are no valid path segment, "
+                "so it cannot be made to match (docs/install.md, Secrets)"
+            )
         for path, value in wanted.items():
             if self.vault.resolveSecret(path) != value:
                 self.vault.storeSecret(path, value)
@@ -186,6 +198,15 @@ class VaultStore:
         for path in extra:
             self.kv.delete_metadata_and_all_versions(path=path)
         return len(extra)
+
+    def holds_exactly(self, source: Secrets) -> bool:
+        """Whether Vault lists exactly the paths of *source* (also none only
+        deleted, and none of an invalid name) with its values."""
+        wanted = _flatten(source)
+        paths, invalid = self.paths()
+        if invalid or sorted(paths) != sorted(wanted):
+            return False
+        return all(self.vault.resolveSecret(p) == v for p, v in wanted.items())
 
 
 # ---- moving ----------------------------------------------------------------
@@ -240,8 +261,7 @@ def to_hashicorp(files: FileStore, vault: VaultStore) -> tuple[int, int]:
     source = files.read()
     check_for_vault(source)
     deleted = vault.mirror(source)
-    copied, _ = vault.read()
-    if _flatten(copied) != _flatten(source):
+    if not vault.holds_exactly(source):
         raise Mismatch("HashiCorp Vault does not hold exactly the file vault's secrets")
     return len(_flatten(source)), deleted
 
@@ -254,8 +274,7 @@ def to_files(vault: VaultStore, files: FileStore) -> tuple[int, int]:
             "vault cannot hold (docs/install.md, Secrets)"
         )
     deleted = files.mirror(source)
-    copied = {o: v for o, v in files.read().items() if o is None or _valid_owner(o)}
-    if _nonempty(copied) != _nonempty(source):
+    if _nonempty(files.read()) != _nonempty(source):
         raise Mismatch("The file vault does not hold exactly HashiCorp Vault's secrets")
     return len(_flatten(source)), deleted
 
