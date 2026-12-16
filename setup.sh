@@ -35,9 +35,18 @@ VAULT_TOKEN_PERIOD=2592000
 tmp=
 saved=
 locked=
+# COMPOSE_PROFILES as it was before a move added the vault profile: put back
+# on any exit before the move has switched the store.
+restore_profiles=
 cleanup() {
     [ -z "$saved" ] || stty "$saved" 2>/dev/null || :
     [ -z "$tmp" ] || rm -f "$tmp"
+    if [ -n "$restore_profiles" ]; then
+        profiles_back=${restore_profiles#x}
+        restore_profiles=
+        env_set COMPOSE_PROFILES "$profiles_back" 2>/dev/null || :
+        [ -z "$tmp" ] || rm -f "$tmp"
+    fi
     [ -z "$locked" ] || rmdir "$LOCK" 2>/dev/null || :
 }
 trap cleanup EXIT
@@ -65,6 +74,10 @@ Options (without any, a new .env gets everything with Keycloak, an existing
   --no-frontend         no frontend: for API use, or a frontend run elsewhere
   --services-only       GraphDB (and Keycloak) only; prints how to run the
                         backend and the frontend from the checkouts
+  --vault               users' secrets in HashiCorp Vault (a new .env's
+                        default): moves those of the file vault there
+  --file-vault          users' secrets in the file vault (./data_sindit):
+                        moves those of HashiCorp Vault there
   -h, --help            this text
 
 Commands:
@@ -99,8 +112,15 @@ env_get() {
         done <.env
     fi
     case $value in
-        \"*\") value=${value#\"} value=${value%\"} ;;
-        \'*\') value=${value#\'} value=${value%\'} ;;
+        # Quoted: up to the closing quote (a comment may follow).
+        \"*) value=${value#\"} value=${value%%\"*} ;;
+        \'*) value=${value#\'} value=${value%%\'*} ;;
+        *)
+            # As Compose reads an unquoted value: a comment after a blank
+            # ends it, and blanks around it do not count.
+            value=${value%%[[:space:]]#*}
+            value=${value%"${value##*[![:space:]]}"}
+            ;;
     esac
     printf '%s' "$value"
 }
@@ -328,10 +348,13 @@ prepare_env() {
     storage=vault
     if [ -n "$new_env" ] && has_file_vault; then
         storage=files
-        say "./data_sindit has a file vault: its secrets stay there (USE_HASHICORP_VAULT=false)."
+        [ "$storage_wanted" = vault ] ||
+            say "./data_sindit has a file vault: its secrets stay there (USE_HASHICORP_VAULT=false; ./setup.sh --vault moves them to HashiCorp Vault)."
     fi
+    vault_on_before=
     if [ -z "$new_env" ]; then
         chmod 600 .env
+        has_profile vault && vault_on_before=1
         old_signin=$(current_signin)
         old_url=$(env_get KEYCLOAK_SERVER_URL)
         uses_vault || storage=files
@@ -340,7 +363,46 @@ prepare_env() {
             env_has COMPOSE_PROFILES && scope=$(current_scope)
         fi
     fi
+    # --vault or --file-vault: a store with secrets has them moved (once the
+    # services run: move_secrets); an empty one is just switched.
+    move=
+    if [ -n "$storage_wanted" ] && [ -n "$new_env" ]; then
+        # Without .env, which store the backend used is unknown: never
+        # mirror one over the other.
+        volume=$(vault_volume) ||
+            die "Docker did not say whether this project has a Vault volume (docker volume ls): nothing changed, run ./setup.sh again."
+        if has_file_vault || [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ] || [ -n "$volume" ]; then
+            die "this folder has users' secrets (./data_sindit's file vault, or Vault's $VAULT_KEY_FILE) but no .env, so which store the backend used is unknown: restore .env from your backup, then run ./setup.sh $(storage_option "$storage_wanted") again."
+        fi
+        storage=$storage_wanted
+    elif [ -n "$storage_wanted" ]; then
+        # The services Compose runs must be those setup reads from
+        # COMPOSE_PROFILES (a variable, or export, would differ).
+        compose_profiles_match ||
+            die "Compose reads COMPOSE_PROFILES in .env differently from setup.sh (write it as NAME=a,b,c, without export, quotes or variables): nothing changed."
+        # The store as Compose reads the current .env must be setup's view,
+        # before deciding anything: never move from (or skip moving out of)
+        # a store the backend does not use.
+        effective=$(compose_store) ||
+            die "Compose could not read the backend's store from .env (docker compose config): nothing changed. Run ./setup.sh first, then $(storage_option "$storage_wanted")."
+        [ "$effective" = "$storage" ] ||
+            die "Compose reads USE_HASHICORP_VAULT in .env differently from setup.sh (write it as true or false, without quotes, a comment or a variable): nothing changed."
+    fi
+    if [ -n "$storage_wanted" ] && [ -z "$new_env" ] && [ "$storage_wanted" != "$storage" ]; then
+        move=$storage_wanted
+    elif [ -n "$storage_wanted" ] && [ -z "$new_env" ]; then
+        say "Users' secrets are in $(storage_name "$storage") already: nothing to move."
+    fi
     # Everything that can refuse is asked before .env changes.
+    if [ -n "$move" ]; then
+        if [ "$scope" = services-only ] || { env_has COMPOSE_PROFILES && ! has_profile backend; }; then
+            die "--vault and --file-vault move the secrets of the backend in Docker (./data_sindit), and --services-only runs none: see docs/install.md, Secrets."
+        fi
+        # The source must exist: never set up an empty Vault to move from.
+        if [ "$move" = files ] && [ ! -e "$VAULT_KEY_FILE" ]; then
+            die "--file-vault moves the secrets of HashiCorp Vault, but $VAULT_KEY_FILE (its key) is missing: restore it from your backup. Nothing changed."
+        fi
+    fi
     new_secret=
     [ "$signin" != external ] || ask_client_secret
     # A new .env for existing data: which sign-in made it is unknown.
@@ -368,9 +430,71 @@ prepare_env() {
     set_client_secret
 }
 
+# storage_name vault|files: how the messages name a store.
+storage_name() {
+    if [ "$1" = vault ]; then
+        printf 'HashiCorp Vault'
+    else
+        printf 'the file vault'
+    fi
+}
+
+# compose_store: vault or files, as Compose gives USE_HASHICORP_VAULT to the
+# backend with the current .env (the backend's test: True, true, t, TRUE).
+compose_store() {
+    rendered=$(docker compose --profile backend config sindit 2>/dev/null) || return 1
+    value=$(printf '%s\n' "$rendered" |
+        sed -n 's/^ *USE_HASHICORP_VAULT: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' | head -n 1)
+    case $value in
+        True | true | t | TRUE) printf vault ;;
+        *) printf files ;;
+    esac
+}
+
+# compose_profiles_match: whether the services Compose runs with the current
+# .env are those of the profiles setup.sh reads there.
+compose_profiles_match() {
+    services=$(docker compose config --services 2>/dev/null) || return 1
+    services=$(printf '%s\n' "$services" | sort | tr '\n' ' ')
+    expected=graphdb
+    ! has_profile vault || expected="$expected vault vault-unseal"
+    ! has_profile keycloak || expected="$expected keycloak"
+    ! has_profile backend || expected="$expected sindit"
+    ! has_profile frontend || expected="$expected frontend"
+    # shellcheck disable=SC2086 # a list of service names
+    expected=$(printf '%s\n' $expected | sort | tr '\n' ' ')
+    [ "$services" = "$expected" ]
+}
+
+# storage_option vault|files: the option that chooses a store.
+storage_option() {
+    if [ "$1" = vault ]; then
+        printf -- '--vault'
+    else
+        printf -- '--file-vault'
+    fi
+}
+
+# set_profile NAME on|off: adds NAME to COMPOSE_PROFILES in .env, or removes it.
+set_profile() {
+    rest=
+    old_ifs=$IFS
+    IFS=,
+    for name in $(env_get COMPOSE_PROFILES); do
+        [ -z "$name" ] || [ "$name" = "$1" ] || rest=${rest:+$rest,}$name
+    done
+    IFS=$old_ifs
+    [ "$2" = off ] || rest=$1${rest:+,$rest}
+    env_set COMPOSE_PROFILES "$rest"
+}
+
 apply_option() {
     profiles=
-    [ "$storage" != vault ] || profiles=vault
+    # Vault runs with its store; one that ran before keeps running (a move
+    # back to it, or one that failed, finds it).
+    if [ "$storage" = vault ] || [ -n "$vault_on_before" ]; then
+        profiles=vault
+    fi
     [ "$signin" != keycloak ] || profiles=${profiles:+$profiles,}keycloak
     case $scope in
         all) profiles=${profiles:+$profiles,}backend,frontend ;;
@@ -655,8 +779,12 @@ vault_state() {
 # vault_volume: the volume of this Compose project that Vault keeps its data
 # in, if it exists (empty otherwise). Fails when Docker cannot say.
 vault_volume() {
+    # Placeholders for the secrets Compose requires (only the project name is
+    # read), so that this works before .env exists too.
     # shellcheck disable=SC2086 # the profile options
-    config=$(docker compose $ALL_PROFILES config --format json 2>/dev/null) || return 1
+    config=$(KC_DB_PASSWORD=x KC_BOOTSTRAP_ADMIN_USERNAME=x \
+        KC_BOOTSTRAP_ADMIN_PASSWORD=x KEYCLOAK_CLIENT_SECRET=x \
+        docker compose $ALL_PROFILES config --format json 2>/dev/null) || return 1
     project=$(printf '%s\n' "$config" | sed -n 's/^  "name": "\([^"]*\)",$/\1/p' | head -n 1)
     [ -n "$project" ] || return 1
     docker volume ls -q --filter "label=com.docker.compose.project=$project" \
@@ -967,6 +1095,57 @@ need_env() {
     [ -f .env ] || die "no .env here: run ./setup.sh first."
 }
 
+# move_secrets: with --vault or --file-vault on a store with secrets, moves
+# them (the backend stopped) in a one-off backend container, the backend's
+# Vault token on its standard input: the target ends up with exactly the
+# source's secrets, each read back (common/vault/migrate.py). Only then is
+# USE_HASHICORP_VAULT switched; the source stays as it is.
+move_secrets() {
+    [ -n "$move" ] || return 0
+    if [ "$move" = vault ]; then
+        direction=to-hashicorp from=files
+    else
+        direction=to-files from=vault
+    fi
+    # The store the running backend uses, as Compose read .env: the source.
+    in_use=$(docker compose exec -T sindit printenv USE_HASHICORP_VAULT 2>/dev/null) ||
+        die "could not ask the backend which store it uses (docker compose exec sindit): nothing moved."
+    case $in_use in
+        True | true | t | TRUE) in_use=vault ;;
+        *) in_use=files ;;
+    esac
+    [ "$in_use" = "$from" ] ||
+        die "the backend uses $(storage_name "$in_use"), not $(storage_name "$from") as .env seemed to say (check USE_HASHICORP_VAULT in .env): nothing moved."
+    say "Moving users' secrets from $(storage_name "$from") to $(storage_name "$move"); the backend stops meanwhile..."
+    docker compose stop sindit >/dev/null 2>&1 || die "the backend did not stop: nothing moved."
+    if printf '%s\n' "$(env_get HASHICORP_TOKEN)" |
+        docker compose run --rm --no-deps -T sindit python /app/sindit/common/vault/migrate.py "$direction"; then
+        if [ "$move" = vault ]; then
+            env_set USE_HASHICORP_VAULT true
+            restore_profiles=
+        else
+            env_set USE_HASHICORP_VAULT false
+            set_profile vault off
+        fi
+        say "The backend now uses $(storage_name "$move")."
+        if [ "$move" = vault ]; then
+            say "The file vault's files stay in ./data_sindit until you delete them (docs/install.md, Secrets)."
+        else
+            say "Vault keeps its copy (and .vault-unseal-key) until ./setup.sh reset; it is stopped."
+        fi
+    else
+        if [ "$move" = vault ]; then
+            # The profiles as they were (Vault may have run before).
+            env_set COMPOSE_PROFILES "${restore_profiles#x}"
+            restore_profiles=
+        fi
+        warn "Nothing switched: the backend keeps $(storage_name "$from") (see above)."
+        start_services
+        die "the secrets were not moved: see above, then run ./setup.sh $(storage_option "$move") again."
+    fi
+    start_services
+}
+
 cmd_setup() {
     [ -f .env.example ] || die ".env.example is missing: run this from the sindit checkout."
     check_no_overrides
@@ -974,7 +1153,14 @@ cmd_setup() {
     check_docker
     prepare_env
     check_frontend
+    # Vault runs, with the backend still on the file vault, until the move;
+    # any exit before it switches puts COMPOSE_PROFILES back.
+    if [ "$move" = vault ]; then
+        restore_profiles=x$(env_get COMPOSE_PROFILES)
+        set_profile vault on
+    fi
     start_services build
+    move_secrets
     create_first_user
     print_urls
     print_commands
@@ -1078,6 +1264,7 @@ signin=keycloak
 scope=all
 keycloak_url=
 option_given=
+storage_wanted=
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help)
@@ -1101,6 +1288,13 @@ while [ $# -gt 0 ]; do
                 die "--no-frontend and --services-only exclude each other."
             scope=${1#--} option_given=1
             ;;
+        --vault | --file-vault)
+            wanted=vault
+            [ "$1" = --vault ] || wanted=files
+            [ -z "$storage_wanted" ] || [ "$storage_wanted" = "$wanted" ] ||
+                die "--vault and --file-vault exclude each other."
+            storage_wanted=$wanted
+            ;;
         start | stop | status | reset)
             [ "$command" = setup ] || die "one command at a time."
             command=$1
@@ -1122,7 +1316,7 @@ if [ "$signin" = external ]; then
     esac
     keycloak_url=${keycloak_url%/}
 fi
-[ "$command" = setup ] || [ -z "$option_given" ] ||
+[ "$command" = setup ] || [ -z "$option_given$storage_wanted" ] ||
     die "options are for the set-up only (./setup.sh [option...])."
 case $command in
     setup) cmd_setup ;;

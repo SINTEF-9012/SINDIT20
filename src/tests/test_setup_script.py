@@ -70,6 +70,30 @@ case "$*" in
     *"config --format json"*) printf '{\\n  "name": "sindit",\\n  "x": 1\\n}\\n' ;;
     "volume ls -q"*) [ ! -e "$FAKE_VAULT" ] || echo sindit_vault_data ;;
     *" down --volumes"*) rm -f "$FAKE_VAULT" ;;
+    *"config --services"*)
+        if [ -n "${FAKE_COMPOSE_SERVICES:-}" ]; then
+            printf '%s\\n' $FAKE_COMPOSE_SERVICES
+        else
+            echo graphdb
+            profiles=$(sed -n 's/^COMPOSE_PROFILES=//p' .env | tail -n 1)
+            for p in $(echo "$profiles" | tr , ' '); do
+                case $p in
+                    vault) printf 'vault\\nvault-unseal\\n' ;;
+                    keycloak) echo keycloak ;;
+                    backend) echo sindit ;;
+                    frontend) echo frontend ;;
+                esac
+            done
+        fi ;;
+    *"config sindit"*)
+        v=${FAKE_COMPOSE_STORE:-$(sed -n 's/^USE_HASHICORP_VAULT=//p' .env | tail -n 1 |
+            sed 's/[[:space:]]*#.*//; s/"//g')}
+        echo "      USE_HASHICORP_VAULT: \\"${v:-false}\\"" ;;
+    *"printenv USE_HASHICORP_VAULT"*)
+        if [ -n "${FAKE_BACKEND_STORE:-}" ]; then echo "$FAKE_BACKEND_STORE"
+        else sed -n 's/^USE_HASHICORP_VAULT=//p' .env | tail -n 1; fi ;;
+    *"migrate.py"*)
+        cat >> "$FAKE_VAULT.migrate"; exit "${FAKE_MIGRATE_EXIT:-0}" ;;
     *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
     *"first_account.py has-accounts"*)
         if [ -e "$FAKE_ACCOUNTS" ]; then echo accounts; else echo none; fi ;;
@@ -1110,3 +1134,276 @@ def test_admin_script_reads_the_keys_from_vaults_init_answer(tmp_path):
     result, _ = run_admin(tmp_path, "init", "\n")
     assert result.returncode == 0, result.stderr
     assert result.stdout == "a2V5PQ==\nhvs.root-from-init\n"
+
+
+# ---- Moving secrets: --vault and --file-vault (B9.8b, decisions 56-58) ----
+
+FILE_VAULT_ENV = "COMPOSE_PROFILES=keycloak,backend,frontend\n"
+
+
+def _index(calls, text):
+    return next(i for i, c in enumerate(calls) if text in c)
+
+
+def test_vault_moves_the_file_vaults_secrets_then_switches(checkout):
+    (checkout / ".env").write_text(FILE_VAULT_ENV)
+    result = run(checkout, "--vault")
+    assert result.returncode == 0, result.stderr
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "vault,keycloak,backend,frontend"
+    assert env["USE_HASHICORP_VAULT"] == "true"
+    assert "USE_KEYCLOAK" not in env  # the sign-in is left as it was
+    calls = docker_calls(checkout)
+    stop = _index(calls, "compose stop sindit")
+    move = _index(calls, "migrate.py to-hashicorp")
+    assert "run --rm --no-deps -T sindit" in calls[move]
+    up = max(i for i, c in enumerate(calls) if c.startswith("compose up -d --wait"))
+    assert _index(calls, "vault-admin configure") < stop < move < up
+    # The backend's token on the helper's standard input, never its command.
+    token = env["HASHICORP_TOKEN"]
+    assert (checkout.parent / "vault.state.migrate").read_text() == token + "\n"
+    assert token not in "\n".join(calls)
+    assert "stay in ./data_sindit until you delete them" in result.stdout
+
+
+def test_a_failed_move_switches_nothing(checkout):
+    (checkout / ".env").write_text(FILE_VAULT_ENV)
+    result = run(checkout, "--vault", extra_env={"FAKE_MIGRATE_EXIT": "1"})
+    assert result.returncode == 1
+    assert "Nothing switched: the backend keeps the file vault" in result.stderr
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    assert env.get("USE_HASHICORP_VAULT", "false") == "false"
+    # The backend runs again, on the file vault; Vault stopped.
+    calls = docker_calls(checkout)
+    move = _index(calls, "migrate.py")
+    assert any(c.startswith("compose up -d --wait") for c in calls[move:])
+    assert any(" stop vault vault-unseal" in c for c in calls[move:])
+
+
+def test_file_vault_moves_vaults_secrets_back(checkout):
+    assert run(checkout).returncode == 0
+    keys = (checkout / ".vault-unseal-key").read_text()
+    result = run(checkout, "--file-vault")
+    assert result.returncode == 0, result.stderr
+    env = env_of(checkout)
+    assert env["USE_HASHICORP_VAULT"] == "false"
+    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    calls = docker_calls(checkout)
+    move = _index(calls, "migrate.py to-files")
+    assert any(" stop vault vault-unseal" in c for c in calls[move:])
+    # Vault's data and key file are kept (a later --vault mirrors into it).
+    assert (checkout / ".vault-unseal-key").read_text() == keys
+    # Back again: Vault set up before, nothing initialised anew.
+    result = run(checkout, "--vault")
+    assert result.returncode == 0, result.stderr
+    assert env_of(checkout)["USE_HASHICORP_VAULT"] == "true"
+    assert sum("vault-admin init" in c for c in docker_calls(checkout)) == 1
+    assert sum("migrate.py to-hashicorp" in c for c in docker_calls(checkout)) == 1
+
+
+def test_switching_to_the_store_in_use_moves_nothing(checkout):
+    assert run(checkout).returncode == 0
+    result = run(checkout, "--vault")
+    assert result.returncode == 0
+    assert "in HashiCorp Vault already" in result.stdout
+    assert not any("migrate.py" in c for c in docker_calls(checkout))
+
+
+def test_a_new_installation_with_the_file_vault_moves_nothing(checkout):
+    result = run(checkout, "--file-vault")
+    assert result.returncode == 0, result.stderr
+    env = env_of(checkout)
+    assert env["USE_HASHICORP_VAULT"] == "false"
+    assert env["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+    calls = docker_calls(checkout)
+    assert not any("migrate.py" in c or "exec -T vault" in c for c in calls)
+    assert not (checkout / ".vault-unseal-key").exists()
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--vault", "--file-vault"], "exclude each other"),
+        (["start", "--vault"], "options are for the set-up only"),
+        (["--vault", "--services-only"], "runs none"),
+    ],
+)
+def test_store_options_that_are_refused(checkout, args, message):
+    (checkout / ".env").write_text(FILE_VAULT_ENV)
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, *args)
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    assert not any("migrate.py" in c for c in docker_calls(checkout))
+
+
+def test_a_commented_setting_is_read_as_compose_reads_it(checkout):
+    """USE_HASHICORP_VAULT=true with a comment is true for Compose: --vault
+    must not mirror the (stale) file vault over the Vault in use."""
+    assert run(checkout).returncode == 0
+    _set_env(checkout, "USE_HASHICORP_VAULT", "true   # the current store")
+    result = run(checkout, "--vault")
+    assert result.returncode == 0, result.stderr
+    assert "in HashiCorp Vault already" in result.stdout
+    assert not any("migrate.py" in c for c in docker_calls(checkout))
+
+
+def test_the_backends_own_store_must_be_the_source(checkout):
+    (checkout / ".env").write_text(FILE_VAULT_ENV)
+    result = run(checkout, "--vault", extra_env={"FAKE_BACKEND_STORE": "True"})
+    assert result.returncode == 1
+    assert "the backend uses HashiCorp Vault" in result.stderr
+    calls = docker_calls(checkout)
+    assert not any("migrate.py" in c or "stop sindit" in c for c in calls)
+    # The vault profile added for the move is taken out again.
+    assert env_of(checkout)["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+
+
+def test_a_failed_build_puts_the_profiles_back(checkout):
+    (checkout / ".env").write_text(FILE_VAULT_ENV)
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace("exit 0", 'case "$*" in "compose build") exit 1 ;; esac')
+    )
+    result = run(checkout, "--vault")
+    assert result.returncode == 1
+    assert env_of(checkout)["COMPOSE_PROFILES"] == "keycloak,backend,frontend"
+
+
+@pytest.mark.parametrize("data", ["file-vault", "key-file"])
+def test_without_env_a_store_option_never_guesses_the_source(checkout, data):
+    if data == "file-vault":
+        (checkout / "data_sindit").mkdir()
+        (checkout / "data_sindit" / "vault.properties").write_text("")
+    else:
+        (checkout / ".vault-unseal-key").write_text("k\nr\n")
+    for option in ("--vault", "--file-vault"):
+        result = run(checkout, option)
+        assert result.returncode == 1
+        assert "which store the backend used is unknown" in result.stderr
+        assert not (checkout / ".env").exists()
+
+
+def test_file_vault_needs_the_vault_to_move_from(checkout):
+    """An .env on Vault, but no Vault set up here: never set up an empty
+    Vault and mirror it over the file vault."""
+    text = ENV_EXAMPLE.read_text()
+    (checkout / ".env").write_text(text)
+    before = (checkout / ".env").read_bytes()
+    result = run(checkout, "--file-vault")
+    assert result.returncode == 1
+    assert ".vault-unseal-key (its key) is missing" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    assert not any("vault-admin" in c for c in docker_calls(checkout))
+
+
+def test_a_services_only_installation_moves_nothing(checkout):
+    (checkout / ".env").write_text("COMPOSE_PROFILES=keycloak\n")
+    result = run(checkout, "--no-frontend", "--vault")
+    assert result.returncode == 1
+    assert "--services-only runs none" in result.stderr
+    assert not any("migrate.py" in c for c in docker_calls(checkout))
+
+
+def test_a_quoted_commented_setting_is_read_as_compose_reads_it(checkout):
+    assert run(checkout).returncode == 0
+    _set_env(checkout, "USE_HASHICORP_VAULT", '"true" # the current store')
+    result = run(checkout, "--no-frontend", "--vault")
+    assert result.returncode == 0, result.stderr
+    assert "in HashiCorp Vault already" in result.stdout
+    assert not any("migrate.py" in c for c in docker_calls(checkout))
+
+
+def test_setup_and_compose_must_read_the_store_alike(checkout):
+    """Before .env changes: if Compose gives the backend another store than
+    setup.sh reads, nothing is moved (nor .env rewritten)."""
+    (checkout / ".env").write_text(FILE_VAULT_ENV)
+    before = (checkout / ".env").read_bytes()
+    result = run(
+        checkout, "--no-frontend", "--vault", extra_env={"FAKE_COMPOSE_STORE": "true"}
+    )
+    assert result.returncode == 1
+    assert "reads USE_HASHICORP_VAULT in .env differently" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    assert not any("compose up" in c for c in docker_calls(checkout))
+
+
+def test_without_env_a_vault_volume_counts_as_secrets(checkout):
+    (checkout.parent / "vault.state").write_text("sealed\n")
+    result = run(checkout, "--file-vault")
+    assert result.returncode == 1
+    assert "which store the backend used is unknown" in result.stderr
+    assert not (checkout / ".env").exists()
+
+
+def test_a_failed_move_keeps_a_vault_that_ran_before(checkout):
+    (checkout / ".env").write_text(
+        "COMPOSE_PROFILES=vault,keycloak,backend,frontend\nUSE_HASHICORP_VAULT=false\n"
+    )
+    result = run(checkout, "--vault", extra_env={"FAKE_MIGRATE_EXIT": "1"})
+    assert result.returncode == 1
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "vault,keycloak,backend,frontend"
+    assert env["USE_HASHICORP_VAULT"] == "false"
+    calls = docker_calls(checkout)
+    move = _index(calls, "migrate.py")
+    assert not any(" stop vault vault-unseal" in c for c in calls[move:])
+
+
+def test_a_store_setup_cannot_read_stops_also_without_a_move(checkout):
+    """Compose takes USE_HASHICORP_VAULT=${USE_KEYCLOAK} as true; setup
+    reads it as false: --file-vault must not switch without moving."""
+    assert run(checkout).returncode == 0
+    _set_env(checkout, "USE_HASHICORP_VAULT", "${USE_KEYCLOAK}")
+    before = (checkout / ".env").read_bytes()
+    result = run(
+        checkout,
+        "--no-frontend",
+        "--file-vault",
+        extra_env={"FAKE_COMPOSE_STORE": "true"},
+    )
+    assert result.returncode == 1
+    assert "reads USE_HASHICORP_VAULT in .env differently" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+
+
+def test_a_failed_move_with_other_options_keeps_a_running_vault(checkout):
+    (checkout / ".env").write_text(
+        "COMPOSE_PROFILES=vault,keycloak,backend,frontend\nUSE_HASHICORP_VAULT=false\n"
+    )
+    result = run(
+        checkout, "--no-frontend", "--vault", extra_env={"FAKE_MIGRATE_EXIT": "1"}
+    )
+    assert result.returncode == 1
+    env = env_of(checkout)
+    assert env["COMPOSE_PROFILES"] == "vault,keycloak,backend"
+    assert env["USE_HASHICORP_VAULT"] == "false"
+    calls = docker_calls(checkout)
+    move = _index(calls, "migrate.py")
+    assert not any(" stop vault vault-unseal" in c for c in calls[move:])
+
+
+def test_profiles_with_a_variable_are_refused_for_a_move(checkout):
+    """Compose expands ${...} in COMPOSE_PROFILES; setup reads it literally,
+    so its rollback could not keep a Vault the expansion runs."""
+    (checkout / ".env").write_text(
+        "COMPOSE_PROFILES=backend,${EXTRA_PROFILE:-vault}\nUSE_HASHICORP_VAULT=false\n"
+    )
+    before = (checkout / ".env").read_bytes()
+    compose_runs = {"FAKE_COMPOSE_SERVICES": "graphdb sindit vault vault-unseal"}
+    result = run(checkout, "--no-frontend", "--vault", extra_env=compose_runs)
+    assert result.returncode == 1
+    assert "reads COMPOSE_PROFILES in .env differently" in result.stderr
+    assert (checkout / ".env").read_bytes() == before
+    # So is an exported assignment, which setup.sh does not read.
+    (checkout / ".env").write_text(
+        "export COMPOSE_PROFILES=vault,backend\nUSE_HASHICORP_VAULT=false\n"
+    )
+    result = run(checkout, "--no-frontend", "--vault", extra_env=compose_runs)
+    assert result.returncode == 1
+    assert "reads COMPOSE_PROFILES in .env differently" in result.stderr
+    assert not any(
+        "compose up" in c or "migrate.py" in c for c in docker_calls(checkout)
+    )
