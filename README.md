@@ -70,7 +70,7 @@ What runs where (host ports in `.env`; every port is published on `127.0.0.1` on
 | Option | `.env` | Sign-in |
 |---|---|---|
 | Everything, with Keycloak (default; `./setup.sh`) | `COMPOSE_PROFILES=keycloak,backend,frontend` | Keycloak in Docker |
-| Everything, without Keycloak (`./setup.sh --accounts`) | `COMPOSE_PROFILES=backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json`: `setup.sh` asks for the first one (username, password twice) and adds it; more as in [Add a user](#add-a-user) (restart the backend after adding one) |
+| Everything, without Keycloak (`./setup.sh --accounts`) | `COMPOSE_PROFILES=backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json`: add the first one as in [Add a user](#add-a-user), then restart the backend (`docker compose restart sindit`) |
 | Everything, with your own Keycloak (`./setup.sh --keycloak-url <url>`) | `COMPOSE_PROFILES=backend,frontend`; `KEYCLOAK_SERVER_URL` (the URL the backend container reaches it at; `http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`); `KC_HOSTNAME` (its public URL, for the account link; `setup.sh` sets the URL given unless one is set); `KEYCLOAK_CLIENT_SECRET` (its `sindit` client's secret: `setup.sh` asks for it, Enter keeps the one in `.env`) | that Keycloak, with the realm of `keycloak/import` or one set up as `keycloak/README.md` says; add users there |
 | Backend only (`./setup.sh --no-frontend`, with `--accounts` or `--keycloak-url` too) | `COMPOSE_PROFILES=keycloak,backend`, or `backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
 | Services only, development (`./setup.sh --services-only`, prints the commands below) | `COMPOSE_PROFILES=keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts, as below |
@@ -339,7 +339,7 @@ A database property (`POST /kg/database_property`) on a PostgreSQL connection re
 ---
 
 ### Add a user
-With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally (see [Local account](#local-account)). `./setup.sh --accounts` adds the first account of a new Docker installation and restarts the backend. To add one, create a bcrypt hash of its password with the script, which asks for the password without showing it (see [Local account](#local-account)):
+With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally (see [Local account](#local-account)). To add one, create a bcrypt hash of its password with the script, which asks for the password without showing it (see [Local account](#local-account)):
 
 ```bash
 # local checkout

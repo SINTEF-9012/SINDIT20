@@ -35,7 +35,6 @@ printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 case "$*" in
     "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
     *"exec -T keycloak"*) [ -t 0 ] || cat >/dev/null; echo 1 ;;
-    *"exec -T sindit"*) [ -t 0 ] || cat >/dev/null ;;
 esac
 exit 0
 """
@@ -408,9 +407,16 @@ def test_secrets_never_reach_a_command_line(checkout):
     assert run(checkout, "--accounts").returncode == 0
     env = env_of(checkout)
     calls = "\n".join(docker_calls(checkout))
-    assert "exec -T keycloak" in calls and "exec -T sindit" in calls
+    assert "exec -T keycloak" in calls
     for name in SECRETS:
         assert env[name] not in calls, name
+
+
+def test_accounts_file_option_says_how_to_add_an_account(checkout):
+    result = run(checkout, "--accounts")
+    assert result.returncode == 0, result.stderr
+    assert "README, Add a user" in result.stdout
+    assert not any("exec" in c for c in docker_calls(checkout))
 
 
 def test_help_lists_options_and_commands(checkout):
