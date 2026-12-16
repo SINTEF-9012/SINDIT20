@@ -44,27 +44,36 @@ Running `./setup.sh` again is safe: an existing `.env` is kept (only missing val
    chmod 600 .env
    mkdir -p -m 700 data_sindit
    ```
-3. Set up Vault, or use the file vault instead. For the file vault, set `USE_HASHICORP_VAULT=false` and remove `vault` from `COMPOSE_PROFILES` in `.env`, and go on with step 4. For Vault (each command that needs a key or token asks for it, not shown):
-   1. Create the key file, for your user only: `install -m 600 /dev/null .vault-unseal-key`.
-   2. Start Vault and initialise it with one key share:
+3. Set up Vault, or use the file vault instead. For the file vault, set `USE_HASHICORP_VAULT=false` and remove `vault` from `COMPOSE_PROFILES` in `.env`, and go on with step 4. For Vault (every command that needs a key or token asks for it, not shown):
+   1. Start Vault and check that it is new: `vault status` must say `Initialized false` (if it says `true`, Vault was set up before: its key is in `.vault-unseal-key`; go on with step 4):
       ```bash
       docker compose up -d vault
+      docker compose exec vault vault status
+      ```
+   2. Create the key file, for your user only; this fails if it exists, so an earlier key is never overwritten:
+      ```bash
+      (umask 077 && set -C && : > .vault-unseal-key)
+      ```
+   3. Initialise Vault with one key share, then, with an editor, write the `Unseal Key 1` it printed on the first line of `.vault-unseal-key` and the `Initial Root Token` on the second. It is the only copy: without the key, Vault's secrets are lost.
+      ```bash
       docker compose exec vault vault operator init -key-shares=1 -key-threshold=1
       ```
-      With an editor, write the `Unseal Key 1` it printed on the first line of `.vault-unseal-key` and the `Initial Root Token` on the second. It is the only copy: without the key, Vault's secrets are lost.
-   3. Unseal it, sign in with the root token, create SINDIT's KV mount, its policy and the backend's token (see [HashiCorp Vault token](configuration.md#hashicorp-vault-token)), and sign out again:
+   4. Unseal it, then open a shell in its container. There, read the root token into a variable of that shell only (nothing is stored), create SINDIT's KV mount, its policy and the backend's token (see [HashiCorp Vault token](configuration.md#hashicorp-vault-token)), and leave the shell:
       ```bash
       docker compose exec vault vault operator unseal
-      docker compose exec vault vault login
-      docker compose exec vault vault secrets enable -path=secret -version=2 kv
-      docker compose exec -T vault vault policy write sindit - <<'EOF'
+      docker compose exec vault sh
+      ```
+      ```sh
+      stty -echo; read -r VAULT_TOKEN; stty echo; export VAULT_TOKEN   # paste the root token
+      vault secrets enable -path=secret -version=2 kv
+      vault policy write sindit - <<'EOF'
       path "secret/data/*"     { capabilities = ["create", "read", "update", "delete"] }
       path "secret/metadata/*" { capabilities = ["list", "read", "delete"] }
       EOF
-      docker compose exec vault vault token create -policy=sindit -period=720h -orphan -field=token
-      docker compose exec vault rm /home/vault/.vault-token
+      vault token create -policy=sindit -period=720h -orphan -field=token; echo
+      exit
       ```
-   4. With an editor, put the token the `token create` command printed into `.env` as `HASHICORP_TOKEN`.
+   5. With an editor, put the token `token create` printed into `.env` as `HASHICORP_TOKEN`.
 
    From now on the service `vault-unseal` unseals Vault with the key in `.vault-unseal-key` whenever it is sealed (after every start).
 4. Build and start; `docker compose ps` shows each service `healthy` once it is ready (GraphDB, Vault and Keycloak first, then the backend once GraphDB and Keycloak answer it, then the frontend; the first build and start take several minutes):
@@ -229,7 +238,7 @@ The secrets of connections, dataspaces and AI deployments (passwords, tokens, AP
 
 - **HashiCorp Vault**, the default of a new Docker installation (D1 to D5): the service `vault` (profile `vault`, `USE_HASHICORP_VAULT=true` in `.env`), the official image `hashicorp/vault`, pinned. HashiCorp Vault is under the [Business Source License 1.1](https://github.com/hashicorp/vault/blob/main/LICENSE), not an open-source license: check its terms before you deploy SINDIT for others. Vault keeps the secrets encrypted in the volume `vault_data` and listens on the Compose network (its port is published on `127.0.0.1` only, for D5's backend), without TLS.
   - **Set up by `setup.sh`** (by hand: [D1](#d1-everything-with-keycloak), *Without the script*): it initialises Vault with one unseal key, writes the key and the root token to `.vault-unseal-key` next to `.env` (git-ignored, kept out of the image, mode 0600; never in `.env`, a command line or a log), creates the KV version 2 mount `secret`, the policy `sindit` and the backend's own token: an orphan periodic token of that policy (period 30 days), in `.env` as `HASHICORP_TOKEN`. The root token is not revoked: whoever has the unseal key can make a new root token anyway, so the file holds nothing more than the key alone gives, and `setup.sh` needs it for the next steps. Keep `.vault-unseal-key` as you keep `.env`, and back it up: without it, the secrets cannot be read again.
-  - **Unsealing:** Vault starts sealed. `./setup.sh start` (and `./setup.sh`) unseals it, and the service `vault-unseal` unseals it whenever it finds it sealed (every 5 s; after a reboot too), with the first line of `.vault-unseal-key`, which Compose mounts into that service only. Compose starts the backend once Vault is unsealed.
+  - **Unsealing:** Vault starts sealed. `./setup.sh start` (and `./setup.sh`) unseals it, and the service `vault-unseal` unseals it whenever it finds it sealed (every 5 s; after a reboot too), with the first line of `.vault-unseal-key`, which Compose mounts into that service only. Compose starts the backend once Vault is unsealed, and the backend waits for an unsealed Vault when it starts (up to 5 minutes; after a reboot, Docker starts every service at once). The service also undoes a seal made on purpose: to seal Vault in an emergency, stop it first (`docker compose stop vault-unseal`), then seal it ([HashiCorp Vault in Docker](operations.md#hashicorp-vault-in-docker)).
   - **The backend's token** is renewed by the backend while it runs (see [HashiCorp Vault token](configuration.md#hashicorp-vault-token)); stopped for more than its period, it expires, and `./setup.sh start` makes a new one (`docker compose up` alone does not: the backend then reads no secret).
   - **Not included:** TLS, high availability and auto-unseal. On a server where Vault should be reached from elsewhere: give its listener a certificate (`tls_cert_file`, `tls_key_file` in `VAULT_LOCAL_CONFIG`, `"tls_disable": false`), set `HASHICORP_URL` to its `https://` URL (the backend container must trust the certificate's authority), and keep its port on a network only the backend reaches; auto-unseal through a cloud KMS replaces the key file.
 - **The file vault**, a `.properties` file per user (`FSVAULT_PATH`, in `./data_sindit` with Docker Compose, see [Vault and workspace files](operations.md#vault-and-workspace-files)): the default without Docker (L1, L2), and the store of Docker installations set up before Vault was the default. An existing `.env` keeps its store: without `USE_HASHICORP_VAULT`, Compose uses the file vault, and so does `setup.sh` (also for a new `.env` in a folder whose `./data_sindit` has a file vault). To use it in a new Docker installation, set `USE_HASHICORP_VAULT=false` and leave `vault` out of `COMPOSE_PROFILES` in `.env` before the first `./setup.sh`.
