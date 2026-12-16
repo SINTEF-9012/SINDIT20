@@ -508,7 +508,7 @@ def test_accounts_file_without_a_terminal_creates_no_account(checkout):
     result = run(checkout, "--accounts")
     assert result.returncode == 0, result.stderr
     assert "No account created (no terminal)" in result.stdout
-    assert "README, Add a user" in result.stdout
+    assert "docs/operations.md, Add a user" in result.stdout
     assert not any("first_account.py add" in c for c in docker_calls(checkout))
 
 

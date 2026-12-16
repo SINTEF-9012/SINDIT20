@@ -6,7 +6,7 @@ to a file or passed on the command line. From the repository root:
     uv run python src/sindit/authentication/password_hash.py
 
 In the Docker container: ``python /app/sindit/authentication/password_hash.py``.
-README: "Local account" and "Add a user".
+docs/operations.md: "Local account" and "Add a user".
 """
 
 import getpass

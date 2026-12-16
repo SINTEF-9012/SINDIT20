@@ -247,7 +247,7 @@ class WorkspaceService:
                 "%d account(s) in the workspace registry %s share a workspace "
                 "graph name or graph with an earlier account and are refused "
                 "(account refs: %s). Their workspaces stay in the file "
-                "and their graphs are unchanged (README: 'Usernames and "
+                "and their graphs are unchanged (docs/api.md: 'Usernames and "
                 "workspace graphs')",
                 len(refused),
                 self.WORKSPACE_PATH,

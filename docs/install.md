@@ -1,0 +1,258 @@
+# Install SINDIT
+
+Every way to install SINDIT, as numbered steps from a clean machine to a signed-in user. Which one to choose: the table in the [README](../README.md#install-options). The [add-ons](#add-ons) at the end apply to any of them.
+
+- [Run with Docker Compose](#run-with-docker-compose): [D1](#d1-everything-with-keycloak), [D2](#d2-everything-without-keycloak), [D3](#d3-everything-with-your-own-keycloak), [D4](#d4-backend-only), [D5](#d5-services-in-docker-code-from-source), [D6](#d6-frontend-only-in-docker)
+- [Without Docker](#without-docker): [L1](#l1-everything-local-without-keycloak), [L2](#l2-everything-local-with-your-own-keycloak)
+- [The Python package (PyPI)](#the-python-package-pypi)
+- [Load demo data](#load-demo-data)
+- [Add-ons](#add-ons): [secrets](#secrets-file-vault-or-hashicorp-vault), [dataspace](#dataspace-edc), [server](#running-on-a-server), [private networks](#services-on-private-networks), [updates](#updating-to-a-new-release), [backup and reset](#backup-and-reset)
+
+## Run with Docker Compose
+`docker-compose.yaml` builds and starts all of SINDIT from source: GraphDB, Keycloak (with its PostgreSQL, the image in `keycloak/`), the backend and the frontend, built from the frontend checkout next to this one. It needs Docker with Docker Compose 2.20 or later (`docker compose version`; tested with 5.8.1) and git. On Windows, use WSL 2 (Docker Desktop with its WSL integration, or Docker in WSL) and run everything in the WSL shell, with both checkouts in the WSL file system.
+
+### D1 Everything, with Keycloak
+
+1. Clone both repositories side by side (the frontend's folder can be another one: `SINDIT_FRONTEND_DIR` in `.env`):
+   ```bash
+   git clone https://gitlab.sintef.no/sct/sd/sindit/sindit.git sindit
+   git clone https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend.git sindit-frontend
+   cd sindit
+   ```
+2. Set up and start:
+   ```bash
+   ./setup.sh
+   ```
+   It checks Docker and the frontend checkout, creates `.env` (git-ignored, mode 0600) from `.env.example` with random secrets, builds and starts the services and waits until they are healthy (the first time takes several minutes), then asks for the first SINDIT user (username, e-mail, first and last name, and the password twice, not shown) and creates it in Keycloak. The password is passed to Keycloak's admin tool in the container on its standard input: it is not written to a file, a command line or a log.
+3. Open the URL it prints, `http://localhost:5173`, and sign in with that user.
+
+Running `./setup.sh` again is safe: an existing `.env` is kept (only missing values are added, the secrets stay), and no second user is created once the realm has one (with `--accounts`, once the accounts file has one: the first account is asked for and added the same way). After `git pull`, it rebuilds the images. More users: Keycloak's admin console, as in step 4 below. `./setup.sh --help` lists its options; the commands for later:
+
+| Command | What it does |
+|---|---|
+| `./setup.sh stop` | stops the services; the data stays |
+| `./setup.sh start` | starts them again (they also start with Docker after a reboot, unless stopped) |
+| `./setup.sh status` | shows the services and the URLs |
+| `./setup.sh reset` | deletes all data (asks first): GraphDB's repositories, `./data_sindit` (workspaces, vaults, accounts) and Keycloak's database with its users; `.env` stays |
+
+**Without the script**, the same by hand:
+
+1. Clone both repositories, as above.
+2. Create `.env` (git-ignored) from the example, for your user only (an existing `.env` is kept), and fill in the three empty secrets: `KC_DB_PASSWORD` and `KC_BOOTSTRAP_ADMIN_PASSWORD` (for example `openssl rand -base64 24`) and `KEYCLOAK_CLIENT_SECRET` (for example `openssl rand -hex 32`). Compose stops with an error naming any of them that is empty.
+   ```bash
+   [ -e .env ] || cp .env.example .env
+   chmod 600 .env
+   mkdir -p -m 700 data_sindit
+   ```
+3. Build and start; `docker compose ps` shows each service `healthy` once it is ready (GraphDB and Keycloak first, then the backend once GraphDB and Keycloak answer it, then the frontend; the first build and start take several minutes):
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   ```
+4. Add a SINDIT user in Keycloak: open the admin console at `http://localhost:8081/admin`, sign in with `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`, switch to the realm `sindit`, then *Users* → *Add user* (username, e-mail, first and last name) → *Credentials* → *Set password* with *Temporary* off (see [`keycloak/README.md`](../keycloak/README.md#local-development)).
+5. Open the frontend at `http://localhost:5173` and sign in with that user.
+
+What runs where (host ports in `.env`; every port is published on `127.0.0.1` only):
+
+| Service | URL on this machine | Data |
+|---|---|---|
+| Frontend | `http://localhost:5173` | none |
+| Keycloak | `http://localhost:8081` (sign-in, account and admin console); management `127.0.0.1:9000` | volume `keycloak_postgres` (realm, users) |
+| Backend API | `http://localhost:9017/docs` (for API use; the frontend reaches it on the Compose network) | `./data_sindit` (accounts, workspaces, vaults) |
+| GraphDB | `http://localhost:7200` (workbench, see [GraphDB port](configuration.md#graphdb-port)) | `./GraphDB/home/data` |
+
+`docker compose down` and `up -d` keep the data. `docker compose down -v` also deletes Keycloak's volume (its users and realm); GraphDB's and the backend's data stay in their folders until you delete them (they belong to root: `./setup.sh reset` empties them in a container, after asking; or use `sudo`). After `git pull`, `docker compose up -d --build` rebuilds the images; the frontend image is built from whatever `SINDIT_FRONTEND_DIR` has checked out.
+
+### Other options in `.env`
+`./setup.sh` sets up D2 to D5 with the option in the first column; by hand, `COMPOSE_PROFILES` in `.env` says which services run besides GraphDB. The Keycloak secrets are required in every option (Compose checks them also when Keycloak does not run here; any generated value will do, and `setup.sh` generates them). Without an option, `setup.sh` keeps the choice of an existing `.env`; with one, it changes `.env` to that option (`--keycloak` back to the default) and stops the services the new option leaves out.
+
+| Option | `.env` | Sign-in |
+|---|---|---|
+| Everything, with Keycloak (default; `./setup.sh`) | `COMPOSE_PROFILES=keycloak,backend,frontend` | Keycloak in Docker |
+| Everything, without Keycloak (`./setup.sh --accounts`) | `COMPOSE_PROFILES=backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json`: `setup.sh` asks for the first one (username, password twice) and adds it; more as in [Add a user](operations.md#add-a-user) (restart the backend after adding one) |
+| Everything, with your own Keycloak (`./setup.sh --keycloak-url <url>`) | `COMPOSE_PROFILES=backend,frontend`; `KEYCLOAK_SERVER_URL` (the URL the backend container reaches it at; `http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`); `KC_HOSTNAME` (its public URL, for the account link; `setup.sh` sets the URL given unless one is set); `KEYCLOAK_CLIENT_SECRET` (its `sindit` client's secret: `setup.sh` asks for it, Enter keeps the one in `.env`) | that Keycloak, with the realm of `keycloak/import` or one set up as [`keycloak/README.md`](../keycloak/README.md#realm-import) says; add users there |
+| Backend only (`./setup.sh --no-frontend`, with `--accounts` or `--keycloak-url` too) | `COMPOSE_PROFILES=keycloak,backend`, or `backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
+| Services only, development (`./setup.sh --services-only`, prints the commands of [D5](#d5-services-in-docker-code-from-source)) | `COMPOSE_PROFILES=keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts |
+
+### D2 Everything, without Keycloak
+Sign-in with the accounts file (in-memory authentication) instead of Keycloak.
+
+1. Clone both repositories, as in [D1](#d1-everything-with-keycloak).
+2. Set up and start:
+   ```bash
+   ./setup.sh --accounts
+   ```
+   As in D1, then it asks for the first account (username, and the password twice, not shown) and adds it to `./data_sindit/user.json` through the backend container (on its standard input, never a command line), and restarts the backend.
+3. Open `http://localhost:5173` and sign in with that account.
+
+More accounts: [Add a user](operations.md#add-a-user) (`./data_sindit/user.json` belongs to root: edit it with `sudo`), then `docker compose restart sindit`.
+
+### D3 Everything, with your own Keycloak
+An existing Keycloak server signs users in; no Keycloak container runs here.
+
+1. In that Keycloak, create the realm `sindit` from `keycloak/import` (or set it up by hand), as [`keycloak/README.md`](../keycloak/README.md#realm-import) says, note the `sindit` client's secret, and add a user (realm `sindit` → *Users* → *Add user*, then *Credentials* → *Set password* with *Temporary* off).
+2. Clone both repositories, as in [D1](#d1-everything-with-keycloak).
+3. Set up and start, with the URL at which the backend container reaches that Keycloak (`http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`):
+   ```bash
+   ./setup.sh --keycloak-url https://auth.example.org
+   ```
+   It asks for the client secret (not shown; Enter keeps the one in `.env`) and sets `KC_HOSTNAME`, the Keycloak URL the browser opens for the account link, to the URL given unless `.env` has one (set it in `.env` when the browser reaches Keycloak at another URL). It creates no user.
+4. Open `http://localhost:5173` and sign in with that Keycloak's user.
+
+### D4 Backend only
+GraphDB and the backend, without the frontend: for API use, or a frontend run elsewhere ([D6](#d6-frontend-only-in-docker), a server). Only this checkout is needed.
+
+1. Clone this repository: `git clone https://gitlab.sintef.no/sct/sd/sindit/sindit.git sindit && cd sindit`.
+2. Set up and start, with Keycloak in Docker (it asks for the first user, as in D1), or with `--accounts` or `--keycloak-url <url>` as in D2 and D3:
+   ```bash
+   ./setup.sh --no-frontend
+   ```
+3. Sign in at the API: `POST http://localhost:9017/token` with the user's name and password returns a token (see [Authentication](api.md#authentication)); `http://localhost:9017/docs` lists the routes.
+
+### D5 Services in Docker, code from source
+For development: GraphDB and Keycloak in Docker, the backend (uv) and the frontend (`npm run dev`) from the checkouts. Besides Docker, it needs [uv](https://docs.astral.sh/uv/) and Node.js (see the frontend's README).
+
+1. Clone both repositories, as in [D1](#d1-everything-with-keycloak).
+2. Start the services and create the first user:
+   ```bash
+   ./setup.sh --services-only
+   ```
+   It asks for the first Keycloak user, as in D1, and prints the commands of steps 3 and 4 with the settings of `.env`.
+3. Run the backend from this checkout with the settings of `.env` (`USE_KEYCLOAK`, the client secret; read from the file, so the secret stays out of your shell history). `dev_environment_backend.env` reaches GraphDB at `localhost:7200` and Keycloak at `http://localhost:8081`; with other host ports in `.env`, set `GRAPHDB_PORT` and `KEYCLOAK_SERVER_URL=http://localhost:<port>` in the shell for this command (they take precedence over `.env`; not in `.env`, where `KEYCLOAK_SERVER_URL` is the backend container's).
+   ```bash
+   uv sync --locked
+   uv run --env-file .env --no-sync python src/sindit/run_sindit.py
+   ```
+4. Run the frontend from its checkout, its `.env` naming `PUBLIC_SINDIT_BACKEND_API=http://localhost:9017`, `PUBLIC_USE_KEYCLOAK=true` and `PUBLIC_KEYCLOAK_ACCOUNT_URL=http://localhost:8081/realms/sindit/account` (see the frontend's README):
+   ```bash
+   cd ../sindit-frontend
+   cp .env.example .env     # then set the three lines above
+   npm install
+   npm run dev
+   ```
+5. Open `http://localhost:5173` and sign in with that user.
+
+### D6 Frontend only, in Docker
+The frontend on its own, built from its checkout with its own Compose file, against any backend (D4, L1, a server): see the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/develop/README.md), *Run frontend in docker*.
+
+## Without Docker
+
+### L1 Everything local, without Keycloak
+GraphDB from its distribution, the backend with uv, the frontend with npm, sign-in with an accounts file. It needs git, Java 11 or later (for GraphDB 10.2), `curl` and `unzip`, [uv](https://docs.astral.sh/uv/), and Node.js (the frontend's README says which version).
+
+1. Clone both repositories side by side, as in [D1](#d1-everything-with-keycloak).
+2. Install, preload and start GraphDB, from the `GraphDB` folder (the install downloads GraphDB 10.2.2 into `GraphDB/dist`; the preload creates the repository `SINDIT` in `GraphDB/home` with the data model of `GraphDB/graph_model`, and erases a repository there: run it once only, see [Updating the data model](#updating-the-data-model)):
+   ```bash
+   cd GraphDB
+   bash graphdb_install.sh
+   bash graphdb_preload.sh
+   bash graphdb_start.sh
+   ```
+   GraphDB keeps running in this terminal; its workbench is at `http://localhost:7200`. It runs with security off and listens on all interfaces (ports 7200 and 7300): on a machine that others can reach, block both from outside (see [GraphDB port](configuration.md#graphdb-port)).
+3. In another terminal, in the `sindit` folder, create your account in `src/sindit/environment_and_configuration/user.json` as [Local account](operations.md#local-account) says.
+4. Install the backend's dependencies and start it (see [Development](../README.md#development) for `uv.lock`):
+   ```bash
+   uv sync --locked
+   uv run --no-sync python src/sindit/run_sindit.py
+   ```
+   It reads its settings from `src/sindit/environment_and_configuration/dev_environment_backend.env` (in-memory authentication, GraphDB at `localhost:7200`); a variable set in the shell takes precedence. The backend finds its own files (SPARQL query templates, `config.cfg`, the development `.env` file) in the package folder, so it can be started from any working directory. Relative paths you configure (`USER_PATH`, `WORKSPACE_PATH`, `FSVAULT_PATH`) are taken from `src/sindit`, wherever it is started. The API listens on port 9017 of all interfaces (`FAST_API_HOST=0.0.0.0`): on a machine that others can reach, start it with `FAST_API_HOST=127.0.0.1` in the shell. `http://localhost:9017/docs` lists the routes.
+5. In a third terminal, run the frontend from its checkout, its `.env` naming `PUBLIC_SINDIT_BACKEND_API=http://localhost:9017` and `PUBLIC_USE_KEYCLOAK=false`:
+   ```bash
+   cd ../sindit-frontend
+   cp .env.example .env     # then set the two lines above
+   npm install
+   npm run dev
+   ```
+6. Open `http://localhost:5173` and sign in with your account.
+
+Stop each with Ctrl+C; the data stays in `GraphDB/home` and in `src/sindit/environment_and_configuration` (`workspace.json`, the vault files). Start again with `bash graphdb_start.sh`, the backend's and the frontend's last command.
+
+#### Updating the data model
+`graphdb_reload.sh` (in `GraphDB`, with GraphDB running) uploads every `graph_model/*.ttl` file into the repository without erasing it, and exits with status 1 if any upload got no 2xx answer (an error, a redirect) or GraphDB could not be reached; the failed files are named on stderr.
+
+### L2 Everything local, with your own Keycloak
+As L1, with sign-in through a Keycloak server.
+
+1. Clone both repositories and start GraphDB, as in L1 steps 1 and 2.
+2. A Keycloak with the realm `sindit` and a user: an existing one, set up as in [D3](#d3-everything-with-your-own-keycloak) step 1, or one of your own in Docker, as [`keycloak/README.md`](../keycloak/README.md#local-development) says (Keycloak alone, at `http://localhost:8081`; add the user in its admin console; its `.env.example` publishes Keycloak on all interfaces, `KC_HTTP_BIND=0.0.0.0`: set `127.0.0.1` for a Keycloak only this machine uses). (Keycloak and GraphDB both in Docker, the code from the checkouts: that is [D5](#d5-services-in-docker-code-from-source).)
+3. Start the backend as in L1 step 4, with Keycloak's settings in the shell: `USE_KEYCLOAK=True`, `KEYCLOAK_SERVER_URL` (its URL, default `http://localhost:8081`) and the `sindit` client's secret, read without showing it so that it stays out of your shell history (see [Keycloak with Docker Compose](configuration.md#keycloak-with-docker-compose)):
+   ```bash
+   uv sync --locked
+   printf 'Client secret: '; stty -echo; read -r KEYCLOAK_CLIENT_SECRET; stty echo; echo
+   export KEYCLOAK_CLIENT_SECRET
+   USE_KEYCLOAK=True KEYCLOAK_SERVER_URL=http://localhost:8081 \
+       uv run --no-sync python src/sindit/run_sindit.py
+   ```
+4. Run the frontend as in L1 step 5, its `.env` naming `PUBLIC_SINDIT_BACKEND_API=http://localhost:9017`, `PUBLIC_USE_KEYCLOAK=true` and `PUBLIC_KEYCLOAK_ACCOUNT_URL=<Keycloak URL>/realms/sindit/account`.
+5. Open `http://localhost:5173` and sign in with that Keycloak's user.
+
+## The Python package (PyPI)
+PyPI has a package `sindit`: the backend's code, published from this repository by hand (`uv build`, then `uv publish`). It is **not** a supported way to run SINDIT, and it is not kept current: its latest version, 2.0.17 (January 2026), is older than 2.3.0 and the security fixes of the 2026-12 review. Install SINDIT from source instead, with Docker or as in [L1](#l1-everything-local-without-keycloak).
+
+## Load demo data
+`examples/seed_nordic_test_lab.py` loads a small demo (the "Nordic Test Lab": a service, a climate chamber with live MQTT values and an S3 datasheet, a test report, and links between them) into a workspace through the API. It needs only Python 3 and a running SINDIT; it asks for the password:
+```bash
+python3 examples/seed_nordic_test_lab.py --api http://localhost:9017 \
+    --username <user> --mqtt-host <broker> --workspace NordicTestLab
+```
+`--mqtt-host` is the MQTT broker as the backend reaches it (allow it in [`OUTBOUND_ALLOWED_NETWORKS`](configuration.md#outbound-destinations) if it is on a private network); without a broker the nodes are created, and the MQTT connection is stored as not connected. Running it again replaces the demo nodes; `--reset` deletes them. `--help` lists its other options (an S3 connection for the datasheet).
+
+## Add-ons
+For any of the options above.
+
+### Secrets: file vault or HashiCorp Vault
+The secrets of connections, dataspaces and AI deployments (passwords, tokens, API keys) are stored per user in a vault, through the API's `/vault` routes (see [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments)). By default it is a file vault: `FSVAULT_PATH` (in `./data_sindit` with Docker Compose), see [Vault and workspace files](operations.md#vault-and-workspace-files). For HashiCorp Vault (a KV version 2 mount), start the backend with `USE_HASHICORP_VAULT=True`, `HASHICORP_URL` and `HASHICORP_TOKEN` set in the shell (L1, L2, D5's backend); how users' paths map to it and what its token needs: [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments). The Docker Compose setup (D1 to D4) uses the file vault: its backend container reads these three settings from `docker_environment_backend.env`, and Compose passes none of them from `.env`, so setting them in `.env` changes nothing.
+
+### Dataspace (EDC)
+An EDC connector (run elsewhere; SINDIT does not include one) calls the backend's API (`GET /dataspace/node`) at the URL a dataspace names as its *SINDIT API Base URL*. In Compose, the frontend reaches the backend at `http://sindit:9017`, which no EDC outside the Compose network reaches, and the API's host port is on `127.0.0.1` only. For a dataspace, put an HTTPS reverse proxy in front of the API (as for the frontend in [Running on a server](#running-on-a-server); set `TRUSTED_PROXIES`, see [Browser origins and reverse proxies](configuration.md#browser-origins-and-reverse-proxies)) and set its public URL in `.env` as `SINDIT_API_PUBLIC_URL` (for example `SINDIT_API_PUBLIC_URL=https://sindit-api.example.org`), then `docker compose up -d` (or `./setup.sh`). The frontend then offers it as the dataspace form's default *SINDIT API Base URL* and links it on its About page (frontend 35be961 or later); empty or unset, the form offers `http://sindit:9017` as before. `setup.sh` does not ask for it. The EDC's management endpoint must be a destination the backend may reach ([Services on private networks](#services-on-private-networks)). How offers are published and withdrawn: [Dataspace offers (EDC)](api.md#dataspace-offers-edc).
+
+### Running on a server
+The frontend keeps a sign-in in cookies that browsers accept only over HTTPS or from `localhost`, so open it at `http://localhost:<port>` on this machine. On a server, keep `SINDIT_FRONTEND_BIND` and `KC_HTTP_BIND` at `127.0.0.1` and put an HTTPS reverse proxy on the server in front of the frontend and Keycloak (with `KC_HOSTNAME` set to Keycloak's public HTTPS URL and `KC_PROXY_TRUSTED_ADDRESSES` to the proxy's address as the Keycloak container sees it; see [`keycloak/README.md`](../keycloak/README.md#production-deployment), *Production deployment* and *Reverse proxy*). Keycloak builds its URLs and the tokens' issuer from `KC_HOSTNAME` (default `http://localhost:<KC_HTTP_HOST_PORT>`) whichever address a request came to, so the backend's calls on the Compose network (`http://keycloak:8080`) accept the tokens the browser's Keycloak URL stands for. `keycloak/docker-compose.keycloak.yaml` remains for a Keycloak of its own.
+
+Also on a server: keep GraphDB's port on the loopback and the host's firewall in front of the container networks ([GraphDB port](configuration.md#graphdb-port)); set `TRUSTED_PROXIES` to a proxy in front of the API, and `CORS_ALLOWED_ORIGINS` only for a web app that calls the API from the browser ([Browser origins and reverse proxies](configuration.md#browser-origins-and-reverse-proxies)).
+
+### Services on private networks
+Connections (MQTT, InfluxDB, PostgreSQL, S3), AI deployments and dataspaces reach only public addresses unless `OUTBOUND_ALLOWED_NETWORKS` lists the hosts or networks they may reach besides (in `.env` for Docker Compose, in the shell for a run outside Docker): see [Outbound destinations](configuration.md#outbound-destinations).
+
+### Updating to a new release
+With Docker: `git pull` in both checkouts, then `./setup.sh` (it rebuilds the images; or `docker compose up -d --build`). Without Docker: `git pull`, `uv sync --locked`, restart the backend; `npm install` and restart the frontend. Read [CHANGELOG.md](../CHANGELOG.md) first: entries marked *Upgrading* or *Deploying* say what to do before or after.
+
+**Upgrading from the earlier `docker-compose.yaml`** (GraphDB and backend only): keep your `.env` (client secret, `CORS_ALLOWED_ORIGINS`, `TRUSTED_PROXIES`, `OUTBOUND_ALLOWED_NETWORKS`) and add the settings of `.env.example` it lacks, at least `COMPOSE_PROFILES` and the three secrets of [D1](#d1-everything-with-keycloak)'s step 2 by hand (Compose now requires them); without a `.env`, create one as in that step. The data folders are the same. The backend's API is now published on `127.0.0.1` only (it was on all interfaces), and `USE_KEYCLOAK` and `KEYCLOAK_SERVER_URL` come from `.env` (default: Keycloak in Docker; `docker_environment_backend.env` no longer sets them): to keep the accounts file, set `COMPOSE_PROFILES=backend,frontend` (or `backend`) and `USE_KEYCLOAK=false`; to keep a Keycloak started with `keycloak/docker-compose.keycloak.yaml`, set it up as [D3](#d3-everything-with-your-own-keycloak) (`KEYCLOAK_SERVER_URL=http://host.docker.internal:8081`).
+
+### Backup and reset
+What holds data:
+
+| Data | Docker Compose | Without Docker (and D5's backend) |
+|---|---|---|
+| The knowledge graph (GraphDB's repository) | `./GraphDB/home/data` | `GraphDB/home` |
+| Accounts, workspaces, the file vaults, refresh tokens | `./data_sindit` | `src/sindit/environment_and_configuration` (`user.json`, `workspace.json`, `vault*.properties`, `refresh_tokens.json`) |
+| Keycloak's realm and users | volume `keycloak_postgres` (named after the Compose project, e.g. `sindit_keycloak_postgres`) | your Keycloak |
+| Settings and secrets | `.env` | your shell |
+
+Back up while everything is stopped: `./setup.sh stop`, and for D5 and the runs without Docker also the backend (Ctrl+C). The backups hold secrets and password hashes: each goes into a new folder only you can open, outside the checkout, and nothing is archived if that folder cannot be created. From the `sindit` folder, the block of your option (the Docker folders belong to root: `sudo`).
+
+D1 to D4:
+```bash
+backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
+mkdir -m 700 "$backup" &&
+sudo tar -czf "$backup/sindit.tar.gz" .env data_sindit GraphDB/home/data &&
+docker run --rm --volumes-from "$(docker compose ps -a -q keycloak)" -v "$(cd "$backup" && pwd)":/backup \
+    alpine tar -czf /backup/keycloak.tar.gz -C /var/lib/postgresql/data .
+```
+
+D5 (the backend's files are in the checkout):
+```bash
+backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
+mkdir -m 700 "$backup" &&
+sudo tar -czf "$backup/sindit.tar.gz" .env GraphDB/home/data src/sindit/environment_and_configuration &&
+docker run --rm --volumes-from "$(docker compose ps -a -q keycloak)" -v "$(cd "$backup" && pwd)":/backup \
+    alpine tar -czf /backup/keycloak.tar.gz -C /var/lib/postgresql/data .
+```
+
+L1, L2:
+```bash
+backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
+mkdir -m 700 "$backup" &&
+tar -czf "$backup/sindit.tar.gz" GraphDB/home src/sindit/environment_and_configuration
+```
+The last command of the Docker blocks archives Keycloak's database volume through its stopped container; it fails when this project has no Keycloak container (D2, D3). `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).

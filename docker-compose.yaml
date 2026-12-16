@@ -6,7 +6,7 @@
 #   docker compose up -d --build
 #
 # COMPOSE_PROFILES in .env chooses which services run besides GraphDB: keycloak,
-# backend, frontend (README, "Run with Docker Compose"). Secrets come from the
+# backend, frontend (docs/install.md, "Run with Docker Compose"). Secrets come from the
 # git-ignored .env only. Every port is published on this machine's loopback
 # interface by default.
 
@@ -18,7 +18,7 @@ services:
     # GraphDB runs with security off: the backend reaches it over the internal
     # Compose network (graphdb:7200). The host port is for local development only
     # (workbench, a backend run outside Docker) and is bound to the loopback
-    # interface, so other machines cannot reach it (see README).
+    # interface, so other machines cannot reach it (docs/configuration.md, "GraphDB port").
     ports:
       - "127.0.0.1:${GRAPHDB_HOST_PORT:-7200}:7200"
     volumes:
@@ -84,20 +84,20 @@ services:
       # (false).
       USE_KEYCLOAK: ${USE_KEYCLOAK:-true}
       # The URL the backend reaches Keycloak at: the keycloak service on this
-      # network, or your own Keycloak (README, "Run with Docker Compose").
+      # network, or your own Keycloak (docs/install.md, "Run with Docker Compose").
       KEYCLOAK_SERVER_URL: ${KEYCLOAK_SERVER_URL:-http://keycloak:8080}
       # Keycloak client secret, never committed: from the git-ignored .env.
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
       # Browser origins allowed to call the API (CORS) and proxies whose
       # X-Forwarded-For/-Proto headers are used, comma-separated, from the shell
-      # or `.env` (see README). Empty: no origin (the bundled frontend calls the
+      # or `.env` (docs/configuration.md). Empty: no origin (the bundled frontend calls the
       # API from its server) and no proxy. Behind a reverse proxy, set
       # TRUSTED_PROXIES to its address as seen inside this container.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       # Destinations of connections, AI deployments and dataspaces besides
       # public addresses: comma-separated IP addresses, CIDR networks and host
-      # names, from the shell or `.env` (see README, "Outbound destinations").
+      # names, from the shell or `.env` (docs/configuration.md, "Outbound destinations").
       # Empty: public addresses only. For services on this Compose network, their
       # service names; for one on the Docker host, host.docker.internal. Never
       # graphdb or keycloak.
