@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Added: the backend renews its HashiCorp Vault token** (B9.8a). With `USE_HASHICORP_VAULT`, the backend used the token in `HASHICORP_TOKEN` as it was, so once the token's TTL ran out (32 days by default) every secret read and write failed. It now renews the token in the background, at half of its remaining TTL; a periodic token thus keeps working as long as the backend runs. A token that does not expire or is not renewable is left alone, and a failed renewal is logged (without the token) and tried again. The file vault is unchanged. See [HashiCorp Vault token](docs/configuration.md#hashicorp-vault-token).
+
 ## 2.4.0
 
 - **Fixed: the demo seeder's `--reset` deletes its relationships itself** (B9.6). It sent them to `DELETE /kg/node`, which answers 404 for relationships (BE-34), and reported each as skipped; they went only with their assets. It now uses `DELETE /kg/relationship`; one already gone is not reported.

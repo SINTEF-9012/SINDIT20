@@ -8,6 +8,7 @@ from sindit.common.vault.vault import (
     Vault,
     VaultService,
 )
+from sindit.common.vault.token_renewal import VaultTokenRenewer
 from sindit.util.environment_and_configuration import (
     get_environment_variable,
     get_environment_variable_bool,
@@ -25,12 +26,17 @@ if not use_hashicorp_vault:
         _vault_path = os.path.join(os.path.dirname(__file__), _vault_path)
     secret_vault: Vault = FsVault(_vault_path)
     vault_service: VaultService = FsVaultService(_vault_path)
+    # The file vault has no token (B9.8a).
+    token_renewer: VaultTokenRenewer | None = None
 else:
     # setting up hashicorp vault
     hashicorp_url = get_environment_variable("HASHICORP_URL")
     hashicorp_token = get_environment_variable("HASHICORP_TOKEN")
     secret_vault: Vault = HashiCorpVault(hashicorp_url, hashicorp_token)
     vault_service: VaultService = HashiCorpVaultService(hashicorp_url, hashicorp_token)
+    # One token for both clients: renewing it through one renews it for both.
+    # The app starts the renewal at startup and stops it at shutdown (B9.8a).
+    token_renewer: VaultTokenRenewer | None = VaultTokenRenewer(secret_vault.client)
 
 
 class VaultOwnerRequired(ValueError):

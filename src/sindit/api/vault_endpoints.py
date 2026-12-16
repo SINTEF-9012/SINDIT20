@@ -1,5 +1,6 @@
 import requests
 from fastapi import Body, HTTPException, Depends
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sindit.common.vault.vault import (
     InvalidSecretPath,
@@ -8,12 +9,30 @@ from sindit.common.vault.vault import (
     VaultFileError,
     check_secret_path,
 )
-from sindit.initialize_vault import vault_service
+from sindit.initialize_vault import token_renewer, vault_service
 from sindit.util.log import logger
 from sindit.api.authentication_endpoints import User, get_current_active_user
 
 from sindit.api.api import app
 from sindit.api.errors import SERVICE_UNAVAILABLE, api_error
+
+
+def _start_token_renewal() -> None:
+    """Renew the HashiCorp Vault token in the background (B9.8a)."""
+    if token_renewer is not None:
+        token_renewer.start()
+
+
+async def _stop_token_renewal() -> None:
+    """Stop the renewal, in a worker thread: the thread may be in a request
+    to Vault, which the stop waits for (a few seconds at most)."""
+    if token_renewer is not None:
+        await run_in_threadpool(token_renewer.stop)
+
+
+# Starlette 1.x has no app-level event handlers; FastAPI keeps them on its router.
+app.router.add_event_handler("startup", _start_token_renewal)
+app.router.add_event_handler("shutdown", _stop_token_renewal)
 
 STORAGE_ERROR = {
     "description": "The vault's storage could not be read or written",
