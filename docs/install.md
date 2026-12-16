@@ -85,7 +85,7 @@ Sign-in with the accounts file (in-memory authentication) instead of Keycloak.
    As in D1, then it asks for the first account (username, and the password twice, not shown) and adds it to `./data_sindit/user.json` through the backend container (on its standard input, never a command line), and restarts the backend.
 3. Open `http://localhost:5173` and sign in with that account.
 
-More accounts: [Add a user](operations.md#add-a-user), then `docker compose restart sindit`.
+More accounts: [Add a user](operations.md#add-a-user) (`./data_sindit/user.json` belongs to root: edit it with `sudo`), then `docker compose restart sindit`.
 
 ### D3 Everything, with your own Keycloak
 An existing Keycloak server signs users in; no Keycloak container runs here.
@@ -148,7 +148,7 @@ GraphDB from its distribution, the backend with uv, the frontend with npm, sign-
    bash graphdb_preload.sh
    bash graphdb_start.sh
    ```
-   GraphDB keeps running in this terminal; its workbench is at `http://localhost:7200`. It runs with security off and listens on all interfaces: on a machine that others can reach, block port 7200 from outside (see [GraphDB port](configuration.md#graphdb-port)).
+   GraphDB keeps running in this terminal; its workbench is at `http://localhost:7200`. It runs with security off and listens on all interfaces (ports 7200 and 7300): on a machine that others can reach, block both from outside (see [GraphDB port](configuration.md#graphdb-port)).
 3. In another terminal, in the `sindit` folder, create your account in `src/sindit/environment_and_configuration/user.json` as [Local account](operations.md#local-account) says.
 4. Install the backend's dependencies and start it (see [Development](../README.md#development) for `uv.lock`):
    ```bash
@@ -174,7 +174,7 @@ Stop each with Ctrl+C; the data stays in `GraphDB/home` and in `src/sindit/envir
 As L1, with sign-in through a Keycloak server.
 
 1. Clone both repositories and start GraphDB, as in L1 steps 1 and 2.
-2. A Keycloak with the realm `sindit` and a user: an existing one, set up as in [D3](#d3-everything-with-your-own-keycloak) step 1, or one of your own in Docker, as [`keycloak/README.md`](../keycloak/README.md#local-development) says (Keycloak alone, at `http://localhost:8081`; add the user in its admin console). (Keycloak and GraphDB both in Docker, the code from the checkouts: that is [D5](#d5-services-in-docker-code-from-source).)
+2. A Keycloak with the realm `sindit` and a user: an existing one, set up as in [D3](#d3-everything-with-your-own-keycloak) step 1, or one of your own in Docker, as [`keycloak/README.md`](../keycloak/README.md#local-development) says (Keycloak alone, at `http://localhost:8081`; add the user in its admin console; its `.env.example` publishes Keycloak on all interfaces, `KC_HTTP_BIND=0.0.0.0`: set `127.0.0.1` for a Keycloak only this machine uses). (Keycloak and GraphDB both in Docker, the code from the checkouts: that is [D5](#d5-services-in-docker-code-from-source).)
 3. Start the backend as in L1 step 4, with Keycloak's settings in the shell: `USE_KEYCLOAK=True`, `KEYCLOAK_SERVER_URL` (its URL, default `http://localhost:8081`) and the `sindit` client's secret, read without showing it so that it stays out of your shell history (see [Keycloak with Docker Compose](configuration.md#keycloak-with-docker-compose)):
    ```bash
    uv sync --locked
