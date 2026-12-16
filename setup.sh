@@ -65,6 +65,10 @@ Options (without any, a new .env gets everything with Keycloak, an existing
   --no-frontend         no frontend: for API use, or a frontend run elsewhere
   --services-only       GraphDB (and Keycloak) only; prints how to run the
                         backend and the frontend from the checkouts
+  --vault               users' secrets in HashiCorp Vault (a new .env's
+                        default): moves those of the file vault there
+  --file-vault          users' secrets in the file vault (./data_sindit):
+                        moves those of HashiCorp Vault there
   -h, --help            this text
 
 Commands:
@@ -328,7 +332,8 @@ prepare_env() {
     storage=vault
     if [ -n "$new_env" ] && has_file_vault; then
         storage=files
-        say "./data_sindit has a file vault: its secrets stay there (USE_HASHICORP_VAULT=false)."
+        [ "$storage_wanted" = vault ] ||
+            say "./data_sindit has a file vault: its secrets stay there (USE_HASHICORP_VAULT=false; ./setup.sh --vault moves them to HashiCorp Vault)."
     fi
     if [ -z "$new_env" ]; then
         chmod 600 .env
@@ -340,7 +345,22 @@ prepare_env() {
             env_has COMPOSE_PROFILES && scope=$(current_scope)
         fi
     fi
+    # --vault or --file-vault: a store with secrets has them moved (once the
+    # services run: move_secrets); an empty one is just switched.
+    move=
+    if [ -n "$storage_wanted" ] && [ "$storage_wanted" != "$storage" ]; then
+        if [ -z "$new_env" ] || has_file_vault; then
+            move=$storage_wanted
+        else
+            storage=$storage_wanted
+        fi
+    elif [ -n "$storage_wanted" ]; then
+        say "Users' secrets are in $(storage_name "$storage") already: nothing to move."
+    fi
     # Everything that can refuse is asked before .env changes.
+    if [ -n "$move" ] && [ "$scope" = services-only ]; then
+        die "--vault and --file-vault move the secrets of the backend in Docker (./data_sindit), and --services-only runs none: see docs/install.md, Secrets."
+    fi
     new_secret=
     [ "$signin" != external ] || ask_client_secret
     # A new .env for existing data: which sign-in made it is unknown.
@@ -366,6 +386,28 @@ prepare_env() {
         fi
     done
     set_client_secret
+}
+
+# storage_name vault|files: how the messages name a store.
+storage_name() {
+    if [ "$1" = vault ]; then
+        printf 'HashiCorp Vault'
+    else
+        printf 'the file vault'
+    fi
+}
+
+# set_profile NAME on|off: adds NAME to COMPOSE_PROFILES in .env, or removes it.
+set_profile() {
+    rest=
+    old_ifs=$IFS
+    IFS=,
+    for name in $(env_get COMPOSE_PROFILES); do
+        [ -z "$name" ] || [ "$name" = "$1" ] || rest=${rest:+$rest,}$name
+    done
+    IFS=$old_ifs
+    [ "$2" = off ] || rest=$1${rest:+,$rest}
+    env_set COMPOSE_PROFILES "$rest"
 }
 
 apply_option() {
@@ -967,6 +1009,43 @@ need_env() {
     [ -f .env ] || die "no .env here: run ./setup.sh first."
 }
 
+# move_secrets: with --vault or --file-vault on a store with secrets, moves
+# them (the backend stopped) in a one-off backend container, the backend's
+# Vault token on its standard input: the target ends up with exactly the
+# source's secrets, each read back (common/vault/migrate.py). Only then is
+# USE_HASHICORP_VAULT switched; the source stays as it is.
+move_secrets() {
+    [ -n "$move" ] || return 0
+    if [ "$move" = vault ]; then
+        direction=to-hashicorp from=files
+    else
+        direction=to-files from=vault
+    fi
+    say "Moving users' secrets from $(storage_name "$from") to $(storage_name "$move"); the backend stops meanwhile..."
+    docker compose stop sindit >/dev/null 2>&1 || die "the backend did not stop: nothing moved."
+    if printf '%s\n' "$(env_get HASHICORP_TOKEN)" |
+        docker compose run --rm --no-deps -T sindit python /app/sindit/common/vault/migrate.py "$direction"; then
+        if [ "$move" = vault ]; then
+            env_set USE_HASHICORP_VAULT true
+        else
+            env_set USE_HASHICORP_VAULT false
+            set_profile vault off
+        fi
+        say "The backend now uses $(storage_name "$move")."
+        if [ "$move" = vault ]; then
+            say "The file vault's files stay in ./data_sindit until you delete them (docs/install.md, Secrets)."
+        else
+            say "Vault keeps its copy (and .vault-unseal-key) until ./setup.sh reset; it is stopped."
+        fi
+    else
+        [ "$move" != vault ] || set_profile vault off
+        warn "Nothing switched: the backend keeps $(storage_name "$from") (see above)."
+        start_services
+        die "the secrets were not moved: see above, then run ./setup.sh --$([ "$move" = vault ] && echo vault || echo file-vault) again."
+    fi
+    start_services
+}
+
 cmd_setup() {
     [ -f .env.example ] || die ".env.example is missing: run this from the sindit checkout."
     check_no_overrides
@@ -974,7 +1053,10 @@ cmd_setup() {
     check_docker
     prepare_env
     check_frontend
+    # Vault runs, with the backend still on the file vault, until the move.
+    [ "$move" != vault ] || set_profile vault on
     start_services build
+    move_secrets
     create_first_user
     print_urls
     print_commands
@@ -1078,6 +1160,7 @@ signin=keycloak
 scope=all
 keycloak_url=
 option_given=
+storage_wanted=
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help)
@@ -1101,6 +1184,13 @@ while [ $# -gt 0 ]; do
                 die "--no-frontend and --services-only exclude each other."
             scope=${1#--} option_given=1
             ;;
+        --vault | --file-vault)
+            wanted=vault
+            [ "$1" = --vault ] || wanted=files
+            [ -z "$storage_wanted" ] || [ "$storage_wanted" = "$wanted" ] ||
+                die "--vault and --file-vault exclude each other."
+            storage_wanted=$wanted
+            ;;
         start | stop | status | reset)
             [ "$command" = setup ] || die "one command at a time."
             command=$1
@@ -1122,7 +1212,7 @@ if [ "$signin" = external ]; then
     esac
     keycloak_url=${keycloak_url%/}
 fi
-[ "$command" = setup ] || [ -z "$option_given" ] ||
+[ "$command" = setup ] || [ -z "$option_given$storage_wanted" ] ||
     die "options are for the set-up only (./setup.sh [option...])."
 case $command in
     setup) cmd_setup ;;
