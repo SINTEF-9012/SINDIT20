@@ -690,6 +690,17 @@ def test_vault_and_its_key_file_must_belong_together(checkout):
     assert "compose up -d vault" not in calls
     assert not any("vault-admin init" in c for c in calls)
 
+    # Docker cannot say: refused as well.
+    fake = checkout.parent / "bin" / "docker"
+    fake.write_text(
+        FAKE_DOCKER.replace('case "$*" in', 'case "$*" in\n    "volume ls"*) exit 1 ;;')
+    )
+    result = run(checkout)
+    assert result.returncode == 1
+    assert "did not say whether this project has a Vault volume" in result.stderr
+    assert "compose up -d vault" not in docker_calls(checkout)
+    fake.write_text(FAKE_DOCKER)
+
     # A volume, but a Vault without data: refused too, never set up anew.
     (checkout.parent / "vault.state").write_text("uninitialized\n")
     result = run(checkout)

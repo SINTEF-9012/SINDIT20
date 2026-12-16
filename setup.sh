@@ -731,8 +731,11 @@ prepare_vault() {
     check_key_file
     # A key file, but no Vault volume in this project (a renamed folder, or
     # one deleted): never start an empty Vault next to it.
-    if [ -e "$VAULT_KEY_FILE" ] && volume=$(vault_volume) && [ -z "$volume" ]; then
-        die "$VAULT_KEY_FILE exists, but this Compose project has no Vault volume: Vault's data was deleted, or is another project's (a renamed folder, COMPOSE_PROJECT_NAME). Restore the volume, or move $VAULT_KEY_FILE away (it opens nothing here) and run ./setup.sh again for an empty Vault."
+    if [ -e "$VAULT_KEY_FILE" ]; then
+        volume=$(vault_volume) ||
+            die "Docker did not say whether this project has a Vault volume (docker volume ls): run ./setup.sh again."
+        [ -n "$volume" ] ||
+            die "$VAULT_KEY_FILE exists, but this Compose project has no Vault volume: Vault's data was deleted, or is another project's (a renamed folder, COMPOSE_PROJECT_NAME). Restore the volume, or move $VAULT_KEY_FILE away (it opens nothing here) and run ./setup.sh again for an empty Vault."
     fi
     if ! out=$(docker compose up -d vault 2>&1); then
         warn "$out"
