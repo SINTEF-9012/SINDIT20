@@ -1,14 +1,14 @@
-# SINDIT in Docker: GraphDB, Keycloak (with its PostgreSQL), the backend and the
-# frontend, built from source. The frontend is built from the frontend checkout
-# next to this one (SINDIT_FRONTEND_DIR, default ../sindit-frontend).
+# SINDIT in Docker: GraphDB, HashiCorp Vault, Keycloak (with its PostgreSQL),
+# the backend and the frontend, built from source. The frontend is built from
+# the frontend checkout next to this one (SINDIT_FRONTEND_DIR, default
+# ../sindit-frontend).
 #
-#   [ -e .env ] || cp .env.example .env; chmod 600 .env   # fill in the secrets
-#   docker compose up -d --build
+#   ./setup.sh     # creates .env, sets up Vault, builds and starts everything
 #
-# COMPOSE_PROFILES in .env chooses which services run besides GraphDB: keycloak,
-# backend, frontend (docs/install.md, "Run with Docker Compose"). Secrets come from the
-# git-ignored .env only. Every port is published on this machine's loopback
-# interface by default.
+# COMPOSE_PROFILES in .env chooses which services run besides GraphDB: vault,
+# keycloak, backend, frontend (docs/install.md, "Run with Docker Compose").
+# Secrets come from the git-ignored .env and .vault-unseal-key only. Every port
+# is published on this machine's loopback interface by default.
 
 services:
   graphdb:
@@ -30,6 +30,89 @@ services:
       timeout: 5s
       retries: 30
       start_period: 60s
+    restart: unless-stopped
+
+  vault:
+    profiles: [vault]
+    # HashiCorp Vault (Business Source License 1.1), the store of users'
+    # secrets: server mode, integrated (raft) storage in the volume vault_data,
+    # plain HTTP on the Compose network. ./setup.sh initialises it with one
+    # unseal key, kept with the root token in .vault-unseal-key (mode 0600,
+    # git-ignored), and gives the backend a token of its own (HASHICORP_TOKEN
+    # in .env). Sealed after every start: vault-unseal unseals it.
+    image: hashicorp/vault:2.2.2
+    command: server
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      # No mlock (raft storage recommends it off), so no IPC_LOCK capability.
+      SKIP_SETCAP: "true"
+      VAULT_LOCAL_CONFIG: >-
+        {"storage": {"raft": {"path": "/vault/file", "node_id": "sindit"}},
+        "listener": [{"tcp": {"address": "0.0.0.0:8200", "tls_disable": true}}],
+        "api_addr": "http://vault:8200", "cluster_addr": "http://vault:8201",
+        "disable_mlock": true, "ui": false}
+    volumes:
+      - vault_data:/vault/file
+    ports:
+      # For a backend run on this machine (D5); this host only.
+      - "127.0.0.1:${VAULT_HOST_PORT:-8200}:8200"
+    healthcheck:
+      # Healthy once unsealed (vault status: 0 unsealed, 2 sealed).
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  vault-unseal:
+    profiles: [vault]
+    # Unseals Vault whenever it is sealed (after every start, also after a
+    # reboot), with the key in the first line of .vault-unseal-key. Needs that
+    # file: start it after ./setup.sh has set Vault up.
+    image: hashicorp/vault:2.2.2
+    # Root reads the key file (mode 0600, owned by you) through the mount.
+    user: root
+    environment:
+      VAULT_ADDR: http://vault:8200
+    secrets:
+      - vault_unseal_key
+    command:
+      - sh
+      - -c
+      - |
+        key=/run/secrets/vault_unseal_key
+        last=
+        while :; do
+          state=$$(vault status -format=json 2>/dev/null)
+          case $$state in
+            *'"initialized": false'*) now="Vault is not set up yet (./setup.sh sets it up)." ;;
+            *'"sealed": true'*)
+              IFS= read -r k <"$$key" || k=
+              if printf '%s' "$$k" | vault write sys/unseal key=- >/dev/null 2>&1; then
+                now="Unsealed Vault."
+              else
+                now="Could not unseal Vault with the key in .vault-unseal-key."
+              fi
+              k=
+              ;;
+            *'"sealed": false'*) now= ;;
+            *) now="Vault does not answer yet." ;;
+          esac
+          [ "$$now" = "$$last" ] || [ -z "$$now" ] || echo "$$now"
+          last=$$now
+          sleep 5
+        done
+    depends_on:
+      vault:
+        condition: service_started
+    healthcheck:
+      # As Vault's: healthy once Vault is unsealed.
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
     restart: unless-stopped
 
   keycloak:
@@ -100,8 +183,16 @@ services:
       # names, from the shell or `.env` (docs/configuration.md, "Outbound destinations").
       # Empty: public addresses only. For services on this Compose network, their
       # service names; for one on the Docker host, host.docker.internal. Never
-      # graphdb or keycloak.
+      # graphdb, vault or keycloak.
       OUTBOUND_ALLOWED_NETWORKS: ${OUTBOUND_ALLOWED_NETWORKS:-}
+      # Users' secrets: HashiCorp Vault (the vault service, true) or the file
+      # vault in ./data_sindit (false: also when .env does not say, as in
+      # installations from before Vault was the default). The token is the
+      # backend's own, from the git-ignored .env (./setup.sh creates it); the
+      # backend renews it.
+      USE_HASHICORP_VAULT: ${USE_HASHICORP_VAULT:-false}
+      HASHICORP_URL: http://vault:8200
+      HASHICORP_TOKEN: ${HASHICORP_TOKEN:-}
     extra_hosts:
       # Lets the backend reach a service published on the Docker host, such as
       # your own Keycloak (KEYCLOAK_SERVER_URL=http://host.docker.internal:<port>).
@@ -114,6 +205,10 @@ services:
         # Not started without the keycloak profile (accounts file, your own
         # Keycloak). With it, an unhealthy Keycloak still keeps the backend
         # unhealthy (its health check below), so the frontend does not start.
+        required: false
+      vault:
+        # Unsealed; not started without the vault profile (the file vault).
+        condition: service_healthy
         required: false
     ports:
       # The API, for API use and a frontend run on this machine; the frontend
@@ -180,3 +275,11 @@ volumes:
   # Keycloak's PostgreSQL (realm, users). GraphDB and the backend keep their data
   # in folders (./GraphDB/home/data, ./data_sindit).
   keycloak_postgres:
+  # Vault's storage (users' secrets, encrypted: useless without the unseal key).
+  vault_data:
+
+secrets:
+  # The unseal key (first line) and root token (second line) ./setup.sh wrote
+  # when it set Vault up. Git-ignored and kept out of the image.
+  vault_unseal_key:
+    file: ./.vault-unseal-key

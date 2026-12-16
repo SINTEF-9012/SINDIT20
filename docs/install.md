@@ -6,10 +6,10 @@ Every way to install SINDIT, as numbered steps from a clean machine to a signed-
 - [Without Docker](#without-docker): [L1](#l1-everything-local-without-keycloak), [L2](#l2-everything-local-with-your-own-keycloak)
 - [The Python package (PyPI)](#the-python-package-pypi)
 - [Load demo data](#load-demo-data)
-- [Add-ons](#add-ons): [secrets](#secrets-file-vault-or-hashicorp-vault), [dataspace](#dataspace-edc), [server](#running-on-a-server), [private networks](#services-on-private-networks), [updates](#updating-to-a-new-release), [backup and reset](#backup-and-reset)
+- [Add-ons](#add-ons): [secrets](#secrets-hashicorp-vault-or-the-file-vault), [dataspace](#dataspace-edc), [server](#running-on-a-server), [private networks](#services-on-private-networks), [updates](#updating-to-a-new-release), [backup and reset](#backup-and-reset)
 
 ## Run with Docker Compose
-`docker-compose.yaml` builds and starts all of SINDIT from source: GraphDB, Keycloak (with its PostgreSQL, the image in `keycloak/`), the backend and the frontend, built from the frontend checkout next to this one. It needs Docker with Docker Compose 2.20 or later (`docker compose version`; tested with 5.8.1) and git. On Windows, use WSL 2 (Docker Desktop with its WSL integration, or Docker in WSL) and run everything in the WSL shell, with both checkouts in the WSL file system.
+`docker-compose.yaml` builds and starts all of SINDIT from source: GraphDB, HashiCorp Vault (users' secrets, see [Secrets](#secrets-hashicorp-vault-or-the-file-vault)), Keycloak (with its PostgreSQL, the image in `keycloak/`), the backend and the frontend, built from the frontend checkout next to this one. It needs Docker with Docker Compose 2.20 or later (`docker compose version`; tested with 5.8.1) and git. On Windows, use WSL 2 (Docker Desktop with its WSL integration, or Docker in WSL) and run everything in the WSL shell, with both checkouts in the WSL file system.
 
 ### D1 Everything, with Keycloak
 
@@ -23,17 +23,17 @@ Every way to install SINDIT, as numbered steps from a clean machine to a signed-
    ```bash
    ./setup.sh
    ```
-   It checks Docker and the frontend checkout, creates `.env` (git-ignored, mode 0600) from `.env.example` with random secrets, builds and starts the services and waits until they are healthy (the first time takes several minutes), then asks for the first SINDIT user (username, e-mail, first and last name, and the password twice, not shown) and creates it in Keycloak. The password is passed to Keycloak's admin tool in the container on its standard input: it is not written to a file, a command line or a log.
+   It checks Docker and the frontend checkout, creates `.env` (git-ignored, mode 0600) from `.env.example` with random secrets, builds the images, sets up HashiCorp Vault (its unseal key and root token go to `.vault-unseal-key`, git-ignored, mode 0600: back it up with `.env`, see [Backup and reset](#backup-and-reset)), starts the services and waits until they are healthy (the first time takes several minutes), then asks for the first SINDIT user (username, e-mail, first and last name, and the password twice, not shown) and creates it in Keycloak. The password is passed to Keycloak's admin tool in the container on its standard input: it is not written to a file, a command line or a log.
 3. Open the URL it prints, `http://localhost:5173`, and sign in with that user: the frontend has no *Sign in* button yet, so click the round avatar (*U*) at the top right to open the sign-in form. Keycloak's account page (*Manage Account*, to change the password) asks for the username and password again: it has a sign-in of its own.
 
-Running `./setup.sh` again is safe: an existing `.env` is kept (only missing values are added, the secrets stay), and no second user is created once the realm has one (with `--accounts`, once the accounts file has one: the first account is asked for and added the same way). After `git pull`, it rebuilds the images. More users: Keycloak's admin console, as in step 4 below. `./setup.sh --help` lists its options; the commands for later:
+Running `./setup.sh` again is safe: an existing `.env` is kept (only missing values are added, the secrets stay), Vault is set up once, and no second user is created once the realm has one (with `--accounts`, once the accounts file has one: the first account is asked for and added the same way). After `git pull`, it rebuilds the images. More users: Keycloak's admin console, as in step 4 below. `./setup.sh --help` lists its options; the commands for later:
 
 | Command | What it does |
 |---|---|
 | `./setup.sh stop` | stops the services; the data stays |
-| `./setup.sh start` | starts them again (they also start with Docker after a reboot, unless stopped) |
-| `./setup.sh status` | shows the services and the URLs, or says that SINDIT is stopped |
-| `./setup.sh reset` | deletes all data (asks first): GraphDB's repositories, `./data_sindit` (workspaces, vaults, accounts) and Keycloak's database with its users; `.env` stays |
+| `./setup.sh start` | starts them again and unseals Vault (they also start with Docker after a reboot, unless stopped; the service `vault-unseal` unseals Vault then) |
+| `./setup.sh status` | shows the services and the URLs, or says that SINDIT is stopped; says when Vault is sealed or does not answer |
+| `./setup.sh reset` | deletes all data (asks first): GraphDB's repositories, `./data_sindit` (workspaces, vaults, accounts), Vault with users' secrets and its `.vault-unseal-key`, and Keycloak's database with its users; `.env` stays |
 
 **Without the script**, the same by hand:
 
@@ -44,13 +44,45 @@ Running `./setup.sh` again is safe: an existing `.env` is kept (only missing val
    chmod 600 .env
    mkdir -p -m 700 data_sindit
    ```
-3. Build and start; `docker compose ps` shows each service `healthy` once it is ready (GraphDB and Keycloak first, then the backend once GraphDB and Keycloak answer it, then the frontend; the first build and start take several minutes):
+3. Set up Vault, or use the file vault instead. For the file vault, set `USE_HASHICORP_VAULT=false` and remove `vault` from `COMPOSE_PROFILES` in `.env`, and go on with step 4. For Vault (every command that needs a key or token asks for it, not shown):
+   1. Start Vault and check that it is new: `vault status` must say `Initialized false`. If it says `true`, Vault was initialised before (its key is in `.vault-unseal-key`): skip steps 2 and 3, and do steps 4 and 5 to finish what is missing (`secrets enable` says so when the mount exists already; skip `token create` and step 5 when `.env` has a `HASHICORP_TOKEN` already, or run `./setup.sh`, which checks all of it):
+      ```bash
+      docker compose up -d vault
+      docker compose exec vault vault status
+      ```
+   2. Create the key file, for your user only; this fails if it exists, so an earlier key is never overwritten:
+      ```bash
+      (umask 077 && set -C && : > .vault-unseal-key)
+      ```
+   3. Initialise Vault with one key share, then, with an editor, write the `Unseal Key 1` it printed on the first line of `.vault-unseal-key` and the `Initial Root Token` on the second. It is the only copy: without the key, Vault's secrets are lost.
+      ```bash
+      docker compose exec vault vault operator init -key-shares=1 -key-threshold=1
+      ```
+   4. Unseal it, then open a shell in its container. There, read the root token into a variable of that shell only (nothing is stored), create SINDIT's KV mount, its policy and the backend's token (see [HashiCorp Vault token](configuration.md#hashicorp-vault-token)), and leave the shell:
+      ```bash
+      docker compose exec vault vault operator unseal
+      docker compose exec vault sh
+      ```
+      ```sh
+      stty -echo; read -r VAULT_TOKEN; stty echo; export VAULT_TOKEN   # paste the root token
+      vault secrets enable -path=secret -version=2 kv
+      vault policy write sindit - <<'EOF'
+      path "secret/data/*"     { capabilities = ["create", "read", "update", "delete"] }
+      path "secret/metadata/*" { capabilities = ["list", "read", "delete"] }
+      EOF
+      vault token create -policy=sindit -period=720h -orphan -field=token; echo
+      exit
+      ```
+   5. With an editor, put the token `token create` printed into `.env` as `HASHICORP_TOKEN`.
+
+   From now on the service `vault-unseal` unseals Vault with the key in `.vault-unseal-key` whenever it is sealed (after every start).
+4. Build and start; `docker compose ps` shows each service `healthy` once it is ready (GraphDB, Vault and Keycloak first, then the backend once GraphDB and Keycloak answer it, then the frontend; the first build and start take several minutes):
    ```bash
    docker compose up -d --build
    docker compose ps
    ```
-4. Add a SINDIT user in Keycloak: open the admin console at `http://localhost:8081/admin`, sign in with `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`, switch to the realm `sindit`, then *Users* → *Add user* (username, e-mail, first and last name) → *Credentials* → *Set password* with *Temporary* off (see [`keycloak/README.md`](../keycloak/README.md#local-development)).
-5. Open the frontend at `http://localhost:5173` and sign in with that user.
+5. Add a SINDIT user in Keycloak: open the admin console at `http://localhost:8081/admin`, sign in with `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`, switch to the realm `sindit`, then *Users* → *Add user* (username, e-mail, first and last name) → *Credentials* → *Set password* with *Temporary* off (see [`keycloak/README.md`](../keycloak/README.md#local-development)).
+6. Open the frontend at `http://localhost:5173` and sign in with that user.
 
 What runs where (host ports in `.env`; every port is published on `127.0.0.1` only):
 
@@ -58,21 +90,22 @@ What runs where (host ports in `.env`; every port is published on `127.0.0.1` on
 |---|---|---|
 | Frontend | `http://localhost:5173` | none |
 | Keycloak | `http://localhost:8081` (sign-in, account and admin console); management `127.0.0.1:9000` | volume `keycloak_postgres` (realm, users) |
-| Backend API | `http://localhost:9017/docs` (for API use; the frontend reaches it on the Compose network) | `./data_sindit` (accounts, workspaces, vaults) |
+| Backend API | `http://localhost:9017/docs` (for API use; the frontend reaches it on the Compose network) | `./data_sindit` (accounts, workspaces; the file vaults when Vault is not used) |
+| Vault | `127.0.0.1:8200` (no UI; for a backend run on this machine, D5) | volume `vault_data` (users' secrets, encrypted), opened with `.vault-unseal-key` |
 | GraphDB | `http://localhost:7200` (workbench, see [GraphDB port](configuration.md#graphdb-port)) | `./GraphDB/home/data` |
 
-`docker compose down` and `up -d` keep the data. `docker compose down -v` also deletes Keycloak's volume (its users and realm); GraphDB's and the backend's data stay in their folders until you delete them (they belong to root: `./setup.sh reset` empties them in a container, after asking; or use `sudo`). After `git pull`, `docker compose up -d --build` rebuilds the images; the frontend image is built from whatever `SINDIT_FRONTEND_DIR` has checked out.
+`docker compose down` and `up -d` keep the data. `docker compose down -v` also deletes Keycloak's volume (its users and realm) and Vault's (every user's secrets); GraphDB's and the backend's data stay in their folders until you delete them (they belong to root: `./setup.sh reset` empties them in a container, after asking; or use `sudo`). After `git pull`, `docker compose up -d --build` rebuilds the images; the frontend image is built from whatever `SINDIT_FRONTEND_DIR` has checked out.
 
 ### Other options in `.env`
-`./setup.sh` sets up D2 to D5 with the option in the first column; by hand, `COMPOSE_PROFILES` in `.env` says which services run besides GraphDB. The Keycloak secrets are required in every option (Compose checks them also when Keycloak does not run here; any generated value will do, and `setup.sh` generates them). Without an option, `setup.sh` keeps the choice of an existing `.env`; with one, it changes `.env` to that option (`--keycloak` back to the default) and stops the services the new option leaves out.
+`./setup.sh` sets up D2 to D5 with the option in the first column; by hand, `COMPOSE_PROFILES` in `.env` says which services run besides GraphDB. Each option keeps users' secrets in Vault (profile `vault`, `USE_HASHICORP_VAULT=true`); without both, in the file vault ([Secrets](#secrets-hashicorp-vault-or-the-file-vault)). The Keycloak secrets are required in every option (Compose checks them also when Keycloak does not run here; any generated value will do, and `setup.sh` generates them). Without an option, `setup.sh` keeps the choice of an existing `.env`; with one, it changes `.env` to that option (`--keycloak` back to the default) and stops the services the new option leaves out.
 
 | Option | `.env` | Sign-in |
 |---|---|---|
-| Everything, with Keycloak (default; `./setup.sh`) | `COMPOSE_PROFILES=keycloak,backend,frontend` | Keycloak in Docker |
-| Everything, without Keycloak (`./setup.sh --accounts`) | `COMPOSE_PROFILES=backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json`: `setup.sh` asks for the first one (username, password twice) and adds it; more as in [Add a user](operations.md#add-a-user) (restart the backend after adding one) |
-| Everything, with your own Keycloak (`./setup.sh --keycloak-url <url>`) | `COMPOSE_PROFILES=backend,frontend`; `KEYCLOAK_SERVER_URL` (the URL the backend container reaches it at; `http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`); `KC_HOSTNAME` (its public URL, for the account link; `setup.sh` sets the URL given unless one is set); `KEYCLOAK_CLIENT_SECRET` (its `sindit` client's secret: `setup.sh` asks for it, Enter keeps the one in `.env`) | that Keycloak, with the realm of `keycloak/import` or one set up as [`keycloak/README.md`](../keycloak/README.md#realm-import) says; add users there |
-| Backend only (`./setup.sh --no-frontend`, with `--accounts` or `--keycloak-url` too) | `COMPOSE_PROFILES=keycloak,backend`, or `backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
-| Services only, development (`./setup.sh --services-only`, prints the commands of [D5](#d5-services-in-docker-code-from-source)) | `COMPOSE_PROFILES=keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts |
+| Everything, with Keycloak (default; `./setup.sh`) | `COMPOSE_PROFILES=vault,keycloak,backend,frontend` | Keycloak in Docker |
+| Everything, without Keycloak (`./setup.sh --accounts`) | `COMPOSE_PROFILES=vault,backend,frontend`, `USE_KEYCLOAK=false` | accounts in `./data_sindit/user.json`: `setup.sh` asks for the first one (username, password twice) and adds it; more as in [Add a user](operations.md#add-a-user) (restart the backend after adding one) |
+| Everything, with your own Keycloak (`./setup.sh --keycloak-url <url>`) | `COMPOSE_PROFILES=vault,backend,frontend`; `KEYCLOAK_SERVER_URL` (the URL the backend container reaches it at; `http://host.docker.internal:<port>` for one published on this machine on an address other than `127.0.0.1`); `KC_HOSTNAME` (its public URL, for the account link; `setup.sh` sets the URL given unless one is set); `KEYCLOAK_CLIENT_SECRET` (its `sindit` client's secret: `setup.sh` asks for it, Enter keeps the one in `.env`) | that Keycloak, with the realm of `keycloak/import` or one set up as [`keycloak/README.md`](../keycloak/README.md#realm-import) says; add users there |
+| Backend only (`./setup.sh --no-frontend`, with `--accounts` or `--keycloak-url` too) | `COMPOSE_PROFILES=vault,keycloak,backend`, or `vault,backend` with `USE_KEYCLOAK=false` | for API use, or a frontend run elsewhere |
+| Services only, development (`./setup.sh --services-only`, prints the commands of [D5](#d5-services-in-docker-code-from-source)) | `COMPOSE_PROFILES=vault,keycloak` | GraphDB and Keycloak in Docker; the backend and the frontend from the checkouts |
 
 ### D2 Everything, without Keycloak
 Sign-in with the accounts file (in-memory authentication) instead of Keycloak.
@@ -110,7 +143,7 @@ GraphDB and the backend, without the frontend: for API use, or a frontend run el
 3. Sign in at the API: `POST http://localhost:9017/token` with the user's name and password returns a token (see [Authentication](api.md#authentication)); `http://localhost:9017/docs` lists the routes.
 
 ### D5 Services in Docker, code from source
-For development: GraphDB and Keycloak in Docker, the backend (uv) and the frontend (`npm run dev`) from the checkouts. Besides Docker, it needs [uv](https://docs.astral.sh/uv/) and Node.js (see the frontend's README).
+For development: GraphDB, Vault and Keycloak in Docker, the backend (uv) and the frontend (`npm run dev`) from the checkouts. Besides Docker, it needs [uv](https://docs.astral.sh/uv/) and Node.js (see the frontend's README).
 
 1. Clone both repositories, as in [D1](#d1-everything-with-keycloak).
 2. Start the services and create the first user:
@@ -118,7 +151,7 @@ For development: GraphDB and Keycloak in Docker, the backend (uv) and the fronte
    ./setup.sh --services-only
    ```
    It asks for the first Keycloak user, as in D1, and prints the commands of steps 3 and 4 with the settings of `.env`.
-3. Run the backend from this checkout with the settings of `.env` (`USE_KEYCLOAK`, the client secret; read from the file, so the secret stays out of your shell history). `dev_environment_backend.env` reaches GraphDB at `localhost:7200` and Keycloak at `http://localhost:8081`; with other host ports in `.env`, set `GRAPHDB_PORT` and `KEYCLOAK_SERVER_URL=http://localhost:<port>` in the shell for this command (they take precedence over `.env`; not in `.env`, where `KEYCLOAK_SERVER_URL` is the backend container's).
+3. Run the backend from this checkout with the settings of `.env` (`USE_KEYCLOAK`, the client secret, `USE_HASHICORP_VAULT` and the backend's Vault token; read from the file, so the secrets stay out of your shell history). `dev_environment_backend.env` reaches GraphDB at `localhost:7200`, Vault at `http://127.0.0.1:8200` and Keycloak at `http://localhost:8081`; with other host ports in `.env`, set `GRAPHDB_PORT`, `HASHICORP_URL=http://localhost:<port>` and `KEYCLOAK_SERVER_URL=http://localhost:<port>` in the shell for this command (they take precedence over `.env`; not in `.env`, where `KEYCLOAK_SERVER_URL` is the backend container's).
    ```bash
    uv sync --locked
    uv run --env-file .env --no-sync python src/sindit/run_sindit.py
@@ -200,8 +233,17 @@ It switches the user's current workspace to that workspace (`NordicTestLab` unle
 ## Add-ons
 For any of the options above.
 
-### Secrets: file vault or HashiCorp Vault
-The secrets of connections, dataspaces and AI deployments (passwords, tokens, API keys) are stored per user in a vault, through the API's `/vault` routes (see [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments)). By default it is a file vault: `FSVAULT_PATH` (in `./data_sindit` with Docker Compose), see [Vault and workspace files](operations.md#vault-and-workspace-files). For HashiCorp Vault (a KV version 2 mount), start the backend with `USE_HASHICORP_VAULT=True`, `HASHICORP_URL` and `HASHICORP_TOKEN` set in the shell (L1, L2, D5's backend); how users' paths map to it and what its token needs: [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments). The Docker Compose setup (D1 to D4) uses the file vault: its backend container reads these three settings from `docker_environment_backend.env`, and Compose passes none of them from `.env`, so setting them in `.env` changes nothing.
+### Secrets: HashiCorp Vault or the file vault
+The secrets of connections, dataspaces and AI deployments (passwords, tokens, API keys) are stored per user in a vault, through the API's `/vault` routes (see [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments)), and so is the token signing key of in-memory authentication. Two stores:
+
+- **HashiCorp Vault**, the default of a new Docker installation (D1 to D5): the service `vault` (profile `vault`, `USE_HASHICORP_VAULT=true` in `.env`), the official image `hashicorp/vault`, pinned. HashiCorp Vault is under the [Business Source License 1.1](https://github.com/hashicorp/vault/blob/main/LICENSE), not an open-source license: check its terms before you deploy SINDIT for others. Vault keeps the secrets encrypted in the volume `vault_data` and listens on the Compose network (its port is published on `127.0.0.1` only, for D5's backend), without TLS.
+  - **Set up by `setup.sh`** (by hand: [D1](#d1-everything-with-keycloak), *Without the script*): it initialises Vault with one unseal key, writes the key and the root token to `.vault-unseal-key` next to `.env` (git-ignored, kept out of the image, mode 0600; never in `.env`, a command line or a log), creates the KV version 2 mount `secret`, the policy `sindit` and the backend's own token: an orphan periodic token of that policy (period 30 days), in `.env` as `HASHICORP_TOKEN`. The root token is not revoked: whoever has the unseal key can make a new root token anyway, so the file holds nothing more than the key alone gives, and `setup.sh` needs it for the next steps. Keep `.vault-unseal-key` as you keep `.env`, and back it up: without it, the secrets cannot be read again.
+  - **Unsealing:** Vault starts sealed. `./setup.sh start` (and `./setup.sh`) unseals it, and the service `vault-unseal` unseals it whenever it finds it sealed (every 5 s; after a reboot too), with the first line of `.vault-unseal-key`, which Compose mounts into that service only. Compose starts the backend once Vault is unsealed, and the backend waits for an unsealed Vault when it starts (up to 5 minutes; after a reboot, Docker starts every service at once). The service also undoes a seal made on purpose: to seal Vault in an emergency, stop it first (`docker compose stop vault-unseal`), then seal it ([HashiCorp Vault in Docker](operations.md#hashicorp-vault-in-docker)).
+  - **The backend's token** is renewed by the backend while it runs (see [HashiCorp Vault token](configuration.md#hashicorp-vault-token)); stopped for more than its period, it expires, and `./setup.sh start` makes a new one (`docker compose up` alone does not: the backend then reads no secret).
+  - **Not included:** TLS, high availability and auto-unseal. On a server where Vault should be reached from elsewhere: give its listener a certificate (`tls_cert_file`, `tls_key_file` in `VAULT_LOCAL_CONFIG`, `"tls_disable": false`), set `HASHICORP_URL` to its `https://` URL (the backend container must trust the certificate's authority), and keep its port on a network only the backend reaches; auto-unseal through a cloud KMS replaces the key file.
+- **The file vault**, a `.properties` file per user (`FSVAULT_PATH`, in `./data_sindit` with Docker Compose, see [Vault and workspace files](operations.md#vault-and-workspace-files)): the default without Docker (L1, L2), and the store of Docker installations set up before Vault was the default. An existing `.env` keeps its store: without `USE_HASHICORP_VAULT`, Compose uses the file vault, and so does `setup.sh` (also for a new `.env` in a folder whose `./data_sindit` has a file vault). To use it in a new Docker installation, set `USE_HASHICORP_VAULT=false` and leave `vault` out of `COMPOSE_PROFILES` in `.env` before the first `./setup.sh`.
+
+Without Docker, HashiCorp Vault is used when the backend starts with `USE_HASHICORP_VAULT=True`, `HASHICORP_URL` and `HASHICORP_TOKEN` set in the shell (L1, L2); how users' paths map to it and what its token needs: [Secret paths](api.md#secret-paths-of-connections-dataspaces-and-ai-deployments) and [HashiCorp Vault token](configuration.md#hashicorp-vault-token).
 
 ### Dataspace (EDC)
 An EDC connector (run elsewhere; SINDIT does not include one) calls the backend's API (`GET /dataspace/node`) at the URL a dataspace names as its *SINDIT API Base URL*. In Compose, the frontend reaches the backend at `http://sindit:9017`, which no EDC outside the Compose network reaches, and the API's host port is on `127.0.0.1` only. For a dataspace, put an HTTPS reverse proxy in front of the API (as for the frontend in [Running on a server](#running-on-a-server); set `TRUSTED_PROXIES`, see [Browser origins and reverse proxies](configuration.md#browser-origins-and-reverse-proxies)) and set its public URL in `.env` as `SINDIT_API_PUBLIC_URL` (for example `SINDIT_API_PUBLIC_URL=https://sindit-api.example.org`), then `docker compose up -d` (or `./setup.sh`). The frontend then offers it as the dataspace form's default *SINDIT API Base URL* and links it on its About page (with the frontend release after 0.4.1, or its develop branch from 2026-12-15 on); empty or unset, the form offers `http://sindit:9017` as before. `setup.sh` does not ask for it. The EDC's management endpoint must be a destination the backend may reach ([Services on private networks](#services-on-private-networks)). How offers are published and withdrawn: [Dataspace offers (EDC)](api.md#dataspace-offers-edc).
@@ -227,6 +269,7 @@ What holds data:
 | The knowledge graph (GraphDB's repository) | `./GraphDB/home/data` | `GraphDB/home` |
 | Accounts, workspaces, the file vaults, refresh tokens | `./data_sindit` | `src/sindit/environment_and_configuration` (`user.json`, `workspace.json`, `vault*.properties`, `refresh_tokens.json`) |
 | Keycloak's realm and users | volume `keycloak_postgres` (named after the Compose project, e.g. `sindit_keycloak_postgres`) | your Keycloak |
+| Users' secrets in HashiCorp Vault, and its unseal key and root token | volume `vault_data` (e.g. `sindit_vault_data`) and `.vault-unseal-key` | your Vault |
 | Settings and secrets | `.env` | your shell |
 
 Back up while everything is stopped: `./setup.sh stop`, and for D5 and the runs without Docker also the backend (Ctrl+C). The backups hold secrets and password hashes: each goes into a new folder only you can open, outside the checkout, and nothing is archived if that folder cannot be created. From the `sindit` folder, the block of your option (the Docker folders belong to root: `sudo`).
@@ -255,4 +298,10 @@ backup=../sindit-backup-$(date +%Y%m%d-%H%M%S)
 mkdir -m 700 "$backup" &&
 tar -czf "$backup/sindit.tar.gz" GraphDB/home src/sindit/environment_and_configuration
 ```
-The last command of the Docker blocks archives Keycloak's database volume through its stopped container; it fails when this project has no Keycloak container (D2, D3). `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).
+The last command of the Docker blocks archives Keycloak's database volume through its stopped container; it fails when this project has no Keycloak container (D2, D3). With HashiCorp Vault (D1 to D5, unless set up with the file vault), also back up its volume and `.vault-unseal-key`, into the same folder; restoring them: [HashiCorp Vault in Docker](operations.md#hashicorp-vault-in-docker):
+```bash
+cp .vault-unseal-key "$backup/" &&
+docker run --rm --volumes-from "$(docker compose ps -a -q vault)" -v "$(cd "$backup" && pwd)":/backup \
+    alpine tar -czf /backup/vault.tar.gz -C /vault/file .
+```
+ `./setup.sh reset` deletes all data of a Docker installation after asking (`.env` stays); see [D1](#d1-everything-with-keycloak). The vault and workspace files must be restored together, and kept private: see [Vault and workspace files](operations.md#vault-and-workspace-files).

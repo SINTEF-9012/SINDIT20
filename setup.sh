@@ -1,15 +1,17 @@
 #!/bin/sh
 # SINDIT in Docker, from the clone to a signed-in user, in one command:
 # creates .env with random secrets, builds and starts docker-compose.yaml,
-# waits until it is healthy and creates the first user. ./setup.sh --help
+# sets up HashiCorp Vault, waits until it is healthy and creates the first
+# user. ./setup.sh --help
 #
 # Passwords and secrets never go into a command line (they would show in ps):
 # they are read and passed on with shell builtins (read, printf) only, to a
 # container's standard input.
 set -eu
 umask 077
-# Typed secrets go into these: never exported, even if the calling shell did.
-unset PASSWORD REPLY new_secret
+# Typed and generated secrets go into these: never exported, even if the
+# calling shell did.
+unset PASSWORD REPLY new_secret vault_key vault_root token
 
 cd "$(dirname -- "$0")"
 REPO=$(pwd)
@@ -18,8 +20,15 @@ FRONTEND_REPO_URL=https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend.git
 # Seconds `up` waits for every service to be healthy (the first Keycloak start
 # takes minutes).
 WAIT_TIMEOUT=900
-ALL_PROFILES="--profile keycloak --profile backend --profile frontend"
+ALL_PROFILES="--profile vault --profile keycloak --profile backend --profile frontend"
 LOCK=.setup.lock
+# Vault's unseal key (first line) and root token (second line), written when
+# Vault is set up; docker-compose.yaml mounts it into vault-unseal.
+VAULT_KEY_FILE=.vault-unseal-key
+# The backend's Vault token: renewable for ever, but it expires when not
+# renewed for this long, in seconds: 30 days (the backend renews it while it
+# runs; setup.sh start gives it a new one after a longer stop).
+VAULT_TOKEN_PERIOD=2592000
 
 # On exit (also after Ctrl-C): the terminal's echo back on, no temporary copy
 # of .env (it holds the secrets) and no lock left behind.
@@ -41,9 +50,11 @@ Usage: ./setup.sh [option...]      set up and start SINDIT in Docker
 
 Set up (needs Docker with Compose 2.20 or later; on Windows, run it in WSL 2):
 creates .env from .env.example with random secrets (an existing .env is kept,
-only missing values are added), builds and starts the services, waits until
-they are healthy, creates the first user (asked for here, once) and prints
-the URL to open. Running it again is safe: secrets and users stay.
+only missing values are added), builds and starts the services, sets up
+HashiCorp Vault for users' secrets (its unseal key and root token in
+.vault-unseal-key), waits until they are healthy, creates the first user
+(asked for here, once) and prints the URL to open. Running it again is safe:
+secrets, Vault and users stay.
 
 Options (without any, a new .env gets everything with Keycloak, an existing
 .env keeps its choice):
@@ -57,10 +68,13 @@ Options (without any, a new .env gets everything with Keycloak, an existing
   -h, --help            this text
 
 Commands:
-  start                 start the services again (after stop, or a reboot)
+  start                 start the services again (after stop, or a reboot) and
+                        unseal Vault
   stop                  stop the services; the data stays
-  status                show the services and the URLs (or that they are stopped)
-  reset                 delete all data (asks first); .env is kept
+  status                show the services and the URLs (or that they are
+                        stopped), and whether Vault is sealed
+  reset                 delete all data (asks first), Vault's and its key file
+                        too; .env is kept
 EOF
 }
 
@@ -162,6 +176,22 @@ uses_keycloak() {
         '' | true | True | TRUE | t) return 0 ;;
     esac
     return 1
+}
+
+# uses_vault: whether the backend keeps users' secrets in HashiCorp Vault
+# (without USE_HASHICORP_VAULT, Compose's default: the file vault).
+uses_vault() {
+    case $(env_get USE_HASHICORP_VAULT) in
+        true | True | TRUE | t) return 0 ;;
+    esac
+    return 1
+}
+
+# has_file_vault: whether ./data_sindit has a file vault (or cannot be read,
+# so might have one).
+has_file_vault() {
+    [ -e data_sindit/vault.properties ] ||
+        { [ -d data_sindit ] && [ ! -x data_sindit ]; }
 }
 
 # current_signin: the sign-in .env has: keycloak, accounts or external.
@@ -293,10 +323,18 @@ prepare_env() {
     new_env=
     [ -e .env ] || new_env=1
     old_signin=keycloak old_url=
+    # Users' secrets: Vault for a new installation; one with a file vault
+    # keeps it, as does an existing .env (docs/install.md, "Secrets").
+    storage=vault
+    if [ -n "$new_env" ] && has_file_vault; then
+        storage=files
+        say "./data_sindit has a file vault: its secrets stay there (USE_HASHICORP_VAULT=false)."
+    fi
     if [ -z "$new_env" ]; then
         chmod 600 .env
         old_signin=$(current_signin)
         old_url=$(env_get KEYCLOAK_SERVER_URL)
+        uses_vault || storage=files
         if [ -z "$option_given" ]; then
             signin=$old_signin keycloak_url=$old_url
             env_has COMPOSE_PROFILES && scope=$(current_scope)
@@ -331,10 +369,9 @@ prepare_env() {
 }
 
 apply_option() {
-    case $signin in
-        keycloak) profiles=keycloak ;;
-        *) profiles= ;;
-    esac
+    profiles=
+    [ "$storage" != vault ] || profiles=vault
+    [ "$signin" != keycloak ] || profiles=${profiles:+$profiles,}keycloak
     case $scope in
         all) profiles=${profiles:+$profiles,}backend,frontend ;;
         no-frontend) profiles=${profiles:+$profiles,}backend ;;
@@ -345,6 +382,11 @@ apply_option() {
         env_set USE_KEYCLOAK false
     else
         env_set USE_KEYCLOAK true
+    fi
+    if [ "$storage" = vault ]; then
+        env_set USE_HASHICORP_VAULT true
+    else
+        env_set USE_HASHICORP_VAULT false
     fi
     kc_hostname=$(env_get KC_HOSTNAME)
     if [ "$signin" = external ]; then
@@ -471,6 +513,7 @@ start_services() {
     fi
     # Services of profiles no longer chosen (an earlier option) are stopped.
     inactive=
+    has_profile vault || inactive="$inactive vault vault-unseal"
     has_profile keycloak || inactive="$inactive keycloak"
     has_profile backend || inactive="$inactive sindit"
     has_profile frontend || inactive="$inactive frontend"
@@ -486,11 +529,250 @@ start_services() {
         docker compose build ||
             die "the images did not build (see above). .env is kept: fix the cause, then run ./setup.sh again."
     fi
+    prepare_vault
     say "Starting; waiting until every service is healthy..."
     if ! docker compose up -d --wait --wait-timeout "$WAIT_TIMEOUT"; then
         docker compose ps
         die "a service did not become healthy: see docker compose logs <service>."
     fi
+}
+
+# ---- Vault ----------------------------------------------------------------
+
+# The Vault admin script, run in the vault container (busybox sh). Secrets
+# reach it on its standard input only, one per line, and leave it on its
+# standard output: state (none; prints uninitialized, sealed, unsealed or
+# down), init (none; prints the unseal key and the root token), unseal (the
+# key), configure (the root token and the backend's token, maybe empty: the
+# KV version 2 mount secret and the policy sindit, then prints the backend's
+# token: the one given, renewed, while it is an orphan token of the policy
+# sindit alone with the period setup.sh gives, else a new one).
+# shellcheck disable=SC2016 # expanded by sh in the container
+VAULT_ADMIN_SCRIPT='
+set -eu
+# field TOKEN NAME: a field of the lookup of TOKEN.
+field() { VAULT_TOKEN=$1 vault read -field="$2" auth/token/lookup-self 2>/dev/null; }
+# usable TOKEN PERIOD: whether TOKEN is a token as setup.sh makes them (that
+# PERIOD, in seconds), renewed now (one that cannot be renewed is not).
+usable() {
+    [ "$(field "$1" policies)" = "[default sindit]" ] &&
+        [ "$(field "$1" orphan)" = true ] &&
+        [ "$(field "$1" explicit_max_ttl)" = 0 ] &&
+        [ "$(field "$1" period)" = "$2" ] &&
+        VAULT_TOKEN=$1 vault token renew >/dev/null 2>&1
+}
+case $1 in
+state)
+    rc=0
+    out=$(vault status -format=json 2>/dev/null) || rc=$?
+    case $rc:$out in
+        [02]:*"\"initialized\": false"*) echo uninitialized ;;
+        [02]:*"\"sealed\": true"*) echo sealed ;;
+        0:*"\"sealed\": false"*) echo unsealed ;;
+        *) echo down ;;
+    esac
+    ;;
+init)
+    out=$(vault operator init -key-shares=1 -key-threshold=1 -format=json)
+    key=$(printf "%s\n" "$out" | sed -n "/\"unseal_keys_b64\"/{n;s/[] \",[]//g;p;}")
+    root=$(printf "%s\n" "$out" | sed -n "s/^ *\"root_token\": \"\([^\"]*\)\".*/\1/p")
+    [ -n "$key" ] && [ -n "$root" ] || { echo "Vault answered init without keys." >&2; exit 4; }
+    printf "%s\n%s\n" "$key" "$root"
+    ;;
+unseal)
+    IFS= read -r key
+    printf "%s" "$key" | vault write sys/unseal key=- >/dev/null
+    ;;
+root-ok)
+    # Whether the root token is valid in this Vault (just unsealed, it takes
+    # a moment to become active).
+    IFS= read -r VAULT_TOKEN
+    export VAULT_TOKEN
+    tries=0
+    until vault token lookup >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 15 ] || exit 4
+        sleep 1
+    done
+    ;;
+configure)
+    IFS= read -r VAULT_TOKEN
+    IFS= read -r current || current=
+    export VAULT_TOKEN
+    # Just unsealed, Vault takes a moment to become active.
+    tries=0
+    until vault token lookup >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 30 ]; then
+            echo "Vault refused the root token in .vault-unseal-key, or is not active." >&2
+            exit 4
+        fi
+        sleep 1
+    done
+    if type=$(vault read -field=type sys/mounts/secret 2>/dev/null); then
+        options=$(vault read -field=options sys/mounts/secret 2>/dev/null) || options=
+        case $type:$options in
+            kv:*version:2*) ;;
+            *)
+                echo "Vault has a mount secret/ that is not KV version 2: SINDIT needs KV version 2 there. Nothing changed." >&2
+                exit 4
+                ;;
+        esac
+    else
+        vault secrets enable -path=secret -version=2 kv >/dev/null
+    fi
+    printf "%s\n" "path \"secret/data/*\" { capabilities = [\"create\", \"read\", \"update\", \"delete\"] }" \
+        "path \"secret/metadata/*\" { capabilities = [\"list\", \"read\", \"delete\"] }" |
+        vault policy write sindit - >/dev/null
+    if [ -n "$current" ] && usable "$current" "$2"; then
+        printf "%s\n" "$current"
+        exit 0
+    fi
+    vault token create -policy=sindit -period="$2" -orphan -field=token
+    echo
+    ;;
+esac
+'
+
+# vault_admin ACTION [LINE...]: runs the script with the LINEs on its standard
+# input.
+vault_admin() {
+    action=$1
+    shift
+    printf '%s\n' "$@" |
+        docker compose exec -T vault sh -c "$VAULT_ADMIN_SCRIPT" vault-admin "$action" "$VAULT_TOKEN_PERIOD"
+}
+
+# vault_state: uninitialized, sealed, unsealed or down.
+vault_state() {
+    state=$(vault_admin state 2>/dev/null) || state=down
+    case $state in
+        uninitialized | sealed | unsealed) printf '%s' "$state" ;;
+        *) printf down ;;
+    esac
+}
+
+# vault_volume: the volume of this Compose project that Vault keeps its data
+# in, if it exists (empty otherwise). Fails when Docker cannot say.
+vault_volume() {
+    # shellcheck disable=SC2086 # the profile options
+    config=$(docker compose $ALL_PROFILES config --format json 2>/dev/null) || return 1
+    project=$(printf '%s\n' "$config" | sed -n 's/^  "name": "\([^"]*\)",$/\1/p' | head -n 1)
+    [ -n "$project" ] || return 1
+    docker volume ls -q --filter "label=com.docker.compose.project=$project" \
+        --filter label=com.docker.compose.volume=vault_data
+}
+
+# key_opens_vault: whether the key file opens this project's Vault: its
+# unseal key unseals it (if sealed) and its root token is valid there. Starts
+# Vault if needed.
+key_opens_vault() {
+    docker compose up -d vault >/dev/null 2>&1 || return 1
+    tries=0
+    while state=$(vault_state) && [ "$state" = down ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || return 1
+        sleep 1
+    done
+    [ "$state" != uninitialized ] || return 1
+    read_vault_keys
+    if [ "$state" = sealed ]; then
+        vault_admin unseal "$vault_key" >/dev/null 2>&1 || return 1
+    fi
+    vault_admin root-ok "$vault_root" >/dev/null 2>&1 || return 1
+    vault_key='' vault_root=''
+}
+
+# check_key_file: the key file is a regular file (not a link), for its owner
+# only, before anything reads or mounts it.
+check_key_file() {
+    if [ -L "$VAULT_KEY_FILE" ] || { [ -e "$VAULT_KEY_FILE" ] && [ ! -f "$VAULT_KEY_FILE" ]; }; then
+        die "$VAULT_KEY_FILE is a link or not a file: it must be the file with Vault's unseal key and root token."
+    fi
+    [ ! -e "$VAULT_KEY_FILE" ] || chmod 600 "$VAULT_KEY_FILE" ||
+        die "could not make $VAULT_KEY_FILE readable by you only (chmod 600)."
+}
+
+# read_vault_keys: the key file's two lines into vault_key and vault_root.
+read_vault_keys() {
+    vault_key='' vault_root=''
+    { IFS= read -r vault_key && IFS= read -r vault_root; } <"$VAULT_KEY_FILE" || :
+    [ -n "$vault_key" ] && [ -n "$vault_root" ] ||
+        die "$VAULT_KEY_FILE does not have Vault's unseal key and root token (two lines): restore it from your backup. (Empty because its first set-up was interrupted? Then Vault holds no secrets yet: delete its data, docker compose rm -sf vault vault-unseal and docker volume rm on its volume, then the file, and run ./setup.sh again.)"
+}
+
+# init_vault: initialises Vault (one key share) into a new key file, created
+# exclusively (umask 077: mode 0600): the key exists nowhere else.
+init_vault() {
+    say "Setting up Vault (its unseal key and root token go to $VAULT_KEY_FILE, mode 0600: back it up with .env)..."
+    if (set -C && vault_admin init >"$VAULT_KEY_FILE"); then
+        return 0
+    fi
+    # Nothing to lose yet: Vault holds no secrets. Find out what to undo.
+    case $(vault_state) in
+        uninitialized)
+            [ -s "$VAULT_KEY_FILE" ] || rm -f -- "$VAULT_KEY_FILE"
+            die "Vault was not set up (see above): run ./setup.sh again."
+            ;;
+        down)
+            die "Vault did not answer after its set-up (see above). Nothing was deleted: run ./setup.sh again once it answers (docker compose logs vault)."
+            ;;
+    esac
+    volume=$(vault_volume) || volume=
+    die "Vault was set up, but its unseal key did not reach $VAULT_KEY_FILE, so it can never be unsealed. It holds no secrets yet: delete its data (docker compose rm -sf vault vault-unseal, then docker volume rm ${volume:-<its volume>}), delete $VAULT_KEY_FILE, and run ./setup.sh again."
+}
+
+# prepare_vault: starts Vault and sets it up the first time (one unseal key,
+# kept with the root token in .vault-unseal-key), unseals it, and makes sure
+# that it has SINDIT's KV mount and policy and that .env has a valid token of
+# the backend's own (a new one after the old one expired).
+prepare_vault() {
+    has_profile vault || return 0
+    check_key_file
+    # A key file, but no Vault volume in this project (a renamed folder, or
+    # one deleted): never start an empty Vault next to it.
+    if [ -e "$VAULT_KEY_FILE" ]; then
+        volume=$(vault_volume) ||
+            die "Docker did not say whether this project has a Vault volume (docker volume ls): run ./setup.sh again."
+        [ -n "$volume" ] ||
+            die "$VAULT_KEY_FILE exists, but this Compose project has no Vault volume: Vault's data was deleted, or is another project's (a renamed folder, COMPOSE_PROJECT_NAME). Restore the volume, or move $VAULT_KEY_FILE away (it opens nothing here) and run ./setup.sh again for an empty Vault."
+    fi
+    if ! out=$(docker compose up -d vault 2>&1); then
+        warn "$out"
+        die "Vault did not start (see above)."
+    fi
+    tries=0
+    while state=$(vault_state) && [ "$state" = down ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || die "Vault does not answer: see docker compose logs vault."
+        sleep 1
+    done
+    if [ "$state" = uninitialized ]; then
+        if [ -e "$VAULT_KEY_FILE" ]; then
+            die "Vault has no data, but $VAULT_KEY_FILE exists: Vault's volume was deleted or replaced. Restore the volume from your backup, or move $VAULT_KEY_FILE away (it opens nothing now) and run ./setup.sh again for an empty Vault."
+        fi
+        init_vault
+        state=sealed
+    elif [ ! -e "$VAULT_KEY_FILE" ]; then
+        die "Vault is set up, but $VAULT_KEY_FILE (its unseal key and root token) is missing: restore it from your backup (docs/operations.md, HashiCorp Vault in Docker)."
+    fi
+    read_vault_keys
+    if [ "$state" != unsealed ]; then
+        vault_admin unseal "$vault_key" ||
+            die "Vault did not unseal with the key in $VAULT_KEY_FILE (see above)."
+    fi
+    current=$(env_get HASHICORP_TOKEN)
+    token=$(vault_admin configure "$vault_root" "$current") ||
+        die "Vault could not be set up for SINDIT (see above)."
+    vault_key='' vault_root=''
+    case $token in
+        '' | *[!A-Za-z0-9._-]*) die "Vault answered an unexpected token." ;;
+    esac
+    if [ "$token" != "$current" ]; then
+        env_set HASHICORP_TOKEN "$token"
+        say "Wrote the backend's new Vault token to .env (HASHICORP_TOKEN)."
+    fi
+    token='' current=''
 }
 
 # The Keycloak admin script, run in the keycloak container with bash. It signs
@@ -631,6 +913,9 @@ print_urls() {
         say "Keycloak admin:   $keycloak/admin (user and password: KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD in .env)"
     fi
     say "GraphDB:          http://localhost:${graphdb_port:-7200}"
+    if has_profile vault; then
+        say "Vault:            users' secrets; its unseal key and root token are in $VAULT_KEY_FILE (back it up with .env)"
+    fi
     if ! has_profile backend; then
         print_host_commands
     fi
@@ -642,6 +927,10 @@ print_host_commands() {
     kc_port=$(env_get KC_HTTP_HOST_PORT)
     settings=
     [ "${graphdb_port:-7200}" = 7200 ] || settings="GRAPHDB_PORT=$graphdb_port "
+    vault_port=$(env_get VAULT_HOST_PORT)
+    if has_profile vault && [ "${vault_port:-8200}" != 8200 ]; then
+        settings="${settings}HASHICORP_URL=http://localhost:$vault_port "
+    fi
     if uses_keycloak && [ -z "$(env_get KEYCLOAK_SERVER_URL)" ] && [ "${kc_port:-8081}" != 8081 ]; then
         settings="${settings}KEYCLOAK_SERVER_URL=http://localhost:$kc_port "
     fi
@@ -715,6 +1004,14 @@ cmd_status() {
         return
     fi
     docker compose ps
+    if has_profile vault; then
+        case $(vault_state) in
+            unsealed) ;;
+            sealed) warn "Vault is sealed: ./setup.sh start unseals it." ;;
+            uninitialized) warn "Vault is not set up: ./setup.sh sets it up." ;;
+            *) warn "Vault does not answer: see docker compose logs vault." ;;
+        esac
+    fi
     print_urls
 }
 
@@ -728,9 +1025,18 @@ cmd_reset() {
     done
     say "This deletes all SINDIT data of this folder: GraphDB's repositories"
     say "(./GraphDB/home/data), workspaces, vaults and accounts (./data_sindit),"
-    say "and Keycloak's database with its users. .env (the secrets) is kept."
+    say "Vault with users' secrets and its key file ($VAULT_KEY_FILE), and"
+    say "Keycloak's database with its users. .env (the secrets) is kept."
     ask "Type delete to go on: "
     [ "$REPLY" = delete ] || die "nothing deleted."
+    # The key file goes only with the Vault it opens: this project's, checked
+    # before anything is deleted.
+    if [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ]; then
+        check_key_file
+        if ! key_opens_vault; then
+            die "$VAULT_KEY_FILE does not open this project's Vault (or Vault does not answer): it may open another project's (a renamed folder, COMPOSE_PROJECT_NAME). Nothing deleted. Move it away (or restore its Vault), then run ./setup.sh reset again."
+        fi
+    fi
     # shellcheck disable=SC2086 # the profile options
     docker compose $ALL_PROFILES down --volumes --remove-orphans
     # The folders belong to root (the containers write them): emptied in a
@@ -741,6 +1047,18 @@ cmd_reset() {
         -c 'shopt -s dotglob nullglob; rm -rf -- /opt/graphdb/dist/data/* /sindit-data/*'
     # The network that run created.
     docker compose down >/dev/null 2>&1 || true
+    if [ -e "$VAULT_KEY_FILE" ] || [ -L "$VAULT_KEY_FILE" ]; then
+        if volume=$(vault_volume) && [ -z "$volume" ]; then
+            # Vault's volume is gone: its key and the backend's token open
+            # nothing.
+            rm -f -- "$VAULT_KEY_FILE"
+            if env_has HASHICORP_TOKEN; then
+                env_set HASHICORP_TOKEN ""
+            fi
+        else
+            warn "Kept $VAULT_KEY_FILE: Docker did not confirm that Vault's volume is gone (docker volume ls). Delete the file once it is."
+        fi
+    fi
     say ""
     say "Deleted. ./setup.sh sets SINDIT up again (with a new first user)."
 }

@@ -12,5 +12,7 @@ src/sindit/environment_and_configuration/*
 # setup.sh's temporary copies of .env (removed on exit) and its lock.
 .env.*
 .setup.lock/
+# Vault's unseal key and root token (setup.sh).
+.vault-unseal-key
 data_sindit/
 GraphDB/home/
