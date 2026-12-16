@@ -348,11 +348,15 @@ def seed(api: Api, prefix: str, args) -> None:
         print(f"  {u(slug)}")
 
 
+def relationship_uris(prefix: str) -> list[str]:
+    return [f"{prefix}ntl-rel-{t}-{s}-{g}" for t, s, g, _ in RELATIONSHIPS]
+
+
 def all_uris(prefix: str, include_s3: bool) -> list[str]:
     def u(slug: str) -> str:
         return f"{prefix}ntl-{slug}"
 
-    uris = [u(f"rel-{t}-{s}-{g}") for t, s, g, _ in RELATIONSHIPS]
+    uris = relationship_uris(prefix)
     uris += [u(f"svc-climate-testing-{p[0]}") for p in SERVICE_PROPS]
     uris += [u(f"climate-chamber-cc01-{p[0]}") for p in CHAMBER_PROPS + CHAMBER_STREAMS]
     uris += [u(f"test-report-tc-2026-014-{p[0]}") for p in REPORT_PROPS]
@@ -363,11 +367,24 @@ def all_uris(prefix: str, include_s3: bool) -> list[str]:
     return uris
 
 
+def delete_relationship(api: Api, uri: str) -> None:
+    """`DELETE /kg/node` refuses relationships (404); a 404 here means gone."""
+    try:
+        api.delete("/kg/relationship", relationship_uri=uri)
+    except ApiError as e:
+        if e.code != 404:
+            raise
+
+
 def reset(api: Api, prefix: str, args) -> None:
     uris = all_uris(prefix, include_s3=bool(args.s3_connection))
+    relationships = set(relationship_uris(prefix))
     for uri in uris:
         try:
-            api.delete("/kg/node", node_uri=uri)
+            if uri in relationships:
+                delete_relationship(api, uri)
+            else:
+                api.delete("/kg/node", node_uri=uri)
         except RuntimeError as e:
             print(f"  skip {uri}: {e}")
     print(f"Deleted up to {len(uris)} demo nodes (files in MinIO are not touched).")
