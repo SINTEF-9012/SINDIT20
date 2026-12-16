@@ -5,7 +5,8 @@ The backend authenticates to HashiCorp Vault with one token from the
 environment (``HASHICORP_TOKEN``). A periodic token expires unless it is
 renewed within its period, and other tokens expire at the end of their TTL.
 :class:`VaultTokenRenewer` reads the token's TTL with ``lookup_self`` and
-renews it with ``renew_self`` once a fraction of that TTL has passed, in a
+renews it with ``renew_self`` once a fraction of that TTL has passed (the
+renewal's answer has the next TTL), in a
 daemon thread that the app starts at startup and stops at shutdown. A token
 that cannot be renewed or does not expire is left alone. Nothing here logs
 the token or Vault's answers (they hold the token and its accessor); a
@@ -54,23 +55,31 @@ class VaultTokenRenewer:
         self._retry_delays = retry_delays
         self._clock = clock
         self._lock = threading.Lock()
+        # One step at a time: a thread stopped during a request to Vault may
+        # still finish its step after a new thread has started (B9.8a).
+        self._step_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         # Whether the next step renews (the first one only looks up the TTL).
         self._renew_due = False
         self._failures = 0
-        # When the token expires (clock time), from the last lookup.
+        # When the token expires (clock time), from the last TTL read.
         self._expires_at: float | None = None
         self._left_alone_logged = False
 
     def start(self) -> None:
-        """Start the renewal thread unless it runs."""
+        """Start the renewal thread unless one runs and is not stopping.
+
+        A thread still in a request to Vault after :meth:`stop` gave up
+        waiting for it ends after that request; a new one is started."""
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stop.is_set()
+            ):
                 return
             self._stop = stop = threading.Event()
-            self._renew_due = False
-            self._failures = 0
             self._thread = threading.Thread(
                 target=self._run,
                 args=(stop,),
@@ -92,23 +101,40 @@ class VaultTokenRenewer:
         return thread is not None and thread.is_alive()
 
     def _run(self, stop: threading.Event) -> None:
+        with self._step_lock:
+            if stop.is_set():
+                return
+            # Time has passed since an earlier thread's steps: look up first.
+            self._renew_due = False
+            self._failures = 0
         while not stop.is_set():
             delay = self.step()
             if delay is None or stop.wait(delay):
                 return
 
     def step(self) -> float | None:
-        """Renew the token if a renewal is due, then look up its TTL. Return
+        """Renew the token if a renewal is due, else look up its TTL. Return
         the seconds to wait before the next step, or ``None`` when the token
         is left alone (not renewable, or no expiry)."""
+        with self._step_lock:
+            return self._step()
+
+    def _step(self) -> float | None:
         token = self._client.auth.token
+        ttl = None
         try:
             if self._renew_due:
-                token.renew_self()
+                answer = token.renew_self()
                 logger.debug("HashiCorp Vault token renewed")
-            data = token.lookup_self()["data"]
-            ttl = float(data.get("ttl") or 0)
-            renewable = bool(data.get("renewable"))
+                # The renewal's answer has the new TTL; a lookup only if not.
+                auth = answer.get("auth") if isinstance(answer, dict) else None
+                if isinstance(auth, dict) and float(auth.get("lease_duration") or 0):
+                    ttl = float(auth["lease_duration"])
+                    renewable = bool(auth.get("renewable"))
+            if ttl is None:
+                data = token.lookup_self()["data"]
+                ttl = float(data.get("ttl") or 0)
+                renewable = bool(data.get("renewable"))
         except Exception as e:  # noqa: BLE001 - hvac and requests raise various
             self._failures += 1
             log_error(
@@ -123,14 +149,20 @@ class VaultTokenRenewer:
             return None
         self._renew_due = True
         self._expires_at = self._clock() + ttl
-        return max(self._min_wait, ttl * self._fraction)
+        return self._wait_within(ttl)
+
+    def _wait_within(self, ttl: float) -> float:
+        """A fraction of *ttl*, at least the minimum wait unless that would
+        reach the expiry."""
+        wait = max(self._min_wait, ttl * self._fraction)
+        return wait if wait < ttl else ttl * self._fraction
 
     def _retry_delay(self) -> float:
         delay = self._retry_delays[min(self._failures, len(self._retry_delays)) - 1]
         if self._expires_at is not None:
             left = self._expires_at - self._clock()
             if left > 0:
-                delay = min(delay, max(self._min_wait, left * self._fraction))
+                delay = min(delay, self._wait_within(left))
         return delay
 
     def _log_left_alone(self, ttl: float, renewable: bool) -> None:
