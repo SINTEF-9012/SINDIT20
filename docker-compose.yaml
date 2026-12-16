@@ -183,7 +183,7 @@ services:
       # names, from the shell or `.env` (docs/configuration.md, "Outbound destinations").
       # Empty: public addresses only. For services on this Compose network, their
       # service names; for one on the Docker host, host.docker.internal. Never
-      # graphdb or keycloak.
+      # graphdb, vault or keycloak.
       OUTBOUND_ALLOWED_NETWORKS: ${OUTBOUND_ALLOWED_NETWORKS:-}
       # Users' secrets: HashiCorp Vault (the vault service, true) or the file
       # vault in ./data_sindit (false: also when .env does not say, as in
