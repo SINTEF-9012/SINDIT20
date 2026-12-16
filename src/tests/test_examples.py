@@ -272,3 +272,71 @@ def test_seed_says_it_waits_for_the_broker(monkeypatch, capsys):
     assert out.index("waiting up to 60 s") < out.index("connected=True")
     assert ("POST", "/kg/connection") in api.calls
     assert ("POST", "/kg/streaming_property") in api.calls
+
+
+class FakeResetAPI(FakeSeedAPI):
+    """Deletes as the backend does: each route takes its own query parameter
+    (any other is 422); `DELETE /kg/node` answers 404 for a relationship
+    (BE-34) and `DELETE /kg/relationship` 422 for a stored node of another
+    class; an unknown URI is 404 on both; `failing` answers 503."""
+
+    ROUTES = {"/kg/relationship": "relationship_uri", "/kg/node": "node_uri"}
+
+    def __init__(self, module, relationships, nodes, failing=()):
+        super().__init__(module)
+        self.relationships = set(relationships)
+        self.stored = set(nodes)
+        self.failing = set(failing)
+
+    def delete(self, path, **params):
+        if set(params) != {self.ROUTES[path]}:
+            raise self.module.ApiError(f"DELETE {path} -> HTTP 422", 422)
+        uri = params[self.ROUTES[path]]
+        self.calls.append(("DELETE", path, uri))
+        if uri in self.failing:
+            raise self.module.ApiError(f"DELETE {path} -> HTTP 503", 503)
+        own, other = (self.relationships, self.stored)
+        if path == "/kg/node":
+            own, other = other, own
+        elif uri in other:
+            raise self.module.ApiError(f"DELETE {path} -> HTTP 422", 422)
+        if uri not in own:
+            raise self.module.ApiError(f"DELETE {path} -> HTTP 404", 404)
+        own.discard(uri)
+
+
+def _relationship_uris(module):
+    return [f"{PREFIX}ntl-rel-{t}-{s}-{g}" for t, s, g, _ in module.RELATIONSHIPS]
+
+
+def test_reset_deletes_relationships_through_their_route(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    relationships = _relationship_uris(module)
+    nodes = [CHAMBER, PREFIX + "ntl-demo-mqtt"]
+    api = FakeResetAPI(module, relationships, nodes)
+    assert _seed_main(module, monkeypatch, api, "--reset") == 0
+    assert api.relationships == set() and api.stored == set()
+    for uri in relationships:
+        assert ("DELETE", "/kg/relationship", uri) in api.calls
+        assert ("DELETE", "/kg/node", uri) not in api.calls
+    out = capsys.readouterr().out
+    assert not any(uri in out for uri in relationships)
+
+
+def test_reset_takes_a_missing_relationship_as_gone(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    relationships = _relationship_uris(module)
+    api = FakeResetAPI(module, relationships[1:], [])
+    assert _seed_main(module, monkeypatch, api, "--reset") == 0
+    assert api.relationships == set()
+    assert relationships[0] not in capsys.readouterr().out
+
+
+def test_reset_reports_a_failed_relationship_delete(monkeypatch, capsys):
+    module = _load("seed_nordic_test_lab", monkeypatch)
+    relationships = _relationship_uris(module)
+    api = FakeResetAPI(module, relationships, [], failing=relationships[:1])
+    assert _seed_main(module, monkeypatch, api, "--reset") == 0
+    assert api.relationships == {relationships[0]}
+    out = capsys.readouterr().out
+    assert f"skip {relationships[0]}: DELETE /kg/relationship -> HTTP 503" in out
