@@ -1,8 +1,10 @@
 """Upload a file to an S3 object property through the SINDIT API.
 
-Polls ``/kg/node`` for the property's presigned upload URL, uploads a small
-test file to it (for example to MinIO), then polls again until the node shows
-the download URL.
+Polls ``/kg/node`` until the property offers an upload (``urlMode`` "upload"),
+uploads a small test file to its presigned URL (for example to MinIO), then
+polls again until the node shows a download URL (``urlMode`` "download").
+Presigned URLs, their form fields, tokens and response bodies are never printed:
+anyone holding a presigned URL can use it until it expires.
 
 Usage:
     python examples/s3_upload_via_api.py --api http://localhost:9017 \
@@ -15,8 +17,8 @@ when asked.
 
 import argparse
 import getpass
-import json
 import os
+import sys
 import time
 
 import requests
@@ -41,159 +43,113 @@ def get_auth_token(api, username):
     )
 
     if response.status_code == 200:
-        token_data = response.json()
-        print(f"✓ Got token: {token_data['access_token'][:20]}...")
-        return token_data["access_token"]
-    else:
-        print(f"✗ Failed to get token: {response.status_code}")
-        print(f"Response: {response.text}")
+        print("✓ Got a token")
+        return response.json()["access_token"]
+    print(f"✗ Failed to get a token: HTTP {response.status_code}")
+    return None
+
+
+def _get_node(api, token, node_uri):
+    """The node, or None (status or error type printed)."""
+    try:
+        response = requests.get(
+            f"{api}/kg/node",
+            params={"node_uri": node_uri, "depth": 1},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    except requests.RequestException as e:
+        print(f"✗ Error reading the node: {type(e).__name__}")
         return None
+    if response.status_code != 200:
+        print(f"✗ Failed to read the node: HTTP {response.status_code}")
+        return None
+    return response.json()
 
 
 def poll_node_for_credentials(api, token, node_uri, max_attempts=10, poll_interval=2):
-    """Poll the /kg/node API to get S3 credentials."""
-    headers = {"Authorization": f"Bearer {token}"}
-
+    """Poll the node until it offers an upload; returns the upload target
+    ({"url", "fields"} for a presigned POST, {"url", "method": "PUT"} for a
+    presigned PUT), or None."""
     for attempt in range(1, max_attempts + 1):
-        print(
-            f"\n[Attempt {attempt}/{max_attempts}] Polling /kg/node for credentials..."
-        )
-
-        try:
-            response = requests.get(
-                f"{api}/kg/node",
-                params={"node_uri": node_uri, "depth": 1},
-                headers=headers,
-            )
-
-            if response.status_code == 200:
-                node_data = response.json()
-                print(f"✓ Got node data")
-                print(f"Node data: {json.dumps(node_data, indent=2)}")
-
-                # Extract S3 upload credentials from propertyValue
-                property_value = node_data.get("propertyValue")
-                url_mode = node_data.get("urlMode")  # New field
-
-                if url_mode:
-                    print(f"✓ URL Mode: {url_mode}")
-
-                if property_value:
-                    # Check if it's a presigned POST (dict with 'url' and 'fields')
-                    if isinstance(property_value, dict) and "url" in property_value:
-                        print(f"✓ Found presigned POST URL")
-                        return property_value
-                    # Check if it's a presigned PUT URL (string)
-                    elif isinstance(property_value, str) and property_value.startswith(
-                        "http"
-                    ):
-                        mode = url_mode if url_mode else "unknown"
-                        print(f"✓ Found presigned URL (mode: {mode})")
-                        return {"url": property_value, "method": "PUT", "urlMode": mode}
-                    else:
-                        print(f"⚠ Property value exists but not in expected format")
-                else:
-                    print(f"⚠ No propertyValue found yet, waiting...")
+        print(f"\n[Attempt {attempt}/{max_attempts}] Reading the node...")
+        node = _get_node(api, token, node_uri)
+        if node is not None:
+            url_mode = node.get("urlMode")
+            value = node.get("propertyValue")
+            print(f"URL mode: {url_mode}")
+            if url_mode == "download":
+                print("✗ The object already exists (download mode): nothing to upload")
+                return None
+            if url_mode == "upload":
+                if isinstance(value, dict) and "url" in value:
+                    print("✓ Found a presigned POST")
+                    return value
+                if isinstance(value, str) and value.startswith("http"):
+                    print("✓ Found a presigned PUT URL")
+                    return {"url": value, "method": "PUT"}
+                print("⚠ Upload mode, but no presigned URL in the expected form")
             else:
-                print(f"✗ Failed to get node: {response.status_code}")
-                print(f"Response: {response.text}")
-
-        except Exception as e:
-            print(f"✗ Error polling node: {e}")
+                print("⚠ No upload URL yet, waiting...")
 
         if attempt < max_attempts:
             print(f"Waiting {poll_interval} seconds before next attempt...")
             time.sleep(poll_interval)
 
-    print(f"\n✗ Failed to get credentials after {max_attempts} attempts")
+    print(f"\n✗ No upload URL after {max_attempts} attempts")
     return None
+
+
+def _uploaded(send):
+    """Send the upload; its exception texts can hold the presigned URL, so only
+    the type is printed."""
+    try:
+        response = send()
+    except requests.RequestException as e:
+        print(f"✗ Upload failed: {type(e).__name__}")
+        return False
+    if response.status_code in (200, 204):
+        print(f"✓ Upload successful: HTTP {response.status_code}")
+        return True
+    print(f"✗ Upload failed: HTTP {response.status_code}")
+    return False
 
 
 def upload_with_presigned_post(credentials, file_content):
     """Upload file using presigned POST."""
-    url = credentials["url"]
-    fields = credentials.get("fields", {})
-
-    print(f"\nUploading with presigned POST to: {url}")
-    print(f"Fields: {json.dumps(fields, indent=2)}")
-
-    # Prepare the multipart form data
+    print("\nUploading with the presigned POST...")
     files = {"file": ("test_file.txt", file_content)}
-
-    response = requests.post(url, data=fields, files=files)
-
-    if response.status_code in [200, 204]:
-        print(f"✓ Upload successful! Status: {response.status_code}")
-        return True
-    else:
-        print(f"✗ Upload failed! Status: {response.status_code}")
-        print(f"Response: {response.text}")
-        return False
+    return _uploaded(
+        lambda: requests.post(
+            credentials["url"], data=credentials.get("fields", {}), files=files
+        )
+    )
 
 
 def upload_with_presigned_put(url, file_content):
     """Upload file using presigned PUT."""
-    print(f"\nUploading with presigned PUT to: {url}")
-
-    response = requests.put(url, data=file_content)
-
-    if response.status_code in [200, 204]:
-        print(f"✓ Upload successful! Status: {response.status_code}")
-        return True
-    else:
-        print(f"✗ Upload failed! Status: {response.status_code}")
-        print(f"Response: {response.text}")
-        return False
+    print("\nUploading with the presigned PUT URL...")
+    return _uploaded(lambda: requests.put(url, data=file_content))
 
 
-def verify_upload(api, token, node_uri):
-    """Poll the node again to verify the upload was detected."""
+def verify_upload(api, token, node_uri, attempts=5, poll_interval=3):
+    """Poll the node until it shows a download URL (urlMode "download")."""
     print("\n" + "=" * 60)
     print("Verifying upload by polling node again...")
     print("=" * 60)
 
-    headers = {"Authorization": f"Bearer {token}"}
+    for attempt in range(1, attempts + 1):
+        print(f"\n[Verification Attempt {attempt}/{attempts}]")
+        node = _get_node(api, token, node_uri)
+        if node is not None:
+            url_mode = node.get("urlMode")
+            if url_mode == "download":
+                print("✓ Upload verified: the node now has a download URL")
+                return True
+            print(f"⚠ URL mode is still {url_mode}: the file may not be detected yet")
+        if attempt < attempts:
+            time.sleep(poll_interval)
 
-    for attempt in range(1, 6):
-        print(f"\n[Verification Attempt {attempt}/5]")
-
-        try:
-            response = requests.get(
-                f"{api}/kg/node",
-                params={"node_uri": node_uri, "depth": 1},
-                headers=headers,
-            )
-
-            if response.status_code == 200:
-                node_data = response.json()
-                property_value = node_data.get("propertyValue")
-                url_mode = node_data.get("urlMode")
-
-                if url_mode == "download":
-                    # urlMode explicitly indicates download
-                    print(f"✓ Upload verified! URL mode is now 'download'")
-                    print(f"Download URL: {property_value}")
-                    return True
-                elif (
-                    isinstance(property_value, str)
-                    and "AWSAccessKeyId" not in property_value
-                ):
-                    # Fallback: It's now a download URL (not an upload URL)
-                    print(f"✓ Upload verified! Node now has download URL")
-                    print(f"Download URL: {property_value}")
-                    return True
-                else:
-                    print(
-                        f"⚠ Still shows upload URL (mode: {url_mode}), "
-                        f"file may not be detected yet..."
-                    )
-        except Exception as e:
-            print(f"✗ Error verifying: {e}")
-
-        if attempt < 5:
-            time.sleep(3)
-
-    print(f"\n⚠ Could not verify upload (but it may still have succeeded)")
+    print("\n✗ Could not verify the upload (it may still have succeeded)")
     return False
 
 
@@ -231,13 +187,13 @@ def main(argv=None):
     token = get_auth_token(args.api, args.username)
     if not token:
         print("\n✗ Cannot proceed without authentication token")
-        return
+        return 1
 
     # Step 2: Poll for S3 credentials
     credentials = poll_node_for_credentials(args.api, token, args.node_uri)
     if not credentials:
-        print("\n✗ Cannot proceed without S3 credentials")
-        return
+        print("\n✗ Cannot proceed without an upload URL")
+        return 1
 
     # Step 3: Upload file
     print("\n" + "=" * 60)
@@ -253,15 +209,16 @@ def main(argv=None):
 
     if not success:
         print("\n✗ Upload failed")
-        return
+        return 1
 
     # Step 4: Verify upload
-    verify_upload(args.api, token, args.node_uri)
+    verified = verify_upload(args.api, token, args.node_uri)
 
     print("\n" + "=" * 60)
-    print("Test completed!")
+    print("Test completed!" if verified else "Test not verified")
     print("=" * 60)
+    return 0 if verified else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

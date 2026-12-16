@@ -251,8 +251,8 @@ def seed(api: Api, prefix: str, args) -> None:
         except RuntimeError:
             exists = False
         if exists:
-            # Never re-save an existing S3 property: SINDIT's re-save detaches the
-            # old property, and its cleanup DELETES the file from the bucket.
+            # An existing S3 property is linked, not re-saved: the seeder leaves
+            # it and its object as they are.
             prop_refs["climate-chamber-cc01"].append({"uri": uri})
             print(f"  s3     Datasheet (PDF): kept existing property ({uri})")
             args.s3_connection = None
