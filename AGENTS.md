@@ -3,7 +3,7 @@
 ## Project Overview
 SINDIT (SINTEF Digital Twin) is a Python-based digital twin framework developed by SINTEF. It provides a semantic knowledge graph backend for managing digital twin assets, their properties, and connections to various data sources. The framework exposes a REST API for interacting with the knowledge graph and supports real-time data streaming from IoT devices and databases.
 
-**Version:** 2.3.0
+**Version:** 2.4.0
 **Python:** 3.11 - 3.12
 **License:** MIT
 **Repository:** https://github.com/SINTEF-9012/SINDIT20
