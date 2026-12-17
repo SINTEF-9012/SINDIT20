@@ -123,10 +123,11 @@ def access_lines():
         ("GET", "/kg/nodes?skip=0&limit=10", "/kg/nodes"),
         # An empty query and an absolute-form request target.
         ("GET", "/kg/nodes?", "/kg/nodes"),
+        # uvicorn up to 0.4x percent-encodes its ":", later ones do not.
         (
             "POST",
             "http://127.0.0.1/ws/switch?workspace_name=a-user-name-ws",
-            "http%3A//127.0.0.1/ws/switch",
+            ("http%3A//127.0.0.1/ws/switch", "http://127.0.0.1/ws/switch"),
         ),
     ],
 )
@@ -134,7 +135,10 @@ def test_a_request_with_a_query_is_logged_without_it(
     access_lines, method, target, path
 ):
     line = access_lines(method, target)
-    assert line.endswith(f' - "{method} {path} HTTP/1.1" 204 No Content'), line
+    paths = path if isinstance(path, tuple) else (path,)
+    assert line.endswith(
+        tuple(f' - "{method} {p} HTTP/1.1" 204 No Content' for p in paths)
+    ), line
     assert "?" not in line
     for value in ("a-user-name", "example.org", "skip", "depth"):
         assert value not in line
