@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Added: a supported Python package with the command `sindit`** (B11.1, decisions 59 and 61). The package on PyPI (up to 2.0.17) was not a supported way to run SINDIT: it had no command to start the backend, kept its files inside the installed package, and its 2.0.x releases shipped the local files of the machine that built them (accounts, workspaces, vault files of `environment_and_configuration`, whose own `.gitignore` the build did not read). The package now holds only the code, the query templates, `config.cfg` and the env templates (a test builds it and checks the file lists), and installs the command `sindit`: it starts the backend as `run_sindit.py` does, with its settings from environment variables (defaults for GraphDB and an API on this machine, on `127.0.0.1`) and its files in a data folder you name (`--data-dir` or `SINDIT_DATA_DIR`). Its PyPI page has a readme of its own with absolute links, and the metadata say which Python versions it supports. Installing it: [The Python package (PyPI)](docs/install.md#the-python-package-pypi). `run_sindit.py` and the Docker image start as before.
+
 ## 2.4.0
 
 - **Added: `./setup.sh --vault` and `--file-vault` move users' secrets between the file vault and HashiCorp Vault** (B9.8b, decisions 56 to 58). An installation set up before Vault was the default kept the file vault, with no way to move its secrets. `--vault` copies every secret of the file vault (users' and the global vault's, with the token signing key `SECRET_KEY`, so sign-ins and issued tokens stay valid) into HashiCorp Vault, reads each one back, and only then switches the backend to Vault; `--file-vault` does the same the other way. The target ends up with exactly the source's secrets; the source is kept (the file vault's files until you delete them). See [Secrets](docs/install.md#secrets-hashicorp-vault-or-the-file-vault).

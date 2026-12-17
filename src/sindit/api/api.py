@@ -1,4 +1,5 @@
 import tomllib
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import fastapi
@@ -77,6 +78,12 @@ def get_version_from_pyproject():
                 return pyproject_data.get("project", {}).get("version", "unknown")
     except Exception as e:
         print(f"Failed to read version from pyproject.toml: {e}")
+
+    # The installed package (the command sindit) has no pyproject.toml.
+    try:
+        return version("sindit")
+    except PackageNotFoundError:
+        pass
 
     # Fallback to configuration
     return get_configuration(ConfigGroups.GENERIC, "sindit_version")

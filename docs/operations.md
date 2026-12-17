@@ -20,7 +20,7 @@ With in-memory authentication (`USE_KEYCLOAK=False`, the default of `dev_environ
    ```
 3. In `user.json`, replace `example_user` (the key and `username`), the name and the e-mail with your own, and the `hashed_password` placeholder with the printed hash. Restart the backend.
 
-To use another file, set `USER_PATH` (relative paths are taken from `src/sindit`). A missing file at any other path is created empty, as for Docker (see [Add a user](#add-a-user)). Keep `user.json` out of commits: the repository's tests fail when a tracked file contains a bcrypt hash.
+To use another file, set `USER_PATH` (relative paths are taken from `src/sindit`; with the package's command `sindit`, from its data folder: [The Python package (PyPI)](install.md#the-python-package-pypi)). A missing file at any other path is created empty, as for Docker (see [Add a user](#add-a-user)). Keep `user.json` out of commits: the repository's tests fail when a tracked file contains a bcrypt hash.
 
 ## Add a user
 With in-memory authentication (`USE_KEYCLOAK=False`), accounts are read from `USER_PATH` when the backend starts: `./data_sindit/user.json` with Docker Compose, `src/sindit/environment_and_configuration/user.json` when run locally (see [Local account](#local-account)). `./setup.sh --accounts` adds the first account of a new Docker installation and restarts the backend. To add one, create a bcrypt hash of its password with the script, which asks for the password without showing it (see [Local account](#local-account)):
