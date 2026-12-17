@@ -18,15 +18,25 @@ authors = [
     {name = "An Lam", email = "an.lam@sintef.no"},
     {name = "Gøran Brekke Svaland", email = "goran.svaland@sintef.no"}
 ]
-description = "SINTEF Digital Twin Framework"
-readme = "README.md"
-license = {text = "MIT"}
+description = "SINTEF Digital Twin Framework: the backend (REST API over a GraphDB knowledge graph)"
+# The README's links are relative to the repository, which PyPI does not show:
+# the package has a short readme of its own, with absolute links.
+readme = "README.pypi.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.13"
-keywords = ["digital-twin", "framework", "sintef"]
+keywords = ["digital-twin", "framework", "sintef", "knowledge-graph", "fastapi"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
 ]
 dependencies = [
     "requests>=2.33.0",
@@ -51,18 +61,34 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/SINTEF-9012/SINDIT20"
 Repository = "https://github.com/SINTEF-9012/SINDIT20"
+Documentation = "https://github.com/SINTEF-9012/SINDIT20/blob/main/docs/install.md#the-python-package-pypi"
+Changelog = "https://github.com/SINTEF-9012/SINDIT20/blob/main/CHANGELOG.md"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/sindit"]
+# The backend, as run_sindit.py starts it, with its files in a data folder
+# (decision 61; docs/install.md, "The Python package (PyPI)").
+[project.scripts]
+sindit = "sindit.cli:main"
 
-[tool.hatch.build.targets.sdist]
+# What the package ships (B11.1; src/tests/test_package_contents.py checks it):
+# an allow-list, so that no local data of a run from the checkout (accounts,
+# workspaces, refresh tokens, vault files, wherever its settings put them in
+# src/sindit) is packaged; hatchling reads only the top-level .gitignore. The
+# code, the query templates and, of environment_and_configuration, the
+# configuration and the templates. No tests, no logos (src/sindit/docs). The
+# sdist adds pyproject.toml, the readme and the license file.
+[tool.hatch.build]
 include = [
-    "/src",
-    "/README.md",
-    "/LICENSE",
-    "/pyproject.toml",
+    "/src/sindit/**/*.py",
+    "/src/sindit/knowledge_graph/queries/*.sparql",
+    "/src/sindit/connectors/README.md",
+    "/src/sindit/environment_and_configuration/config.cfg",
+    "/src/sindit/environment_and_configuration/dev_environment_backend.env",
+    "/src/sindit/environment_and_configuration/docker_environment_backend.env",
+    "/src/sindit/environment_and_configuration/user.example.json",
 ]
 
+[tool.hatch.build.targets.wheel]
+sources = ["src"]
 
 [project.optional-dependencies]
 test = [

@@ -93,7 +93,8 @@ sindit/
 │   │   │   ├── config.cfg
 │   │   │   ├── dev_environment_backend.env
 │   │   │   └── docker_environment_backend.env
-│   │   ├── run_sindit.py            # Application entry point
+│   │   ├── run_sindit.py            # Application entry point (`serve()`; a checkout or the image)
+│   │   ├── cli.py                   # The package's command `sindit` (B11.1)
 │   │   ├── initialize_kg_connectors.py
 │   │   ├── initialize_vault.py
 │   │   └── initialize_authentication.py
@@ -110,7 +111,8 @@ sindit/
 ├── scripts/check-compose-config.sh  # Renders every Compose option (CI job compose-config)
 ├── setup.sh                         # One-command Docker setup (B9.2): .env, Vault, start, first user
 ├── Dockerfile
-├── pyproject.toml                   # Project and dependency configuration (uv)
+├── pyproject.toml                   # Project and dependency configuration (uv); what the package ships
+├── README.pypi.md                   # The package's PyPI page (absolute links)
 └── .gitlab-ci.yml                   # CI/CD pipeline
 ```
 
@@ -231,6 +233,9 @@ bash graphdb_start.sh
 # query templates and config.cfg are found from the package folder)
 uv run --no-sync python src/sindit/run_sindit.py
 ```
+
+### The Python package (B11.1, decisions 59-61)
+`pip install sindit` installs the command `sindit` (`[project.scripts]`, `sindit/cli.py`): it fills in defaults for the settings `run_sindit.py` requires (API on `127.0.0.1:9017`, GraphDB at `localhost:7200`, repository `SINDIT`, empty GraphDB credentials, Keycloak realm and client `sindit`, `LOG_LEVEL=INFO`) where the environment has none, puts `USER_PATH`, `WORKSPACE_PATH` and `FSVAULT_PATH` into the data folder (`--data-dir` or `SINDIT_DATA_DIR`, created 0700, refused if another user owns it or group or others can write to it; relative paths from it; refuses to start without one unless all three are absolute), and calls `run_sindit.serve()`; it never loads `dev_environment_backend.env` (`run_sindit.py` loads it only when run as a script: `load_checkout_settings`). The package's long description is `README.pypi.md`. `[tool.hatch.build]` `include` is an allow-list (hatchling reads only the top-level `.gitignore`, and local data can sit anywhere in `src/sindit`): `*.py`, the query templates, `connectors/README.md` and, of `environment_and_configuration`, `config.cfg`, the two env templates and `user.example.json`; a new kind of packaged file goes there and into the test's allow-list. No tests, no `src/sindit/docs`. `src/tests/test_package_contents.py` builds both with `uv build` from a copy with local data files added and checks the file lists against an allow-list. The API's version falls back to the installed package's metadata when there is no `pyproject.toml`. Nothing is uploaded from CI (docs/install.md, "The Python package (PyPI)").
 
 ### Running with Docker
 ```bash

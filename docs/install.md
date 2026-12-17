@@ -141,7 +141,7 @@ GraphDB and the backend, without the frontend: for API use, or a frontend run fr
    ./setup.sh --no-frontend
    ```
 3. Sign in at the API: `POST http://localhost:9017/token` with the user's name and password returns a token (see [Authentication](api.md#authentication)); `http://localhost:9017/docs` lists the routes.
-4. A frontend: the API is published on `127.0.0.1` only (port `SINDIT_API_PORT` of `.env`, default 9017), so programs on this machine reach it, but not a container (with Docker on Linux, also not through `host.docker.internal`): the frontend in Docker on its own ([D6](#d6-frontend-only-in-docker)) cannot use it. Run the frontend from source instead, as the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/develop/README.md#run-from-source) says in *Run from source*, its `.env` naming `PUBLIC_SINDIT_BACKEND_API=http://localhost:9017` (or that port) and the sign-in settings it gives for D5 (Keycloak in Docker), L1 (`--accounts`) or L2 (`--keycloak-url`). Or let `setup.sh` run the frontend in Docker, as in D1 to D3: with the frontend's checkout beside this one, `./setup.sh --keycloak`, `--accounts` or `--keycloak-url <url>` (the sign-in of this installation, without `--no-frontend`) adds it. A frontend on another machine reaches the API only through a reverse proxy on this one ([Running on a server](#running-on-a-server)).
+4. A frontend: the API is published on `127.0.0.1` only (port `SINDIT_API_PORT` of `.env`, default 9017), so programs on this machine reach it, but not a container (with Docker on Linux, also not through `host.docker.internal`): the frontend in Docker on its own ([D6](#d6-frontend-only-in-docker)) cannot use it. Run the frontend from source instead, as the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/main/README.md#run-from-source) says in *Run from source*, its `.env` naming `PUBLIC_SINDIT_BACKEND_API=http://localhost:9017` (or that port) and the sign-in settings it gives for D5 (Keycloak in Docker), L1 (`--accounts`) or L2 (`--keycloak-url`). Or let `setup.sh` run the frontend in Docker, as in D1 to D3: with the frontend's checkout beside this one, `./setup.sh --keycloak`, `--accounts` or `--keycloak-url <url>` (the sign-in of this installation, without `--no-frontend`) adds it. A frontend on another machine reaches the API only through a reverse proxy on this one ([Running on a server](#running-on-a-server)).
 
 ### D5 Services in Docker, code from source
 For development: GraphDB, Vault and Keycloak in Docker, the backend (uv) and the frontend (`npm run dev`) from the checkouts. Besides Docker, it needs [uv](https://docs.astral.sh/uv/) and Node.js (see the frontend's README).
@@ -167,7 +167,7 @@ For development: GraphDB, Vault and Keycloak in Docker, the backend (uv) and the
 5. Open `http://localhost:5173` and sign in with that user.
 
 ### D6 Frontend only, in Docker
-The frontend on its own, built from its checkout with its own Compose file, against a backend at a URL its container reaches: see the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/develop/README.md#run-frontend-in-docker), *Run frontend in docker*. Such a backend is a server's (its public URL), or an L1 or L2 backend on this machine at `http://host.docker.internal:9017`: it listens on every address (`FAST_API_HOST=0.0.0.0`, unless you start it with `127.0.0.1`), and the frontend's Compose file maps `host.docker.internal` to this machine; a firewall on this machine must let the container's traffic through. Not a D4 backend on this machine: it publishes its API on `127.0.0.1` only, which the container does not reach; run the frontend from source against it ([D4](#d4-backend-only) step 4).
+The frontend on its own, built from its checkout with its own Compose file, against a backend at a URL its container reaches: see the [frontend's README](https://gitlab.sintef.no/sct/sd/sindit/sindit-frontend/-/blob/main/README.md#run-frontend-in-docker), *Run frontend in docker*. Such a backend is a server's (its public URL), or an L1 or L2 backend on this machine at `http://host.docker.internal:9017`: it listens on every address (`FAST_API_HOST=0.0.0.0`, unless you start it with `127.0.0.1`), and the frontend's Compose file maps `host.docker.internal` to this machine; a firewall on this machine must let the container's traffic through. Not a D4 backend on this machine: it publishes its API on `127.0.0.1` only, which the container does not reach; run the frontend from source against it ([D4](#d4-backend-only) step 4).
 
 ## Without Docker
 
@@ -221,7 +221,56 @@ As L1, with sign-in through a Keycloak server.
 5. Open `http://localhost:5173` and sign in with that Keycloak's user.
 
 ## The Python package (PyPI)
-PyPI has a package `sindit`: the backend's code, published from this repository by hand (`uv build`, then `uv publish`). It is **not** a supported way to run SINDIT, and it is not kept current: its latest version, 2.0.17 (January 2026), is older than 2.3.0 and the security fixes of the 2026-12 review. Install SINDIT from source instead, with Docker or as in [L1](#l1-everything-local-without-keycloak).
+The backend from PyPI, without a checkout: the package `sindit` (2.4.1 or later) installs the command `sindit`, which starts the backend with its settings from environment variables and its files in a data folder you name. GraphDB runs from its distribution or in Docker, the frontend from its checkout; sign-in with an accounts file, or your own Keycloak as in [L2](#l2-everything-local-with-your-own-keycloak). It needs Python 3.11 or 3.12 and git, and for GraphDB Docker or Java 11 or later. The releases before 2.4.1 (up to 2.0.17, January 2026) are older than the security fixes of the 2026-12 review: don't install them.
+
+1. GraphDB with the repository `SINDIT` and SINDIT's data model, from this repository's `GraphDB` folder: from its distribution as in [L1](#l1-everything-local-without-keycloak) step 2 (clone this repository only), or in Docker, built from that folder (the image holds the data model; the volume `sindit-graphdb-data` keeps the data; the port is on `127.0.0.1` only):
+   ```bash
+   git clone https://gitlab.sintef.no/sct/sd/sindit/sindit.git sindit
+   docker build -t sindit-graphdb sindit/GraphDB
+   docker run -d --name sindit-graphdb --restart unless-stopped \
+       -p 127.0.0.1:7200:7200 -v sindit-graphdb-data:/opt/graphdb/dist/data sindit-graphdb
+   ```
+   It is ready, after a minute or so, when `curl -fsS http://localhost:7200/repositories/SINDIT/health` answers.
+2. Install the package in a virtual environment of its own:
+   ```bash
+   python3 -m venv ~/sindit-venv
+   ~/sindit-venv/bin/pip install 'sindit>=2.4.1'
+   ```
+3. Create the data folder, here `~/sindit-data`, and your account in it. The backend keeps its files there: the accounts (`user.json`), the workspaces (`workspace.json`, with the refresh tokens beside it) and the file vault (`vault.properties` with the token signing key unless you set `SECRET_KEY`, and a file per user beside it with that user's secrets). The folder must be yours and writable by you alone (`sindit` refuses one that another user owns or can write to); keep it private and back it up. The commands (bash) ask for the username and the password (not shown), and pass them on standard input, never on a command line:
+   ```bash
+   mkdir -p -m 700 ~/sindit-data
+   IFS= read -rp 'Username: ' SINDIT_USER && IFS= read -rsp 'Password: ' SINDIT_PASSWORD && echo &&
+   printf '%s\n%s\n' "$SINDIT_USER" "$SINDIT_PASSWORD" | USER_PATH="$HOME/sindit-data/user.json" \
+       ~/sindit-venv/bin/python -m sindit.authentication.first_account add
+   unset SINDIT_PASSWORD
+   ```
+   It adds the first account only (to a file without accounts); more: [Add a user](operations.md#add-a-user), with `~/sindit-venv/bin/python -m sindit.authentication.password_hash` for the hash. With Keycloak, skip this step.
+4. Start the backend:
+   ```bash
+   ~/sindit-venv/bin/sindit --data-dir ~/sindit-data
+   ```
+   It waits for GraphDB, then serves the API at `http://localhost:9017` (`/docs` lists the routes) until you stop it with Ctrl+C. `SINDIT_DATA_DIR` names the data folder instead of `--data-dir`. Settings come from environment variables only (not from the development `.env` file of a checkout); without one, the backend uses:
+
+   | Variable | Default |
+   |---|---|
+   | `FAST_API_HOST`, `FAST_API_PORT` | `127.0.0.1` (this machine only; `0.0.0.0` for all interfaces, see step 5), `9017` |
+   | `GRAPHDB_HOST`, `GRAPHDB_PORT`, `GRPAPHDB_REPOSITORY` (spelt so) | `localhost`, `7200`, `SINDIT` |
+   | `GRAPHDB_USERNAME`, `GRAPHDB_PASSWORD` | empty (GraphDB with security off, as in step 1) |
+   | `USER_PATH`, `WORKSPACE_PATH`, `FSVAULT_PATH` | `user.json`, `workspace.json` and `vault.properties` in the data folder; relative paths are taken from it |
+   | `USE_KEYCLOAK`, `USE_HASHICORP_VAULT` | off: the accounts file and the file vault |
+   | `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID` | `sindit`, `sindit` (with `USE_KEYCLOAK` only) |
+   | `LOG_LEVEL` | `INFO` |
+
+   With Keycloak (a realm and a user as in [L2](#l2-everything-local-with-your-own-keycloak) step 2), set `USE_KEYCLOAK=True`, `KEYCLOAK_SERVER_URL` (its URL) and the `sindit` client's secret, read without showing it so that it stays out of your shell history (`KEYCLOAK_REALM` and `KEYCLOAK_CLIENT_ID` if yours are not `sindit`):
+   ```bash
+   IFS= read -rsp 'Client secret: ' KEYCLOAK_CLIENT_SECRET && echo && export KEYCLOAK_CLIENT_SECRET &&
+   USE_KEYCLOAK=True KEYCLOAK_SERVER_URL=http://localhost:8081 \
+       ~/sindit-venv/bin/sindit --data-dir ~/sindit-data
+   ```
+   HashiCorp Vault: [Secrets](#secrets-hashicorp-vault-or-the-file-vault); the other settings: [Configuration](configuration.md).
+5. A frontend: run it from its checkout as in [L1](#l1-everything-local-without-keycloak) step 5 (`PUBLIC_SINDIT_BACKEND_API=http://localhost:9017`, and `PUBLIC_USE_KEYCLOAK=false` with the accounts file; with Keycloak, the settings of [L2](#l2-everything-local-with-your-own-keycloak) step 4), open `http://localhost:5173` and sign in. The frontend in Docker ([D6](#d6-frontend-only-in-docker)) reaches the backend only if it listens on every address: start it with `FAST_API_HOST=0.0.0.0`.
+
+To update, `~/sindit-venv/bin/pip install --upgrade 'sindit>=2.4.1'`, read the [changelog](../CHANGELOG.md)'s upgrading notes, and start it again; the data folder and GraphDB's data are kept. Maintainers publish the package from a clean checkout of a release tag (`uv build`, then `uv publish`); `src/tests/test_package_contents.py` checks what it holds.
 
 ## Load demo data
 `examples/seed_nordic_test_lab.py` loads a small demo (the "Nordic Test Lab": a service, a climate chamber with live MQTT values and an S3 datasheet, a test report, and links between them) into a workspace through the API. It needs only Python 3 and a running SINDIT; it asks for the password:
