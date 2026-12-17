@@ -41,7 +41,13 @@ Thumbs.db
 
 # Environment
 .env
+# setup.sh's temporary copies while it changes .env, and its lock
+.env.*
+!.env.example
+.setup.lock/
+# Vault's unseal key and root token (setup.sh)
+.vault-unseal-key
 
 # Local development accounts (password hashes): each developer creates their
-# own from user.example.json (README: "Local account").
+# own from user.example.json (docs/operations.md: "Local account").
 src/sindit/environment_and_configuration/user.json

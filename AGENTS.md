@@ -3,7 +3,7 @@
 ## Project Overview
 SINDIT (SINTEF Digital Twin) is a Python-based digital twin framework developed by SINTEF. It provides a semantic knowledge graph backend for managing digital twin assets, their properties, and connections to various data sources. The framework exposes a REST API for interacting with the knowledge graph and supports real-time data streaming from IoT devices and databases.
 
-**Version:** 2.3.0
+**Version:** 2.4.0
 **Python:** 3.11 - 3.12
 **License:** MIT
 **Repository:** https://github.com/SINTEF-9012/SINDIT20
@@ -62,7 +62,8 @@ sindit/
 │   │   │   │   ├── SemanticKGPersistenceService.py
 │   │   │   │   └── GraphDBPersistenceService.py
 │   │   │   └── vault/
-│   │   │       └── vault.py         # Secret management
+│   │   │       ├── vault.py         # Secret management
+│   │   │       └── token_renewal.py # HashiCorp Vault token renewal
 │   │   ├── connectors/              # Data source connectors
 │   │   │   ├── connector.py         # Base Connector/Property classes
 │   │   │   ├── connector_factory.py # Factory pattern implementation
@@ -97,9 +98,17 @@ sindit/
 │   │   ├── initialize_vault.py
 │   │   └── initialize_authentication.py
 │   └── tests/                       # Test suite
+├── README.md                        # What SINDIT is, quick start, install options table, development (B9.4)
+├── CHANGELOG.md                     # Changes with upgrading notes (newest first; `## Unreleased` on top)
+├── docs/                            # Reference: install.md (every install option, add-ons), configuration.md,
+│                                    # api.md (Using the API), operations.md (accounts, vault and workspace files)
+├── examples/                        # API scripts: seed_nordic_test_lab.py (load demo data), s3_upload_via_api.py
 ├── GraphDB/                         # GraphDB Docker configuration
 ├── keycloak/                        # Keycloak configuration
-├── docker-compose.yaml
+├── docker-compose.yaml              # GraphDB, Keycloak, backend, frontend (profiles)
+├── .env.example                     # Compose settings; copied to the git-ignored .env
+├── scripts/check-compose-config.sh  # Renders every Compose option (CI job compose-config)
+├── setup.sh                         # One-command Docker setup (B9.2): .env, Vault, start, first user
 ├── Dockerfile
 ├── pyproject.toml                   # Project and dependency configuration (uv)
 └── .gitlab-ci.yml                   # CI/CD pipeline
@@ -203,7 +212,7 @@ All endpoints require OAuth2 authentication token.
 - Only assets and properties are offered (`PUBLISHABLE_CLASSES` in `dataspace/connector_dataspace.py`: `AbstractAsset`, `AbstractAssetProperty` and its subclasses, the frontend's publish list; `is_publishable`, and `publish_node` raises `NotPublishable`): publish answers `not publishable` for any other node, sync withdraws the offers of such a node listed from before (`not publishable` in `failed`; it stays listed), and the callback answers 404 for it (B8.3).
 - `POST /dataspace/publish` validates every URI (absolute IRI, node in the workspace) before anything is stored, lists only nodes the EDC accepted, and returns `failed` (URI to reason; an EDC asset another dataspace or workspace owns is `OWNED_ELSEWHERE`, as in sync and unpublish, B3.4e). `DELETE /dataspace/publish` and `POST /dataspace/sync` also return `failed` (URI to a fixed reason: the constants in `dataspace/connector_dataspace.py`, never EDC texts), with 200 also when nodes fail (B3.4c). It, `DELETE /dataspace/publish`, `POST /dataspace/sync`, `POST /dataspace/test_connection` (it writes `isActive` and may start the connector), `POST /dataspace/management` and `DELETE /dataspace/management` hold the workspace write lock (`@one_write_per_workspace`) before the dataspace lock, and load the workspace's dataspaces only under it (B6.8); an outcome they cannot establish is left to a resync (`reconcile_dataspace`). `DELETE /dataspace/management` does not load the workspace's dataspaces: it stops a registered connector, withdraws the dataspace's offers (`take_down_dataspace`, `DataspaceConnector.withdraw_offers`; a withdraw-only connector with the management key when none runs; agreements never deleted), then deletes the node (BE-20, BE-63).
 - At startup the dataspace connectors of every stored workspace are started (`_start_dataspaces_at_startup` in `api/dataspace_endpoints.py`, `start_all_dataspaces` in `dataspace/setup_dataspace.py`), so the callback works before the owner sends a request (BE-21): in the background, `STARTUP_WORKERS` workspaces at a time (`WorkspaceService.stored_workspaces`, refused accounts left out), each bound with `for_graph`, secrets from the owner's vault, node URIs read page by page after the last one read (`get_uris_by_classes_after.sparql`). A workspace whose nodes cannot be read, or with a dataspace that did not start or whose EDC was not reached or initial sync failed, is tried again after each of `STARTUP_RETRY_DELAYS`; running connectors are kept. A callback that arrives before its workspace's first attempt has ended (without `workspace_uri`: before every workspace's) waits for it (`CALLBACK_STARTUP_WAIT`), then answers 503 with `Retry-After` if it is still starting; without `workspace_uri`, a dataspace URI that several workspaces run is resolved by the callback key, never by registration order, and not at all (503) while a workspace's dataspaces could not be listed or one with that URI did not start (`dataspace_ownership_unknown`). Starting, replacing, syncing, publishing, unpublishing, saving and deleting one dataspace hold its own lock (`dataspace_lock`); the registry lock is never held during I/O; the dataspace routes are sync (`def`), so waiting for that lock does not block the event loop. `GraphDBPersistenceService.graph_query` raises `GraphDBQueryError` on an HTTP error or no response instead of returning the error body. A request loads its workspace's dataspaces as a fallback: again on the next request after a failed node read, after `LAZY_RETRY_INTERVAL` when a dataspace did not start.
-- EDC asset ids are `edc_asset_id(node_uri, dataspace_uri, workspace_uri)` (`dataspace/edc_mapping.py`, decision 4); the contract definition id derives from it. Publishing never updates, and unpublishing never deletes, an existing asset that another dataspace or workspace published (`EDCAssetOwnedElsewhere`). `DataspaceConnector.sync` moves offers under the old node-URI-only ids (`legacy_edc_asset_id`, read by id for listed nodes) to the new ids, only those whose data address names the dataspace and its workspace, and never deletes contract agreements (`delete_asset_unless_agreed`) (README, "Dataspace offers"). Nothing deletes contract agreements (decision 11, BE-73; EDC has no agreement delete): unpublish, sync's removal of unlisted offers and a dataspace delete remove the contract definition, then the asset unless an agreement references it (`DataspaceConnector._withdraw_asset`); `unpublish_node` returns the outcome (`deleted`, `referenced`, `absent`, `elsewhere`), and only `deleted` counts as unpublished.
+- EDC asset ids are `edc_asset_id(node_uri, dataspace_uri, workspace_uri)` (`dataspace/edc_mapping.py`, decision 4); the contract definition id derives from it. Publishing never updates, and unpublishing never deletes, an existing asset that another dataspace or workspace published (`EDCAssetOwnedElsewhere`). `DataspaceConnector.sync` moves offers under the old node-URI-only ids (`legacy_edc_asset_id`, read by id for listed nodes) to the new ids, only those whose data address names the dataspace and its workspace, and never deletes contract agreements (`delete_asset_unless_agreed`) (`docs/api.md`, "Dataspace offers"). Nothing deletes contract agreements (decision 11, BE-73; EDC has no agreement delete): unpublish, sync's removal of unlisted offers and a dataspace delete remove the contract definition, then the asset unless an agreement references it (`DataspaceConnector._withdraw_asset`); `unpublish_node` returns the outcome (`deleted`, `referenced`, `absent`, `elsewhere`), and only `deleted` counts as unpublished.
 - `DELETE /kg/node` of an asset or property unpublishes it only through the running dataspaces of the caller's workspace whose `dataspaceAssets` list it (`dataspaces_listing_nodes`, read before the delete removes it from the lists; if that read fails, nothing is deleted; `unpublish_node_from_dataspaces`), never through another workspace's (BE-14).
 
 ## Development Guidelines
@@ -225,8 +234,12 @@ uv run --no-sync python src/sindit/run_sindit.py
 
 ### Running with Docker
 ```bash
-docker-compose up --build
+./setup.sh            # or by hand: cp .env.example .env, fill in the secrets,
+                      # docker compose up -d --build
 ```
+One `docker-compose.yaml` (B9.1, decisions 45-47): GraphDB always; `COMPOSE_PROFILES` in `.env` picks `vault` (B9.8b, decisions 53-56: `hashicorp/vault` pinned, server mode, raft in volume `vault_data`, port on `127.0.0.1`, no UI, healthy once unsealed; `vault-unseal`, as root, unseals it every 5 s when sealed with the first line of `.vault-unseal-key`, a Compose secret; the backend gets `USE_HASHICORP_VAULT` (default `false`, so an existing `.env` keeps the file vault), `HASHICORP_URL=http://vault:8200` and `HASHICORP_TOKEN` from `.env`, and depends on it healthy, `required: false`; at startup `run_sindit.py` also waits for an unsealed Vault, `wait_for_vault_at_startup` in `initialize_vault.py` / `wait_until_unsealed` in `common/vault/vault.py`, 60 checks 5 s apart, then exit 1, since Docker restarts containers without that order), `keycloak` (the all-in-one `keycloak/` image), `backend` (service `sindit`) and `frontend` (built from `SINDIT_FRONTEND_DIR`, default `../sindit-frontend`; reaches the backend at `http://sindit:9017`; `SINDIT_API_PUBLIC_URL` in `.env`, empty by default, is its `PUBLIC_SINDIT_BACKEND_PUBLIC_URL`, the dataspace form's default API URL: B9.2b). Start order through health checks (`depends_on: service_healthy`; the backend's Keycloak dependency is `required: false`). Every port on `127.0.0.1` (frontend and Keycloak HTTP through `SINDIT_FRONTEND_BIND`/`KC_HTTP_BIND`); the Keycloak secrets are required (`${VAR:?}`) in every option. `USE_KEYCLOAK` (default `true`) and `KEYCLOAK_SERVER_URL` (default `http://keycloak:8080`) come from `.env`, not from `docker_environment_backend.env`; the token issuer is `KC_HOSTNAME`. `scripts/check-compose-config.sh` renders each option (`docs/install.md`, *Run with Docker Compose*); a test checks the file's structure.
+
+`setup.sh` (B9.2, POSIX sh, shellcheck clean; `src/tests/test_setup_script.py` runs it with a fake `docker`): creates or completes `.env` (mode 0600; hex secrets from `/dev/urandom`; existing values kept), applies an option (`--keycloak`, `--accounts`, `--keycloak-url`, `--no-frontend`, `--services-only`; none: an existing `.env` keeps its choice) to `COMPOSE_PROFILES`/`USE_KEYCLOAK`/`KEYCLOAK_SERVER_URL`, stops services of profiles left out, `docker compose build`, then with the `vault` profile `prepare_vault` (Vault alone; init with one share into `.vault-unseal-key`, mode 0600, never a temporary file; unseal; KV v2 mount `secret`, policy `sindit`; refuses a `secret/` mount other than KV v2; keeps `HASHICORP_TOKEN`, renewed, while it is an orphan periodic token of the policies `default` and `sindit` alone without an explicit max TTL, else creates one, `VAULT_TOKEN_PERIOD`; the key file must be a regular file, made 0600, created exclusively; a failed init says what to undo, Vault only; through `VAULT_ADMIN_SCRIPT` in the vault container, keys and tokens on its standard input and output only; a key file without Vault data, or Vault data without the key file, stops it), then `up -d --wait`, and creates the first Keycloak user only when the realm has none, through `kcadm.sh` in the keycloak container (the bootstrap admin's password from that container's environment as `KC_CLI_PASSWORD`, the new user as JSON on standard input, token in a temporary config file); with the accounts file, only when it has no account, through `authentication/first_account.py` in the backend container (`USER_PATH`; username and password on standard input; a username that names a vault, `check_vault_owner`, and a password of at most 72 bytes; `has-accounts` prints `accounts` or `none`, anything else stops setup), then restarts the backend. A new `.env` gets Vault (`USE_HASHICORP_VAULT=true`, profile `vault`) unless `./data_sindit` has a file vault; `--vault`/`--file-vault` (decisions 56-58) choose the store: one with secrets is moved by `move_secrets` after the services start (backend stopped; `docker compose run --rm --no-deps -T sindit python /app/sindit/common/vault/migrate.py to-hashicorp|to-files`, the backend's token on stdin; the target mirrors the source, every secret read back, unmappable keys refuse with a count; only then `USE_HASHICORP_VAULT` and the `vault` profile switch; the source is kept; refused with `--services-only`); without flags an existing `.env` keeps its sign-in, services and vault; a sign-in change on an installation with workspaces asks first; your own Keycloak's client secret is asked (the bundled one kept in `SETUP_BUNDLED_CLIENT_SECRET`); settings exported in the shell are refused; one run per checkout (`.setup.lock`). Secrets pass only through shell builtins (`read`, `printf`) and standard input, never a command line. A failed `docker compose build` ends with one line (`.env` kept, run it again). `start` (also `prepare_vault`), `stop`, `status` (says when nothing runs, and when Vault is sealed or down), `reset` (asks; refuses symbolic links; `down --volumes`, then empties `./GraphDB/home/data` and `./data_sindit` in a throwaway container of the GraphDB image, refuses before deleting anything when `.vault-unseal-key` does not open this project's Vault (`key_opens_vault`: unseals with it, root token valid), deletes it and empties `HASHICORP_TOKEN` once Docker confirms the volume is gone: `vault_volume`; `prepare_vault` refuses a key file when the project has no Vault volume).
 
 ### Running Tests
 ```bash
@@ -241,13 +254,15 @@ uv run --extra test coverage report
 ### Test Markers
 - `slow` - Long-running tests
 - `gitlab_exempt` - Tests that don't work in CI
-- `ble` - Tests requiring Bluetooth devices
 
 ### Code Style
 - Formatter: Black (line length 88)
 - Import sorting: isort (black profile)
 - Linting: Use existing patterns in codebase
 - Logging (B4.2): log a caught exception with `log_error(message, e, *args)` from `util/log.py` (types, S3/HTTP/PostgreSQL status and where it was raised; frames at DEBUG), never with `{e}`, `logger.exception` or `exc_info`: texts can quote presigned URLs, payloads, queries or credentials. Exceptions whose texts are made for the log subclass `LogSafe` (`UnusableQuery`, `UnresolvedSecret`, `EDCManagementClientError`: request, ids and numeric status, endpoint through `redact_url`). No values, payloads, presigned URLs or `inputMapping` values in log lines; URLs through `redact_url`. No usernames, nor paths that contain one (a user's file vault): name an account by `account_ref` (`util/log.py`), as the user vaults (`FsVault(log_name=...)`, `read_private_file(log_name=...)`) do (B6.2). uvicorn's access log (`uvicorn.access`) has no query strings: `AccessLogWithoutQuery` in `util/log.py` cuts the path argument at `?`, installed on that logger when `util/log.py` and `api/api.py` are imported (`install_access_log_filter`, B8.4). The image and Compose default is `LOG_LEVEL=INFO`
+
+### Documentation (B9.4, decision 48)
+README.md stays short (what SINDIT is, quick start, the install options table, development). Behaviour is documented in `docs/`: `install.md` (each install option as numbered steps, the add-ons), `configuration.md` (GraphDB port and connection, browser origins and proxies, outbound destinations, Keycloak in Compose), `api.md` (the former *Using the API* sections), `operations.md` (accounts, vault and workspace files); changes go to `CHANGELOG.md` under `## Unreleased`. Code and messages name a section as `docs/<file>.md, "<heading>"`. `src/tests/test_markdown_links.py` checks every relative link and anchor in the tracked Markdown files (an anchor with `--` is refused: GitLab and GitHub differ there).
 
 ## Environment Variables
 
@@ -273,6 +288,7 @@ uv run --extra test coverage report
 
 ### Secret Management
 - `USE_HASHICORP_VAULT` - Enable HashiCorp Vault
+- `HASHICORP_URL`, `HASHICORP_TOKEN` - Vault address and the backend's token. The backend renews the token in the background (B9.8a, decision 55): `VaultTokenRenewer` (`common/vault/token_renewal.py`, created in `initialize_vault.py` as `token_renewer`, `None` for the file vault; started and stopped with the app in `api/vault_endpoints.py`) reads the TTL with `lookup_self` (then from each renewal's answer) and calls `renew_self` once `RENEW_FRACTION` (half) of it has passed (at least `MIN_WAIT` apart, unless that reaches the expiry); a thread still in a request after `stop` ends after it, and `start` starts a new one (steps one at a time), in a daemon thread; a token with no TTL or not renewable is left alone (one INFO line); a failure is logged with `log_error` (never Vault's answers, which hold the token) and retried after `RETRY_DELAYS`, sooner near expiry
 - `FSVAULT_PATH` - File vault path
 
 ## Key Design Patterns
@@ -303,7 +319,7 @@ Routes and dependencies that call GraphDB, Keycloak, EDC, a model endpoint or th
 ## SPARQL Queries
 Query templates in `knowledge_graph/queries/`:
 - `load_node.sparql`, `load_nodes.sparql`
-- `delete_node.sparql`, `delete_nodes.sparql`, `delete_node_values.sparql` (all values of the given predicates, at write time, class-guarded)
+- `delete_node.sparql`, `delete_node_values.sparql` (all values of the given predicates, at write time, class-guarded)
 - `update_if_matches.sparql`, `change_node_values.sparql` (targeted value writes of one node, class-guarded)
 - `insert_data.sparql`, `insert_delete.sparql`
 - `get_uris_by_class_uri.sparql`, `get_uris_by_class_uri_after.sparql` (a page after the last URI read: the refresh and startup loading of connections and properties), `node_has_triples.sparql` (create-only check)
@@ -317,7 +333,7 @@ Placeholders are filled with `fill_template()` from `knowledge_graph/sparql_valu
 CI and the Docker image install the versions in `uv.lock` (`uv sync --locked`, which fails when the lock does not match `pyproject.toml`; run `uv lock` after changing either). uv itself is pinned to one version in the `Dockerfile` and in `.locked-install` in `.gitlab-ci.yml` (decision 29); upgrade both together. Tag pipelines run `pytest` before the image builds (BE-67).
 
 Stages:
-1. `test` - pytest, coverage
+1. `test` - pytest, coverage, shellcheck (`setup.sh` and `scripts/*.sh`, image `koalaman/shellcheck-alpine` pinned; MRs and branches, not tags: no image contains the scripts; B9.7)
 2. `build` - Docker images (sindit, sindit-graphdb, sindit-keycloak), push to GitHub mirror
 
 ## Common Tasks
@@ -354,6 +370,6 @@ Stages:
 
 ## External Services
 - **GraphDB** - Port 7200 (RDF triple store)
-- **Keycloak** - Port 8080/8443 (Identity provider)
-- **PostgreSQL** - Port 5433 (Keycloak backend)
-- **pgAdmin** - Port 5050 (DB admin UI)
+- **Keycloak** - Port 8081 on the host, 8080 in the container; management 9000 (Identity provider)
+- **PostgreSQL** - Inside the Keycloak container only (Keycloak backend)
+- **Frontend** - Port 5173 on the host, 3000 in the container

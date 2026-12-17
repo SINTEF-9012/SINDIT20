@@ -7,7 +7,9 @@ from sindit.common.vault.vault import (
     HashiCorpVaultService,
     Vault,
     VaultService,
+    wait_until_unsealed,
 )
+from sindit.common.vault.token_renewal import VaultTokenRenewer
 from sindit.util.environment_and_configuration import (
     get_environment_variable,
     get_environment_variable_bool,
@@ -25,12 +27,25 @@ if not use_hashicorp_vault:
         _vault_path = os.path.join(os.path.dirname(__file__), _vault_path)
     secret_vault: Vault = FsVault(_vault_path)
     vault_service: VaultService = FsVaultService(_vault_path)
+    # The file vault has no token (B9.8a).
+    token_renewer: VaultTokenRenewer | None = None
 else:
     # setting up hashicorp vault
     hashicorp_url = get_environment_variable("HASHICORP_URL")
     hashicorp_token = get_environment_variable("HASHICORP_TOKEN")
     secret_vault: Vault = HashiCorpVault(hashicorp_url, hashicorp_token)
     vault_service: VaultService = HashiCorpVaultService(hashicorp_url, hashicorp_token)
+    # One token for both clients: renewing it through one renews it for both.
+    # The app starts the renewal at startup and stops it at shutdown (B9.8a).
+    token_renewer: VaultTokenRenewer | None = VaultTokenRenewer(secret_vault.client)
+
+
+def wait_for_vault_at_startup() -> None:
+    """With HashiCorp Vault, wait until it is unsealed before the API starts
+    (run_sindit.py; exit status 1 if it stays sealed or unreachable). The
+    file vault needs no wait (B9.8b)."""
+    if use_hashicorp_vault:
+        wait_until_unsealed(secret_vault.client)
 
 
 class VaultOwnerRequired(ValueError):
@@ -93,19 +108,3 @@ def resolve_user_secret(username: str | None, path: str | None) -> str | None:
             f"Secret path {str(path)!r} is empty in the user's vault"
         )
     return value
-
-
-def get_username_from_graph_uri(graph_uri: str | None) -> str | None:
-    """Extract the username from a workspace graph URI.
-
-    Workspace URIs have the form ``http://sindit.sintef.no/2.0#<username>/<workspace>``.
-    Returns ``None`` if the URI cannot be parsed.
-    """
-    if not graph_uri:
-        return None
-    try:
-        fragment = str(graph_uri).split("#", 1)[1]  # "<username>/<workspace>"
-        username = fragment.split("/")[0]
-        return username or None
-    except (IndexError, Exception):
-        return None

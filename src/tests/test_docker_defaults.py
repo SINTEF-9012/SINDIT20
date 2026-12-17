@@ -35,14 +35,31 @@ def _compose():
     return yaml.safe_load(COMPOSE.read_text())
 
 
+_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?])([^${}]*))?\}")
+
+
+def with_defaults(text):
+    """*text* as Compose renders it with no variable set: `${A:-x}` is `x`, a
+    required `${A:?...}` or a plain `${A}` is empty (innermost first, so nested
+    defaults resolve too)."""
+    text = str(text)
+    while True:
+        resolved = _VARIABLE.sub(
+            lambda m: m.group(3) if m.group(2) in (":-", "-") else "", text
+        )
+        if resolved == text:
+            return text
+        text = resolved
+
+
 def _host_ips(ports):
-    """Host IP of each published port (None = all interfaces)."""
+    """Host IP of each published port by default (None = all interfaces)."""
     ips = []
     for entry in ports or []:
         if isinstance(entry, dict):
-            ips.append(entry.get("host_ip") or None)
+            ips.append(with_defaults(entry.get("host_ip") or "") or None)
             continue
-        entry = str(entry).split("/")[0]
+        entry = with_defaults(entry).split("/")[0]
         if entry.startswith("["):  # [::1]:7200:7200
             ips.append(entry[: entry.index("]") + 1])
             continue
@@ -69,13 +86,29 @@ def test_backend_reaches_graphdb_over_the_compose_network():
     assert env["GRAPHDB_PORT"] == "7200"
 
 
-def _docker_compose_config(extra_env, tmp_path):
-    """`docker compose config` with KEYCLOAK_* taken from *extra_env* only (not
-    from the caller's shell, nor from an operator's `.env` next to the file)."""
+# The Keycloak secrets Compose requires (B9.1), as placeholders.
+KEYCLOAK_PLACEHOLDERS = {
+    "KC_DB_PASSWORD": "placeholder",
+    "KC_BOOTSTRAP_ADMIN_USERNAME": "placeholder",
+    "KC_BOOTSTRAP_ADMIN_PASSWORD": "placeholder",
+}
+
+
+def _docker_compose_config(extra_env, tmp_path, check=True):
+    """`docker compose config` of every service, with KEYCLOAK_*, KC_* and
+    COMPOSE_* taken from *extra_env* only (not from the caller's shell, nor from
+    an operator's `.env` next to the file). With *check* false, the completed
+    process (for a config Compose must refuse)."""
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("Docker CLI not installed")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("KEYCLOAK_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("KEYCLOAK_", "KC_", "COMPOSE_"))
+    }
+    env.update(KEYCLOAK_PLACEHOLDERS)
+    env["COMPOSE_PROFILES"] = "keycloak,backend,frontend"
     env.update(extra_env)
     empty_env_file = tmp_path / "empty.env"
     empty_env_file.write_text("")
@@ -91,9 +124,13 @@ def _docker_compose_config(extra_env, tmp_path):
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         pytest.skip(f"docker compose config could not run: {type(error).__name__}")
+    if result.returncode != 0 and (
+        "is not a docker command" in result.stderr or "unknown" in result.stderr
+    ):
+        pytest.skip("Docker Compose plugin not installed")
+    if not check:
+        return result
     if result.returncode != 0:
-        if "is not a docker command" in result.stderr or "unknown" in result.stderr:
-            pytest.skip("Docker Compose plugin not installed")
         pytest.fail("docker compose config failed")
     return json.loads(result.stdout)
 
@@ -119,12 +156,12 @@ def test_docker_compose_config_publishes_graphdb_on_loopback_only(tmp_path):
 
 
 def test_docker_compose_config_has_no_client_secret_of_its_own(tmp_path):
-    """Without KEYCLOAK_CLIENT_SECRET in the shell or a `.env`, Compose passes an
-    empty value (no committed fallback, no value from the env file)."""
-    config = _docker_compose_config({}, tmp_path)
-    secret = config["services"]["sindit"]["environment"].get("KEYCLOAK_CLIENT_SECRET")
-    empty = secret in (None, "")
-    assert empty, "Compose sets a client secret without the operator's environment"
+    """Without KEYCLOAK_CLIENT_SECRET in the shell or a `.env`, Compose refuses
+    to start (B9.1: required, no committed fallback, no value from the env
+    file)."""
+    result = _docker_compose_config({}, tmp_path, check=False)
+    assert result.returncode != 0, "Compose starts without a client secret"
+    assert "KEYCLOAK_CLIENT_SECRET is required" in result.stderr
 
 
 # --- BE-09: the image seeds no account and ships no development files --------
@@ -206,7 +243,7 @@ def _load_upload_script(monkeypatch, password):
     else:
         monkeypatch.setenv("SINDIT_PASSWORD", password)
     spec = importlib.util.spec_from_file_location(
-        "upload_script_under_test", REPO / "test_s3_upload_from_api.py"
+        "upload_script_under_test", REPO / "examples" / "s3_upload_via_api.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -231,7 +268,7 @@ def _sent_password(module, monkeypatch):
 
     monkeypatch.setattr(module.requests, "post", post)
     monkeypatch.setattr(module.getpass, "getpass", prompt)
-    module.get_auth_token()
+    module.get_auth_token("http://sindit.invalid", "tester")
     return sent.get("password"), prompts
 
 
@@ -315,6 +352,7 @@ def test_image_build_context_leaves_out_development_files(name):
     "path",
     [
         ".env",  # the operator's Compose .env with KEYCLOAK_CLIENT_SECRET (README)
+        ".vault-unseal-key",  # Vault's unseal key and root token (setup.sh)
         "keycloak/.env",
         "src/sindit/.env",
         "data_sindit/vault.properties",
@@ -350,8 +388,12 @@ def test_image_build_context_keeps_what_the_image_needs(path):
 
 
 def test_docker_keycloak_url_is_not_the_backend_container():
-    url = dotenv_values(DOCKER_ENV)["KEYCLOAK_SERVER_URL"]
+    # B9.1: Compose sets it (default: the keycloak service), the env file not.
+    assert "KEYCLOAK_SERVER_URL" not in dotenv_values(DOCKER_ENV)
+    environment = _compose()["services"]["sindit"]["environment"]
+    url = with_defaults(environment["KEYCLOAK_SERVER_URL"])
     host = urlsplit(url).hostname
+    assert host == "keycloak"
     assert host not in LOOPBACK | {
         "0.0.0.0"
     }, "KEYCLOAK_SERVER_URL points at the backend container itself"

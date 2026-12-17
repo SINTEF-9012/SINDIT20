@@ -30,7 +30,8 @@ SECRET_KEY_VAULT_PATH = "SECRET_KEY"
 
 # The account file of a local run: USER_PATH's default, relative to the package
 # (also the value in dev_environment_backend.env). It is not in the repository;
-# each developer creates it from user.example.json next to it (README).
+# each developer creates it from user.example.json next to it
+# (docs/operations.md, Local account).
 DEFAULT_USER_PATH = "environment_and_configuration/user.json"
 PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEV_USER_PATH = os.path.join(PACKAGE_DIR, DEFAULT_USER_PATH)
@@ -173,12 +174,12 @@ class InMemoryAuthService(AuthService):
                 f"No account file at {self.USER_PATH}. For a local run, copy "
                 "user.example.json in that folder to user.json and put your own "
                 "account in it, with a password hash made by "
-                "src/sindit/authentication/password_hash.py (README: 'Local "
-                "account'). Or set USER_PATH to another account file."
+                "src/sindit/authentication/password_hash.py (docs/operations.md: "
+                "'Local account'). Or set USER_PATH to another account file."
             )
         else:
             # A data folder, as with Docker: a new installation starts without
-            # accounts (README: 'Add a user').
+            # accounts (docs/operations.md: 'Add a user').
             logger.warning(
                 "User file %s does not exist, creating empty file", self.USER_PATH
             )
@@ -211,7 +212,7 @@ class InMemoryAuthService(AuthService):
                 logger.warning(
                     "Account number %d in %s has a username that differs from "
                     "its key in the file (or none) and cannot log in. Make "
-                    "both the same (README: 'Add a user')",
+                    "both the same (docs/operations.md: 'Add a user')",
                     position,
                     self.USER_PATH,
                 )
@@ -219,7 +220,7 @@ class InMemoryAuthService(AuthService):
                 logger.warning(
                     "Account number %d in %s has no valid password hash and "
                     "cannot log in. Put a hash made by password_hash.py in its "
-                    "hashed_password (README: 'Add a user')",
+                    "hashed_password (docs/operations.md: 'Add a user')",
                     position,
                     self.USER_PATH,
                 )
@@ -239,7 +240,7 @@ class InMemoryAuthService(AuthService):
                     "Accounts number %s in %s have usernames that map to the "
                     "same workspace graph name: only the first of them to use "
                     "SINDIT gets workspaces, the others are refused. Give the "
-                    "others different usernames (README: 'Usernames and "
+                    "others different usernames (docs/api.md: 'Usernames and "
                     "workspace graphs')",
                     ", ".join(str(position) for position in shared),
                     self.USER_PATH,

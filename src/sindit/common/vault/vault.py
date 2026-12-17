@@ -1,12 +1,14 @@
 import io
+import logging
 import os
 import threading
+import time
 import unicodedata
 from urllib.parse import unquote
 
 import hvac
 from jproperties import Properties, PropertyError
-from sindit.util.log import account_ref, logger, redact_url
+from sindit.util.log import account_ref, log_error, logger, redact_url
 from sindit.util.runtime_registry import KeyLocks
 from sindit.util.private_file import (
     NotDurableError,
@@ -121,6 +123,57 @@ class VaultFileError(RuntimeError):
             "unchanged: repair it or restore it from a backup, then restart."
         )
         self.path = path
+
+
+# How long the backend waits at startup for HashiCorp Vault to be unsealed
+# (B9.8b): 60 checks 5 s apart, about 5 minutes.
+UNSEAL_WAIT_ATTEMPTS = 60
+UNSEAL_WAIT_DELAY = 5.0
+
+
+def wait_until_unsealed(
+    client,
+    attempts: int = UNSEAL_WAIT_ATTEMPTS,
+    delay: float = UNSEAL_WAIT_DELAY,
+    sleep=time.sleep,
+) -> None:
+    """Wait until the HashiCorp Vault of *client* (an ``hvac.Client``) answers
+    that it is unsealed (``sys/seal-status``, no token needed), checking up to
+    *attempts* times *delay* seconds apart. Called before the API starts, so
+    that the connections, dataspaces and signing key read at startup find
+    their secrets also when Docker starts the backend before Vault is
+    unsealed (after a reboot). Stops the process (exit status 1) when Vault
+    stays sealed or unreachable (B9.8b)."""
+    error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            sealed = client.sys.is_sealed()
+        except Exception as e:  # noqa: BLE001 - any failure to reach Vault
+            error = e
+        else:
+            error = None
+            if not sealed:
+                if attempt > 1:
+                    logger.info("HashiCorp Vault is unsealed.")
+                return
+        if attempt == 1:
+            logger.info(
+                "Waiting for HashiCorp Vault to be unsealed (up to %d checks, "
+                "%g s apart)...",
+                attempts,
+                delay,
+            )
+        if attempt < attempts:
+            sleep(delay)
+    if error is not None:
+        log_error(
+            "Startup stopped: HashiCorp Vault cannot be reached",
+            error,
+            level=logging.CRITICAL,
+        )
+    else:
+        logger.critical("Startup stopped: HashiCorp Vault is still sealed")
+    raise SystemExit(1)
 
 
 class Vault:

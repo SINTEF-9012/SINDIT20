@@ -34,6 +34,12 @@ if __name__ == "__main__":
 
     connect_at_startup()
 
+    # Then, with HashiCorp Vault, waits until it is unsealed: the startup
+    # reads secrets (B9.8b).
+    from sindit.initialize_vault import wait_for_vault_at_startup
+
+    wait_for_vault_at_startup()
+
 import uvicorn  # noqa: E402
 
 from sindit.api import ai_deployment_endpoints  # noqa: F401, E402

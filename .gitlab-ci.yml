@@ -116,6 +116,15 @@ check:
   rules:
     - when: always
 
+# docker-compose.yaml renders for every Docker option with .env.example (no
+# daemon needed: only `docker compose config`).
+compose-config:
+  stage: check
+  extends: .base-rules
+  image: docker:29-cli
+  script:
+    - ./scripts/check-compose-config.sh
+
 # ─── Tests ────────────────────────────────────────────────────────────
 # Also runs in tag pipelines: a failing test stops the image builds of the
 # build stage.
@@ -141,6 +150,16 @@ pytest:
       - junit.xml
     reports:
       junit: junit.xml
+
+# The shell scripts pass shellcheck (pytest skips its shellcheck test where the
+# tool is missing, as in the pytest job). Not in tag pipelines: no image the
+# build stage makes contains these scripts.
+shellcheck:
+  stage: test
+  extends: .base-rules
+  image: koalaman/shellcheck-alpine:v0.11.0
+  script:
+    - shellcheck setup.sh scripts/*.sh
 
 coverage:
   stage: test

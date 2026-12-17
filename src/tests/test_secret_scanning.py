@@ -1,8 +1,9 @@
-"""Secret scanning and the RuuviTag Telegraf demo (plan step B1.7c: BE-80).
+"""Secret scanning (plan step B1.7c: BE-80).
 
-The Telegraf configurations read their InfluxDB tokens from the environment,
-and the repository's gitleaks configuration (`.gitleaks.toml`, used by the
-pre-commit hook) flags a literal token in them.
+The repository's gitleaks configuration (`.gitleaks.toml`, used by the
+pre-commit hook) flags a literal token, such as an InfluxDB token in a Telegraf
+configuration. The RuuviTag Telegraf demo these checks were written for is gone
+(decision 51); the scanner checks stay.
 
 The configuration checks only read files. The configuration exempts nothing (no
 allowlist). The gitleaks checks run the hook's
@@ -17,7 +18,6 @@ gitleaks rule only, never the value.
 
 import json
 import os
-import re
 import secrets
 import shutil
 import subprocess
@@ -28,13 +28,15 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 GITLEAKS_CONFIG = REPO / ".gitleaks.toml"
-TELEGRAF_DIR = REPO / "ruuvitag" / "telegraf.d"
-TOYFACTORY_CONF = "ruuvitag/telegraf.d/toyfactory.telegraf.conf"
 DEV_ENV = "src/sindit/environment_and_configuration/dev_environment_backend.env"
-# Keys in a Telegraf configuration that hold a credential.
-CREDENTIAL_KEY = re.compile(r"token|password|secret", re.IGNORECASE)
-# `$VAR` or `${VAR}`, which Telegraf replaces from the environment.
-ENV_REFERENCE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})")
+# A Telegraf output as the removed demo had it; its token is filled in by a test.
+TELEGRAF_CONF = "telegraf.d/influxdb.telegraf.conf"
+TELEGRAF_OUTPUT = """[[outputs.influxdb_v2]]
+  urls = ["http://influxdb:8086"]
+  token = "${INFLUX_TOKEN}"
+  organization = "example"
+  bucket = "example"
+"""
 # Allowlist keys gitleaks v8 reads; any other key (such as v7's `files`) is
 # ignored without a warning.
 GITLEAKS_V8_ALLOWLIST_KEYS = {
@@ -56,43 +58,6 @@ TOKEN_ALPHABET = "bcdfgjkqvyzBCDFGJKQVYZ123456789-_"
 def _random_token():
     """A random token of an InfluxDB token's length (88 characters)."""
     return "".join(secrets.choice(TOKEN_ALPHABET) for _ in range(86)) + "=="
-
-
-def _credential_values(node, where=""):
-    """(place, value) of every credential-like key in a parsed TOML document."""
-    if isinstance(node, dict):
-        for key, value in node.items():
-            place = f"{where}.{key}" if where else key
-            if CREDENTIAL_KEY.search(key) and not isinstance(value, (dict, list)):
-                yield place, value
-            else:
-                yield from _credential_values(value, place)
-    elif isinstance(node, list):
-        for index, item in enumerate(node):
-            yield from _credential_values(item, f"{where}[{index}]")
-
-
-def test_telegraf_configs_take_credentials_from_environment():
-    configs = sorted(TELEGRAF_DIR.glob("*.conf"))
-    assert configs, "no Telegraf configuration found"
-    literal = []
-    seen = 0
-    for path in configs:
-        document = tomllib.loads(path.read_text())
-        for place, value in _credential_values(document):
-            seen += 1
-            if not (isinstance(value, str) and ENV_REFERENCE.fullmatch(value)):
-                literal.append(f"{path.relative_to(REPO)}: {place}")
-    assert seen, "no credential keys found; the check would pass vacuously"
-    assert not literal, f"literal credentials (use $VAR or ${{VAR}}): {literal}"
-
-
-def test_toyfactory_token_is_influx_token_variable():
-    document = tomllib.loads((REPO / TOYFACTORY_CONF).read_text())
-    outputs = document["outputs"]["influxdb_v2"]
-    # Compare without the value, so a literal token is never printed.
-    matches = [output.get("token") == "${INFLUX_TOKEN}" for output in outputs]
-    assert matches == [True]
 
 
 def test_gitleaks_config_has_rules():
@@ -175,27 +140,9 @@ def _scan_staged(tmp_path, files):
 
 @needs_gitleaks
 def test_gitleaks_flags_literal_token_in_telegraf_config(tmp_path):
-    committed = (REPO / TOYFACTORY_CONF).read_text()
-    has_placeholder = "${INFLUX_TOKEN}" in committed
-    assert has_placeholder, f"{TOYFACTORY_CONF} has no ${{INFLUX_TOKEN}}"
-    leaked = committed.replace("${INFLUX_TOKEN}", _random_token())
-    findings = _scan_staged(tmp_path, {TOYFACTORY_CONF: leaked})
-    assert [file for _, file in findings] == [TOYFACTORY_CONF]
-
-
-@needs_gitleaks
-def test_gitleaks_passes_committed_ruuvitag_files(tmp_path):
-    tracked = subprocess.run(
-        ["git", "-C", str(REPO), "ls-files", "-z", "--", "ruuvitag"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.split("\0")
-    paths = [path for path in tracked if path]
-    assert TOYFACTORY_CONF in paths
-    files = {path: (REPO / path).read_text() for path in paths}
-    findings = _scan_staged(tmp_path, files)
-    assert findings == []
+    leaked = TELEGRAF_OUTPUT.replace("${INFLUX_TOKEN}", _random_token())
+    findings = _scan_staged(tmp_path, {TELEGRAF_CONF: leaked})
+    assert [file for _, file in findings] == [TELEGRAF_CONF]
 
 
 @needs_gitleaks
@@ -209,7 +156,6 @@ def test_gitleaks_passes_top_level_readme(tmp_path):
     "path, line",
     [
         ("README.md", 'token = "{token}"\n'),
-        ("ruuvitag/README.md", 'token = "{token}"\n'),
         (DEV_ENV, "INFLUX_TOKEN={token}\n"),
     ],
 )

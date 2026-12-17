@@ -355,7 +355,7 @@ def test_sync_moves_an_old_offer_the_inventory_does_not_show():
 @pytest.mark.parametrize("listed", [True, False], ids=["listed", "unlisted"])
 def test_an_old_offer_without_a_workspace_is_left_alone(listed):
     """Its owner is not verified (any workspace with that dataspace URI could
-    have published it), so it stays offered; README tells administrators how
+    have published it), so it stays offered; docs/api.md tells administrators how
     to remove it."""
     old = _legacy(NODE, DS_A)
     edc = InMemoryEDC(old)

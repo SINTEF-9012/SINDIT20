@@ -5,7 +5,7 @@ Three nodes, chosen to show three things:
 
 * Climate Testing Service  - a service offer (static properties)
 * Climate Chamber CC-01    - equipment with a datasheet in MinIO (S3 connection) and
-                             live temperature + status over MQTT
+                             live temperature + status over MQTT (with --mqtt-host)
 * Test Report TC-2026-014  - an internal record that is NOT shared via the dataspace
 
 Links: Service --uses--> Chamber, Report --derivedFrom--> Service.
@@ -16,12 +16,17 @@ endpoints replace an existing demo node instead of answering 409 (an existing
 S3 property is kept, see below).
 
 Usage:
-    python demo/seed_nordic_test_lab.py --api https://sindit2-api.sintef.cloud \
-        --username <user> --workspace NordicTestLab \
+    python examples/seed_nordic_test_lab.py --api http://localhost:9017 \
+        --username <user> [--mqtt-host <broker>] --workspace NordicTestLab \
         [--s3-connection <uri> --s3-bucket sindit-demo --s3-key <key>]
-    python demo/seed_nordic_test_lab.py ... --reset   # delete the demo nodes again
+    python examples/seed_nordic_test_lab.py ... --reset   # delete the demo nodes again
 
-The password is prompted for if not given (or set SINDIT_PASSWORD).
+--api, --username and --mqtt-host can also come from the environment
+(SINDIT_API, SINDIT_USERNAME, SINDIT_MQTT_HOST). The MQTT broker is named as the
+SINDIT backend reaches it; without one, the MQTT connection and the chamber's
+live properties are left out. The password is asked for (or set SINDIT_PASSWORD;
+there is no option for it: shell history would keep it). The seeder makes
+--workspace the user's current workspace.
 """
 
 from __future__ import annotations
@@ -39,7 +44,6 @@ import urllib.request
 XSD = "http://www.w3.org/2001/XMLSchema#"
 QUDT = "http://qudt.org/vocab/unit/"
 
-DEFAULT_MQTT_HOST = "sindit-2-demo-mqtt.sindit.svc.cluster.local"
 CLIMATE_TOPIC = "nordic-test-lab/cc01/climate"
 STATUS_TOPIC = "nordic-test-lab/cc01/status"
 
@@ -108,6 +112,12 @@ PUBLISH_SUGGESTION = ["svc-climate-testing", "climate-chamber-cc01"]
 
 
 # ----------------------------------------------------------------- HTTP helpers
+class ApiError(RuntimeError):
+    def __init__(self, message: str, code: int):
+        super().__init__(message)
+        self.code = code
+
+
 class Api:
     def __init__(self, base: str):
         self.base = base.rstrip("/")
@@ -134,7 +144,9 @@ class Api:
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")[:500]
-            raise RuntimeError(f"{method} {path} -> HTTP {e.code}: {detail}") from None
+            raise ApiError(
+                f"{method} {path} -> HTTP {e.code}: {detail}", e.code
+            ) from None
 
     def login(self, username, password):
         res = self._call(
@@ -172,7 +184,18 @@ def static_prop(uri, name, value, xsd_type, unit):
     return payload
 
 
+def node_exists(api: Api, uri: str) -> bool:
+    """Whether the workspace has the node; any answer but 404 stops the seed."""
+    try:
+        return bool(api.get("/kg/node", node_uri=uri, depth=0))
+    except ApiError as e:
+        if e.code == 404:
+            return False
+        raise
+
+
 def wait_connected(api: Api, uri: str, timeout: int = 60) -> bool:
+    print(f"  conn   waiting up to {timeout} s for the broker...", flush=True)
     end = time.time() + timeout
     while time.time() < end:
         node = api.get("/kg/node", node_uri=uri, depth=1) or {}
@@ -188,23 +211,26 @@ def seed(api: Api, prefix: str, args) -> None:
 
     # MQTT connection (cluster-internal broker; SINDIT and the simulator use it)
     mqtt_uri = u("demo-mqtt")
-    api.post(
-        "/kg/connection",
-        {
-            "uri": mqtt_uri,
-            "label": "Demo MQTT broker",
-            "type": "MQTT",
-            "host": args.mqtt_host,
-            "port": args.mqtt_port,
-            "connectionDescription": "Demo broker with simulated climate-chamber data",
-        },
-        overwrite="true",
-    )
-    ok = wait_connected(api, mqtt_uri)
-    print(
-        f"  conn   Demo MQTT broker ({args.mqtt_host}:{args.mqtt_port})"
-        f" connected={ok}"
-    )
+    if args.mqtt_host:
+        api.post(
+            "/kg/connection",
+            {
+                "uri": mqtt_uri,
+                "label": "Demo MQTT broker",
+                "type": "MQTT",
+                "host": args.mqtt_host,
+                "port": args.mqtt_port,
+                "connectionDescription": (
+                    "Demo broker with simulated climate-chamber data"
+                ),
+            },
+            overwrite="true",
+        )
+        ok = wait_connected(api, mqtt_uri)
+        print(
+            f"  conn   Demo MQTT broker ({args.mqtt_host}:{args.mqtt_port})"
+            f" connected={ok}"
+        )
 
     prop_refs: dict[str, list[dict]] = {}
 
@@ -223,9 +249,16 @@ def seed(api: Api, prefix: str, args) -> None:
     add_static("climate-chamber-cc01", CHAMBER_PROPS)
     add_static("test-report-tc-2026-014", REPORT_PROPS)
 
-    # Live MQTT properties on the chamber
+    # Live MQTT properties on the chamber (without a broker: those an earlier
+    # run stored stay linked, as they are)
+    kept = 0
     for slug, name, topic, field, xsd_type, unit in CHAMBER_STREAMS:
         uri = u(f"climate-chamber-cc01-{slug}")
+        if not args.mqtt_host:
+            if node_exists(api, uri):
+                prop_refs["climate-chamber-cc01"].append({"uri": uri})
+                kept += 1
+            continue
         payload = {
             "uri": uri,
             "label": name,
@@ -240,6 +273,16 @@ def seed(api: Api, prefix: str, args) -> None:
         api.post("/kg/streaming_property", payload, overwrite="true")
         prop_refs["climate-chamber-cc01"].append({"uri": uri})
         print(f"  mqtt   {name}: topic {topic}, field '{field}'")
+    if not args.mqtt_host and kept:
+        print(
+            f"  mqtt   no --mqtt-host: kept {kept} live properties of an earlier run"
+            " and their MQTT connection, as they are (--reset deletes them)"
+        )
+    elif not args.mqtt_host:
+        print(
+            "  mqtt   no --mqtt-host: no new MQTT connection or live properties"
+            " (run again with --mqtt-host <broker> to add them)"
+        )
 
     # Datasheet in MinIO through an existing S3 connection (optional)
     if args.s3_connection:
@@ -249,8 +292,8 @@ def seed(api: Api, prefix: str, args) -> None:
         except RuntimeError:
             exists = False
         if exists:
-            # Never re-save an existing S3 property: SINDIT's re-save detaches the
-            # old property, and its cleanup DELETES the file from the bucket.
+            # An existing S3 property is linked, not re-saved: the seeder leaves
+            # it and its object as they are.
             prop_refs["climate-chamber-cc01"].append({"uri": uri})
             print(f"  s3     Datasheet (PDF): kept existing property ({uri})")
             args.s3_connection = None
@@ -305,11 +348,15 @@ def seed(api: Api, prefix: str, args) -> None:
         print(f"  {u(slug)}")
 
 
+def relationship_uris(prefix: str) -> list[str]:
+    return [f"{prefix}ntl-rel-{t}-{s}-{g}" for t, s, g, _ in RELATIONSHIPS]
+
+
 def all_uris(prefix: str, include_s3: bool) -> list[str]:
     def u(slug: str) -> str:
         return f"{prefix}ntl-{slug}"
 
-    uris = [u(f"rel-{t}-{s}-{g}") for t, s, g, _ in RELATIONSHIPS]
+    uris = relationship_uris(prefix)
     uris += [u(f"svc-climate-testing-{p[0]}") for p in SERVICE_PROPS]
     uris += [u(f"climate-chamber-cc01-{p[0]}") for p in CHAMBER_PROPS + CHAMBER_STREAMS]
     uris += [u(f"test-report-tc-2026-014-{p[0]}") for p in REPORT_PROPS]
@@ -320,39 +367,104 @@ def all_uris(prefix: str, include_s3: bool) -> list[str]:
     return uris
 
 
+def delete_relationship(api: Api, uri: str) -> None:
+    """`DELETE /kg/node` refuses relationships (404); a 404 here means gone."""
+    try:
+        api.delete("/kg/relationship", relationship_uri=uri)
+    except ApiError as e:
+        if e.code != 404:
+            raise
+
+
 def reset(api: Api, prefix: str, args) -> None:
     uris = all_uris(prefix, include_s3=bool(args.s3_connection))
+    relationships = set(relationship_uris(prefix))
     for uri in uris:
         try:
-            api.delete("/kg/node", node_uri=uri)
+            if uri in relationships:
+                delete_relationship(api, uri)
+            else:
+                api.delete("/kg/node", node_uri=uri)
         except RuntimeError as e:
             print(f"  skip {uri}: {e}")
     print(f"Deleted up to {len(uris)} demo nodes (files in MinIO are not touched).")
 
 
-def main() -> int:
+class NoPasswordOption(argparse.Action):
+    """--password is refused without echoing its value (argparse would)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.error(
+            "there is no --password option (shell history would keep it):"
+            " the seeder asks for the password, or set SINDIT_PASSWORD"
+        )
+
+
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
-        "--api", default=os.environ.get("SINDIT_API", "http://localhost:9017")
+        "--api",
+        default=os.environ.get("SINDIT_API", "http://localhost:9017"),
+        help="the SINDIT API's URL (or SINDIT_API; default %(default)s)",
     )
-    ap.add_argument("--username", default=os.environ.get("SINDIT_USERNAME"))
-    ap.add_argument("--password", default=os.environ.get("SINDIT_PASSWORD"))
-    ap.add_argument("--workspace", default="NordicTestLab")
-    ap.add_argument("--mqtt-host", default=DEFAULT_MQTT_HOST)
-    ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument(
-        "--s3-connection", help="URI of an existing S3 connection in SINDIT"
+        "--username",
+        default=os.environ.get("SINDIT_USERNAME"),
+        help="the SINDIT user to sign in as (or SINDIT_USERNAME); the password"
+        " is asked for, or read from SINDIT_PASSWORD",
     )
-    ap.add_argument("--s3-bucket", default="sindit-demo")
-    ap.add_argument("--s3-key", default="nordic-test-lab/datasheets/CC01-datasheet.pdf")
     ap.add_argument(
-        "--reset", action="store_true", help="Delete the demo nodes instead"
+        "--password", nargs="?", action=NoPasswordOption, help=argparse.SUPPRESS
     )
+    ap.add_argument(
+        "--workspace",
+        default="NordicTestLab",
+        help="the workspace to seed, created if missing; it becomes the user's"
+        " current workspace (default %(default)s)",
+    )
+    ap.add_argument(
+        "--mqtt-host",
+        default=os.environ.get("SINDIT_MQTT_HOST"),
+        help="the MQTT broker's host as the backend reaches it (or"
+        " SINDIT_MQTT_HOST); without it, no new MQTT connection or live"
+        " properties",
+    )
+    ap.add_argument(
+        "--mqtt-port",
+        type=int,
+        default=1883,
+        help="the MQTT broker's port (default %(default)s)",
+    )
+    ap.add_argument(
+        "--s3-connection",
+        help="URI of an existing S3 connection in SINDIT; with it, the chamber"
+        " gets its datasheet as an S3 object",
+    )
+    ap.add_argument(
+        "--s3-bucket",
+        default="sindit-demo",
+        help="the datasheet's bucket (default %(default)s)",
+    )
+    ap.add_argument(
+        "--s3-key",
+        default="nordic-test-lab/datasheets/CC01-datasheet.pdf",
+        help="the datasheet's object key (default %(default)s)",
+    )
+    ap.add_argument(
+        "--reset",
+        action="store_true",
+        help="delete the demo nodes instead (files in MinIO are kept)",
+    )
+    return ap
+
+
+def main() -> int:
+    ap = parser()
     args = ap.parse_args()
 
     if not args.username:
         ap.error("--username (or SINDIT_USERNAME) is required")
-    password = args.password or getpass.getpass(
+    password = os.environ.get("SINDIT_PASSWORD") or getpass.getpass(
         f"SINDIT password for {args.username}: "
     )
 

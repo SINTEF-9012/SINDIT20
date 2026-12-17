@@ -1,4 +1,14 @@
-version: '3.8'
+# SINDIT in Docker: GraphDB, HashiCorp Vault, Keycloak (with its PostgreSQL),
+# the backend and the frontend, built from source. The frontend is built from
+# the frontend checkout next to this one (SINDIT_FRONTEND_DIR, default
+# ../sindit-frontend).
+#
+#   ./setup.sh     # creates .env, sets up Vault, builds and starts everything
+#
+# COMPOSE_PROFILES in .env chooses which services run besides GraphDB: vault,
+# keycloak, backend, frontend (docs/install.md, "Run with Docker Compose").
+# Secrets come from the git-ignored .env and .vault-unseal-key only. Every port
+# is published on this machine's loopback interface by default.
 
 services:
   graphdb:
@@ -8,93 +18,268 @@ services:
     # GraphDB runs with security off: the backend reaches it over the internal
     # Compose network (graphdb:7200). The host port is for local development only
     # (workbench, a backend run outside Docker) and is bound to the loopback
-    # interface, so other machines cannot reach it (see README).
+    # interface, so other machines cannot reach it (docs/configuration.md, "GraphDB port").
     ports:
-      - "127.0.0.1:7200:7200"
+      - "127.0.0.1:${GRAPHDB_HOST_PORT:-7200}:7200"
     volumes:
       # Mount only the data directory to persist repositories
       - ./GraphDB/home/data:/opt/graphdb/dist/data/
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:7200/repositories/SINDIT/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+
+  vault:
+    profiles: [vault]
+    # HashiCorp Vault (Business Source License 1.1), the store of users'
+    # secrets: server mode, integrated (raft) storage in the volume vault_data,
+    # plain HTTP on the Compose network. ./setup.sh initialises it with one
+    # unseal key, kept with the root token in .vault-unseal-key (mode 0600,
+    # git-ignored), and gives the backend a token of its own (HASHICORP_TOKEN
+    # in .env). Sealed after every start: vault-unseal unseals it.
+    image: hashicorp/vault:2.2.2
+    command: server
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      # No mlock (raft storage recommends it off), so no IPC_LOCK capability.
+      SKIP_SETCAP: "true"
+      VAULT_LOCAL_CONFIG: >-
+        {"storage": {"raft": {"path": "/vault/file", "node_id": "sindit"}},
+        "listener": [{"tcp": {"address": "0.0.0.0:8200", "tls_disable": true}}],
+        "api_addr": "http://vault:8200", "cluster_addr": "http://vault:8201",
+        "disable_mlock": true, "ui": false}
+    volumes:
+      - vault_data:/vault/file
+    ports:
+      # For a backend run on this machine (D5); this host only.
+      - "127.0.0.1:${VAULT_HOST_PORT:-8200}:8200"
+    healthcheck:
+      # Healthy once unsealed (vault status: 0 unsealed, 2 sealed).
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  vault-unseal:
+    profiles: [vault]
+    # Unseals Vault whenever it is sealed (after every start, also after a
+    # reboot), with the key in the first line of .vault-unseal-key. Needs that
+    # file: start it after ./setup.sh has set Vault up.
+    image: hashicorp/vault:2.2.2
+    # Root reads the key file (mode 0600, owned by you) through the mount.
+    user: root
+    environment:
+      VAULT_ADDR: http://vault:8200
+    secrets:
+      - vault_unseal_key
+    command:
+      - sh
+      - -c
+      - |
+        key=/run/secrets/vault_unseal_key
+        last=
+        while :; do
+          state=$$(vault status -format=json 2>/dev/null)
+          case $$state in
+            *'"initialized": false'*) now="Vault is not set up yet (./setup.sh sets it up)." ;;
+            *'"sealed": true'*)
+              IFS= read -r k <"$$key" || k=
+              if printf '%s' "$$k" | vault write sys/unseal key=- >/dev/null 2>&1; then
+                now="Unsealed Vault."
+              else
+                now="Could not unseal Vault with the key in .vault-unseal-key."
+              fi
+              k=
+              ;;
+            *'"sealed": false'*) now= ;;
+            *) now="Vault does not answer yet." ;;
+          esac
+          [ "$$now" = "$$last" ] || [ -z "$$now" ] || echo "$$now"
+          last=$$now
+          sleep 5
+        done
+    depends_on:
+      vault:
+        condition: service_started
+    healthcheck:
+      # As Vault's: healthy once Vault is unsealed.
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  keycloak:
+    profiles: [keycloak]
+    # The all-in-one Keycloak + PostgreSQL image of keycloak/ (keycloak/README.md),
+    # with the realm import (no users). For a Keycloak on its own (a server
+    # behind a reverse proxy): keycloak/docker-compose.keycloak.yaml.
+    build: ./keycloak
+    environment:
+      KC_DB_NAME: ${KC_DB_NAME:-keycloak}
+      KC_DB_USERNAME: ${KC_DB_USERNAME:-keycloak}
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD:?KC_DB_PASSWORD is required in .env (also without the keycloak profile), see .env.example}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?KC_BOOTSTRAP_ADMIN_USERNAME is required in .env (also without the keycloak profile), see .env.example}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?KC_BOOTSTRAP_ADMIN_PASSWORD is required in .env (also without the keycloak profile), see .env.example}
+      # The URL the browser opens Keycloak at. Keycloak builds every URL and the
+      # tokens' issuer from it, also for the backend's calls on the Compose
+      # network (http://keycloak:8080), so both see the same issuer.
+      KC_HOSTNAME: ${KC_HOSTNAME:-http://localhost:${KC_HTTP_HOST_PORT:-8081}}
+      # Secret of the confidential sindit client, filled into the realm import
+      # on the first start; the backend uses the same value.
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?KEYCLOAK_CLIENT_SECRET is required in .env (also without the keycloak profile), see .env.example}
+      # A reverse proxy's address as seen in the container (keycloak/README.md,
+      # Reverse proxy). Empty: Keycloak ignores X-Forwarded-* headers.
+      KC_PROXY_TRUSTED_ADDRESSES: ${KC_PROXY_TRUSTED_ADDRESSES:-}
+    volumes:
+      - keycloak_postgres:/var/lib/postgresql/data
+    ports:
+      # Sign-in, account console and admin console.
+      - "${KC_HTTP_BIND:-127.0.0.1}:${KC_HTTP_HOST_PORT:-8081}:8080"
+      # Management interface (health, metrics): this host only.
+      - "127.0.0.1:${KC_MANAGEMENT_HOST_PORT:-9000}:9000"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/keycloak-ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    # Longer than the entrypoint's STOP_GRACE (20 s), so Docker does not kill
+    # PostgreSQL while it shuts down.
+    stop_grace_period: 30s
+    restart: unless-stopped
 
   sindit:
+    profiles: [backend]
     build:
       context: .
       dockerfile: ./Dockerfile
     env_file:
       - src/sindit/environment_and_configuration/docker_environment_backend.env  # Load environment variables from this file
     environment:
-      # Keycloak client secret, never committed: set it in the shell or in a
-      # `.env` file next to this file (git-ignored). Only used with USE_KEYCLOAK.
+      # Sign-in: Keycloak (true), or the accounts file ./data_sindit/user.json
+      # (false).
+      USE_KEYCLOAK: ${USE_KEYCLOAK:-true}
+      # The URL the backend reaches Keycloak at: the keycloak service on this
+      # network, or your own Keycloak (docs/install.md, "Run with Docker Compose").
+      KEYCLOAK_SERVER_URL: ${KEYCLOAK_SERVER_URL:-http://keycloak:8080}
+      # Keycloak client secret, never committed: from the git-ignored .env.
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
       # Browser origins allowed to call the API (CORS) and proxies whose
       # X-Forwarded-For/-Proto headers are used, comma-separated, from the shell
-      # or `.env` (see README). Empty: no origin (the bundled frontend calls the
+      # or `.env` (docs/configuration.md). Empty: no origin (the bundled frontend calls the
       # API from its server) and no proxy. Behind a reverse proxy, set
       # TRUSTED_PROXIES to its address as seen inside this container.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       # Destinations of connections, AI deployments and dataspaces besides
       # public addresses: comma-separated IP addresses, CIDR networks and host
-      # names, from the shell or `.env` (see README, "Outbound destinations").
+      # names, from the shell or `.env` (docs/configuration.md, "Outbound destinations").
       # Empty: public addresses only. For services on this Compose network, their
       # service names; for one on the Docker host, host.docker.internal. Never
-      # graphdb.
+      # graphdb, vault or keycloak.
       OUTBOUND_ALLOWED_NETWORKS: ${OUTBOUND_ALLOWED_NETWORKS:-}
+      # Users' secrets: HashiCorp Vault (the vault service, true) or the file
+      # vault in ./data_sindit (false: also when .env does not say, as in
+      # installations from before Vault was the default). The token is the
+      # backend's own, from the git-ignored .env (./setup.sh creates it); the
+      # backend renews it.
+      USE_HASHICORP_VAULT: ${USE_HASHICORP_VAULT:-false}
+      HASHICORP_URL: http://vault:8200
+      HASHICORP_TOKEN: ${HASHICORP_TOKEN:-}
     extra_hosts:
-      # Lets the backend reach a Keycloak published on the Docker host
-      # (KEYCLOAK_SERVER_URL in docker_environment_backend.env).
+      # Lets the backend reach a service published on the Docker host, such as
+      # your own Keycloak (KEYCLOAK_SERVER_URL=http://host.docker.internal:<port>).
       - "host.docker.internal:host-gateway"
     depends_on:
-      - graphdb
+      graphdb:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+        # Not started without the keycloak profile (accounts file, your own
+        # Keycloak). With it, an unhealthy Keycloak still keeps the backend
+        # unhealthy (its health check below), so the frontend does not start.
+        required: false
+      vault:
+        # Unsealed; not started without the vault profile (the file vault).
+        condition: service_healthy
+        required: false
     ports:
-      - "9017:9017"
+      # The API, for API use and a frontend run on this machine; the frontend
+      # service needs none.
+      - "127.0.0.1:${SINDIT_API_PORT:-9017}:9017"
     volumes:
       - ./data_sindit:/app/data  # Persist workspace and vault data to local folder
+    healthcheck:
+      # Ready when GraphDB answers (GET /health/ready, 204) and, with Keycloak,
+      # when the backend reaches its realm: the frontend starts only then, also
+      # when the keycloak service is not required (its profile is optional).
+      # The image has no curl.
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, urllib.request
+          urllib.request.urlopen("http://127.0.0.1:9017/health/ready", timeout=8)
+          if os.environ.get("USE_KEYCLOAK") in ("True", "true", "t", "TRUE"):
+              url = os.environ["KEYCLOAK_SERVER_URL"].rstrip("/")
+              realm = os.environ.get("KEYCLOAK_REALM", "sindit")
+              urllib.request.urlopen(f"{url}/realms/{realm}", timeout=5)
+      interval: 10s
+      # Both probes in turn: /health/ready waits up to 5 s for GraphDB.
+      timeout: 15s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
 
-#   postgres_keycloak:
-#     image: postgres:17
-#     environment:
-#       POSTGRES_DB: keycloak
-#       POSTGRES_USER: keycloak
-#       POSTGRES_PASSWORD: keycloak123
-#     volumes:
-#       - data_postgres:/var/lib/postgresql/data
-#     ports:
-#       - "5433:5432"
-#     healthcheck:  # ADD THIS
-#       test: ["CMD-SHELL", "pg_isready -U keycloak"]
-#       interval: 5s
-#       timeout: 5s
-#       retries: 5
-#   keycloak:
-#     build: ./keycloak
-#     depends_on:
-#       postgres_keycloak:
-#         condition: service_healthy  # ADD THIS - Wait for PostgreSQL to be healthy
-#     environment:
-#       KC_DB: postgres
-#       KC_DB_URL: jdbc:postgresql://postgres_keycloak:5432/keycloak
-#       KC_DB_USERNAME: keycloak
-#       KC_DB_PASSWORD: keycloak123
-#       KC_HOSTNAME: localhost
-#       KC_BOOTSTRAP_ADMIN_USERNAME: sindit
-#       KC_BOOTSTRAP_ADMIN_PASSWORD: sindit123
-#     ports:
-#       - "8443:8443"
-#       - "9000:9000"
-#       - "8080:8080"
+  frontend:
+    profiles: [frontend]
+    build:
+      context: ${SINDIT_FRONTEND_DIR:-../sindit-frontend}
+    # The frontend reads these when it starts ($env/dynamic). The browser calls
+    # only the frontend; its server calls the backend on this network.
+    environment:
+      PUBLIC_SINDIT_BACKEND_API: http://sindit:9017
+      PUBLIC_SINDIT_BACKEND_API_BASE_URI: http://
+      # The backend's URL as an EDC connector or a browser reaches it: the
+      # default of the dataspace form's "SINDIT API Base URL" and the About
+      # page's backend link. Empty: the frontend uses PUBLIC_SINDIT_BACKEND_API
+      # (http://sindit:9017, which only this network reaches).
+      PUBLIC_SINDIT_BACKEND_PUBLIC_URL: ${SINDIT_API_PUBLIC_URL:-}
+      # Shows the link to Keycloak's account console (password, profile).
+      PUBLIC_USE_KEYCLOAK: ${USE_KEYCLOAK:-true}
+      PUBLIC_KEYCLOAK_ACCOUNT_URL: ${KC_HOSTNAME:-http://localhost:${KC_HTTP_HOST_PORT:-8081}}/realms/sindit/account
+      PUBLIC_ENABLE_PROTOTYPES: "false"
+    depends_on:
+      sindit:
+        condition: service_healthy
+    ports:
+      # The one URL to open: http://localhost:5173 by default.
+      - "${SINDIT_FRONTEND_BIND:-127.0.0.1}:${SINDIT_FRONTEND_PORT:-5173}:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
 
-#   pgadmin:
-#     image: dpage/pgadmin4
-#     environment:
-#       PGADMIN_DEFAULT_EMAIL: admin@admin.com
-#       PGADMIN_DEFAULT_PASSWORD: admin123
-#     ports:
-#       - "5050:80"
-#     depends_on:
-#       - postgres_keycloak
-#     volumes:
-#       - pgadmin_data:/var/lib/pgadmin
+volumes:
+  # Keycloak's PostgreSQL (realm, users). GraphDB and the backend keep their data
+  # in folders (./GraphDB/home/data, ./data_sindit).
+  keycloak_postgres:
+  # Vault's storage (users' secrets, encrypted: useless without the unseal key).
+  vault_data:
 
-# volumes:
-#   data_postgres:
-#   pgadmin_data:
+secrets:
+  # The unseal key (first line) and root token (second line) ./setup.sh wrote
+  # when it set Vault up. Git-ignored and kept out of the image.
+  vault_unseal_key:
+    file: ./.vault-unseal-key

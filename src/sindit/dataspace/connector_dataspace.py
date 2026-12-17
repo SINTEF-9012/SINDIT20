@@ -415,7 +415,7 @@ class DataspaceConnector(Connector):
           way. Only old assets whose data address names this dataspace node
           and this workspace are touched; others (also those without a
           workspace) are left. Nothing is done twice, so every sync can run
-          it (see README, "Dataspace offers").
+          it (see docs/api.md, "Dataspace offers").
         - A listed node of a class not in ``PUBLISHABLE_CLASSES`` (or one
           the node model cannot load) is not published: its offers under
           both ids are withdrawn as an unlisted node's are, and it stays

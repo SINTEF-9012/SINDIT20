@@ -190,6 +190,6 @@ def redact_url(url) -> str:
 
 def account_ref(username: str) -> str:
     """A short reference to *username* for the log, which may be shared: the
-    first 12 hex digits of its SHA-256 (README: 'Usernames and workspace
+    first 12 hex digits of its SHA-256 (docs/api.md: 'Usernames and workspace
     graphs'). Logs name an account by it, never by its username."""
     return hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
