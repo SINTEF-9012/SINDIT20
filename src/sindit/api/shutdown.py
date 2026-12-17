@@ -28,7 +28,19 @@ STALLED_STREAM_GRACE = 2.0
 # What ``call_unless_shutting_down`` returns when the shutdown came first.
 SHUTTING_DOWN = object()
 
+# Reads of streams running at once (as the worker pool's default limit); a
+# slot is free again when its read returns, also one no stream waits for.
+STREAM_READ_LIMIT = 40
+
+# Scope key of the connection's peer address as the server saw it (before
+# proxy headers replace the client), set by ``KeepPeer``.
+PEER = "sindit.peer"
+
 _begun = threading.Event()
+_read_slots = threading.BoundedSemaphore(STREAM_READ_LIMIT)
+# Peer addresses of the connections whose stream was cut.
+_cut_peers: set[tuple] = set()
+_cut_lock = threading.Lock()
 
 
 def begin() -> None:
@@ -40,6 +52,8 @@ def reset() -> None:
     """Clear the mark (at the app's startup: a server started again in the same
     process, as in the tests, serves streams again)."""
     _begun.clear()
+    with _cut_lock:
+        _cut_peers.clear()
 
 
 def begun() -> bool:
@@ -66,11 +80,16 @@ async def wait_until_begun() -> None:
 
 async def call_unless_shutting_down(func, *args):
     """``func(*args)`` in a thread of its own; once the shutdown has begun,
-    stop waiting for it and return ``SHUTTING_DOWN``. The thread is a daemon
-    thread, so a read still waiting for GraphDB (up to ``GRAPHDB_TIMEOUT``)
-    keeps the process from exiting neither now nor after the shutdown: a worker
-    thread of the pool would (``run_in_threadpool``). Its exception is raised.
+    stop waiting for it (also for a free slot) and return ``SHUTTING_DOWN``.
+    The thread is a daemon thread, so a read still waiting for GraphDB (up to
+    ``GRAPHDB_TIMEOUT``) keeps the process from exiting neither now nor after
+    the shutdown: a worker thread of the pool would (``run_in_threadpool``).
+    At most ``STREAM_READ_LIMIT`` reads run at once. Its exception is raised.
     """
+    while not _read_slots.acquire(blocking=False):
+        if _begun.is_set():
+            return SHUTTING_DOWN
+        await asyncio.sleep(CHECK_INTERVAL)
     loop = asyncio.get_running_loop()
     future = loop.create_future()
 
@@ -86,12 +105,18 @@ async def call_unless_shutting_down(func, *args):
             value, error = func(*args), None
         except BaseException as e:  # noqa: BLE001 - raised by the caller
             value, error = None, e
+        finally:
+            _read_slots.release()
         try:
             loop.call_soon_threadsafe(settle, value, error)
         except RuntimeError:
             pass  # the loop has closed: nobody waits any more
 
-    threading.Thread(target=run, name="stream-read", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="stream-read", daemon=True).start()
+    except BaseException:
+        _read_slots.release()
+        raise
     try:
         while not future.done():
             if _begun.is_set():
@@ -108,8 +133,9 @@ class StreamUntilShutdown(StreamingResponse):
     the shutdown has begun if it has not ended by then: its generator ends at
     the shutdown, but a write to a client that stopped reading waits until the
     client reads. uvicorn then logs that the response was not completed and
-    closes the connection, which ``run_sindit.Server`` drops when its data are
-    not taken."""
+    closes the connection, which waits until its buffered data are sent: the
+    connection's peer is noted, and ``run_sindit.Server`` drops it
+    (``was_cut``)."""
 
     async def __call__(self, scope, receive, send) -> None:
         outcome = {}
@@ -127,9 +153,36 @@ class StreamUntilShutdown(StreamingResponse):
             async def cut_when_stalled():
                 await wait_until_begun()
                 await anyio.sleep(STALLED_STREAM_GRACE)
+                peer = scope.get(PEER)
+                if peer:
+                    with _cut_lock:
+                        _cut_peers.add(tuple(peer[:2]))
                 group.cancel_scope.cancel()
 
             group.start_soon(respond)
             group.start_soon(cut_when_stalled)
         if "error" in outcome:
             raise outcome["error"]
+
+
+def was_cut(peername) -> bool:
+    """Whether the stream of the connection with this peer address (as
+    ``transport.get_extra_info("peername")`` gives it) was cut."""
+    if not isinstance(peername, (tuple, list)) or len(peername) < 2:
+        return False
+    with _cut_lock:
+        return tuple(peername[:2]) in _cut_peers
+
+
+class KeepPeer:
+    """Keeps the connection's peer address in the scope (``PEER``) before
+    proxy headers replace ``client``, so a cut stream's connection can be told
+    apart from the others. The outermost middleware (``api/api.py``)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("client"):
+            scope[PEER] = tuple(scope["client"])
+        await self.app(scope, receive, send)

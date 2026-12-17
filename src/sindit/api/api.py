@@ -121,6 +121,11 @@ install_from_environment(app)
 # run_sindit.serve marks the shutdown when uvicorn begins it (B11.2).
 app.router.add_event_handler("startup", shutdown.reset)
 
+# The peer address of each request, before proxy headers replace it, for the
+# shutdown to drop the connections of stalled streams it cut (B11.2). Added
+# last, so it is the outermost middleware.
+app.add_middleware(shutdown.KeepPeer)
+
 # uvicorn's access log keeps the path, without the query string (B8.4); set
 # here too, so it holds however this app is served.
 install_access_log_filter()

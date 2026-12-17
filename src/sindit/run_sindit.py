@@ -97,11 +97,11 @@ class Server(uvicorn.Server):
     down (``api/shutdown.py``, B11.2): it waits for them to end before the
     app's shutdown handlers run, and a stream would otherwise never end.
 
-    It also drops the connections it closes whose client stopped reading: a
-    closed connection waits until its buffered data are sent, so a stream cut
-    for that reason (``StreamUntilShutdown``) would still hold the shutdown.
-    Only connections already closing are dropped, and only while their buffer
-    does not shrink; requests in progress are left to end."""
+    It also drops the connections of streams cut at the shutdown
+    (``StreamUntilShutdown``: their client stopped reading): uvicorn closes
+    them, and a closed connection waits until its buffered data are sent, so
+    it would still hold the shutdown. Other connections are left alone.
+    """
 
     # Seconds between two looks at the closing connections.
     STALL_CHECK_INTERVAL = 1.0
@@ -117,17 +117,18 @@ class Server(uvicorn.Server):
             dropping.cancel()
 
     async def _drop_stalled_connections(self) -> None:
-        buffered = {}
+        from sindit.api import shutdown
+
         while True:
             await asyncio.sleep(self.STALL_CHECK_INTERVAL)
             for connection in list(self.server_state.connections):
                 transport = getattr(connection, "transport", None)
-                if transport is None or not transport.is_closing():
-                    continue
-                size = transport.get_write_buffer_size()
-                if size and buffered.get(connection) == size:
+                if (
+                    transport is not None
+                    and transport.is_closing()
+                    and shutdown.was_cut(transport.get_extra_info("peername"))
+                ):
                     transport.abort()
-                buffered[connection] = size
 
 
 def run_server(server: "uvicorn.Server") -> None:

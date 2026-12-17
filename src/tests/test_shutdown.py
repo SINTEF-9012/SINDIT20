@@ -50,6 +50,7 @@ STAND_IN = textwrap.dedent(
 
     app.router.add_event_handler("startup", shutdown.reset)
     app.router.add_event_handler("shutdown", shutdown_handlers_ran)
+    app.add_middleware(shutdown.KeepPeer)  # as api/api.py
 
 
     def held_read():
@@ -238,16 +239,16 @@ def test_the_mark_is_cleared_when_the_app_starts_again():
 
 
 class _Transport:
-    def __init__(self, closing, sizes):
+    def __init__(self, closing, port):
         self.closing = closing
-        self.sizes = list(sizes)
+        self.peername = ("127.0.0.1", port)
         self.aborted = False
 
     def is_closing(self):
         return self.closing
 
-    def get_write_buffer_size(self):
-        return self.sizes.pop(0) if len(self.sizes) > 1 else self.sizes[0]
+    def get_extra_info(self, name):
+        return self.peername if name == "peername" else None
 
     def abort(self):
         self.aborted = True
@@ -258,20 +259,24 @@ class _Connection:
         self.transport = transport
 
 
-def test_the_server_drops_only_closing_connections_whose_data_are_not_taken(
-    monkeypatch,
-):
-    """A stalled client's data stay buffered; a slow client's buffer shrinks; a
-    request in progress is not closing. Only the first is dropped."""
-    stalled = _Transport(closing=True, sizes=[4096])
-    slow = _Transport(closing=True, sizes=range(100_000, 0, -64))
-    in_progress = _Transport(closing=False, sizes=[4096])
-    flushed = _Transport(closing=True, sizes=[0])
+def test_the_server_drops_only_the_connections_of_cut_streams(monkeypatch):
+    """A cut stream's connection waits for a client that reads nothing; a
+    download whose client pauses is closing too, and a request in progress is
+    not closing. Only the first is dropped."""
+    cut = _Transport(closing=True, port=40001)
+    paused_download = _Transport(closing=True, port=40002)
+    in_progress = _Transport(closing=False, port=40003)
+    cut_not_closed = _Transport(closing=False, port=40004)
     server = run_sindit.Server.__new__(run_sindit.Server)
     server.server_state = types.SimpleNamespace(
-        connections={_Connection(t) for t in (stalled, slow, in_progress, flushed)}
+        connections={
+            _Connection(t) for t in (cut, paused_download, in_progress, cut_not_closed)
+        }
     )
     monkeypatch.setattr(run_sindit.Server, "STALL_CHECK_INTERVAL", 0.01)
+    monkeypatch.setattr(
+        shutdown, "_cut_peers", {("127.0.0.1", 40001), ("127.0.0.1", 40004)}
+    )
 
     async def a_while():
         dropping = asyncio.ensure_future(server._drop_stalled_connections())
@@ -280,7 +285,59 @@ def test_the_server_drops_only_closing_connections_whose_data_are_not_taken(
 
     asyncio.run(a_while())
 
-    assert stalled.aborted
-    assert not slow.aborted
+    assert cut.aborted
+    assert not paused_download.aborted
     assert not in_progress.aborted
-    assert not flushed.aborted
+    assert not cut_not_closed.aborted
+
+
+def test_the_peer_middleware_is_the_outermost():
+    """It keeps the address before proxy headers replace the client."""
+    from sindit.api.api import app
+
+    assert app.user_middleware[0].cls.__name__ == "KeepPeer"
+
+
+def test_stream_reads_are_bounded_and_free_their_slot_when_they_return(
+    monkeypatch,
+):
+    """A read nobody waits for any more (shutdown, client gone) keeps its slot
+    until it returns; a read waiting for a slot gives up at the shutdown."""
+    monkeypatch.setattr(shutdown, "_read_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(shutdown, "CHECK_INTERVAL", 0.01)
+    answer = threading.Event()
+    started = []
+
+    def held():
+        started.append("held")
+        answer.wait(10)
+        return "late"
+
+    def quick():
+        started.append("quick")
+        return "value"
+
+    async def run():
+        first = asyncio.ensure_future(shutdown.call_unless_shutting_down(held))
+        await asyncio.sleep(0.05)
+        second = asyncio.ensure_future(shutdown.call_unless_shutting_down(quick))
+        await asyncio.sleep(0.1)
+        assert started == ["held"]  # the second waits for the slot
+        shutdown.begin()
+        assert await first is shutdown.SHUTTING_DOWN
+        assert await second is shutdown.SHUTTING_DOWN
+        assert started == ["held"]
+        shutdown.reset()
+        # The held read still has the slot.
+        third = asyncio.ensure_future(shutdown.call_unless_shutting_down(quick))
+        await asyncio.sleep(0.1)
+        assert not third.done()
+        answer.set()
+        return await asyncio.wait_for(third, 5)
+
+    try:
+        assert asyncio.run(run()) == "value"
+    finally:
+        answer.set()
+        shutdown.reset()
+    assert started == ["held", "quick"]
