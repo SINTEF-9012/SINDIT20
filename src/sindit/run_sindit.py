@@ -97,10 +97,12 @@ class Server(uvicorn.Server):
     down (``api/shutdown.py``, B11.2): it waits for them to end before the
     app's shutdown handlers run, and a stream would otherwise never end.
 
-    It also drops the connections of streams cut at the shutdown
-    (``StreamUntilShutdown``: their client stopped reading): uvicorn closes
-    them, and a closed connection waits until its buffered data are sent, so
-    it would still hold the shutdown. Other connections are left alone.
+    It also drops the connections of streams that ended during the shutdown
+    (``StreamUntilShutdown``, cut or finished) while their buffered data are
+    not taken (a client that stopped reading): uvicorn closes them, and a
+    closed connection waits until its data are sent, so it would still hold
+    the shutdown. Other connections, and those whose data are being taken,
+    are left alone.
     """
 
     # Seconds between two looks at the closing connections.
@@ -119,16 +121,23 @@ class Server(uvicorn.Server):
     async def _drop_stalled_connections(self) -> None:
         from sindit.api import shutdown
 
+        buffered = {}
         while True:
             await asyncio.sleep(self.STALL_CHECK_INTERVAL)
             for connection in list(self.server_state.connections):
                 transport = getattr(connection, "transport", None)
                 if (
-                    transport is not None
-                    and transport.is_closing()
-                    and shutdown.was_cut(transport.get_extra_info("peername"))
+                    transport is None
+                    or not transport.is_closing()
+                    or not shutdown.ended_at_shutdown(
+                        transport.get_extra_info("peername")
+                    )
                 ):
+                    continue
+                size = transport.get_write_buffer_size()
+                if size and buffered.get(connection) == size:
                     transport.abort()
+                buffered[connection] = size
 
 
 def run_server(server: "uvicorn.Server") -> None:

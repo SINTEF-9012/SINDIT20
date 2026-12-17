@@ -9,8 +9,9 @@ logged ``CancelledError`` tracebacks. ``run_sindit.serve`` marks the shutdown
 when uvicorn begins it (``begin``). A stream then ends its response, also while
 it waits for a GraphDB read (``call_unless_shutting_down``), and one that still
 runs ``STALLED_STREAM_GRACE`` seconds later (its client stopped reading, so a
-write waits) is cut (``StreamUntilShutdown``); the server then stops as without
-one.
+write waits) is cut (``StreamUntilShutdown``); the server drops the
+connections of streams that ended during the shutdown and whose data are not
+taken, and then stops as without one.
 """
 
 import asyncio
@@ -38,9 +39,9 @@ PEER = "sindit.peer"
 
 _begun = threading.Event()
 _read_slots = threading.BoundedSemaphore(STREAM_READ_LIMIT)
-# Peer addresses of the connections whose stream was cut.
-_cut_peers: set[tuple] = set()
-_cut_lock = threading.Lock()
+# Peer addresses of the connections whose stream ended during the shutdown.
+_ended_peers: set[tuple] = set()
+_ended_lock = threading.Lock()
 
 
 def begin() -> None:
@@ -52,8 +53,8 @@ def reset() -> None:
     """Clear the mark (at the app's startup: a server started again in the same
     process, as in the tests, serves streams again)."""
     _begun.clear()
-    with _cut_lock:
-        _cut_peers.clear()
+    with _ended_lock:
+        _ended_peers.clear()
 
 
 def begun() -> bool:
@@ -132,52 +133,58 @@ class StreamUntilShutdown(StreamingResponse):
     """A streaming response that is cut ``STALLED_STREAM_GRACE`` seconds after
     the shutdown has begun if it has not ended by then: its generator ends at
     the shutdown, but a write to a client that stopped reading waits until the
-    client reads. uvicorn then logs that the response was not completed and
-    closes the connection, which waits until its buffered data are sent: the
-    connection's peer is noted, and ``run_sindit.Server`` drops it
-    (``was_cut``)."""
+    client reads (uvicorn then logs that the response was not completed).
+
+    uvicorn closes the connection of a response that ended during the shutdown,
+    cut or finished, and a closed connection waits until its buffered data are
+    sent, which such a client never takes: the connection's peer is noted, and
+    ``run_sindit.Server`` drops it (``ended_at_shutdown``)."""
 
     async def __call__(self, scope, receive, send) -> None:
         outcome = {}
-        async with anyio.create_task_group() as group:
+        try:
+            async with anyio.create_task_group() as group:
 
-            async def respond():
-                try:
-                    await super(StreamUntilShutdown, self).__call__(
-                        scope, receive, send
-                    )
-                except Exception as e:  # noqa: BLE001 - raised below
-                    outcome["error"] = e
-                group.cancel_scope.cancel()
+                async def respond():
+                    try:
+                        await super(StreamUntilShutdown, self).__call__(
+                            scope, receive, send
+                        )
+                    except Exception as e:  # noqa: BLE001 - raised below
+                        outcome["error"] = e
+                    group.cancel_scope.cancel()
 
-            async def cut_when_stalled():
-                await wait_until_begun()
-                await anyio.sleep(STALLED_STREAM_GRACE)
-                peer = scope.get(PEER)
-                if peer:
-                    with _cut_lock:
-                        _cut_peers.add(tuple(peer[:2]))
-                group.cancel_scope.cancel()
+                async def cut_when_stalled():
+                    await wait_until_begun()
+                    await anyio.sleep(STALLED_STREAM_GRACE)
+                    group.cancel_scope.cancel()
 
-            group.start_soon(respond)
-            group.start_soon(cut_when_stalled)
+                group.start_soon(respond)
+                group.start_soon(cut_when_stalled)
+        finally:
+            peer = scope.get(PEER)
+            if _begun.is_set() and peer:
+                with _ended_lock:
+                    _ended_peers.add(tuple(peer[:2]))
         if "error" in outcome:
             raise outcome["error"]
 
 
-def was_cut(peername) -> bool:
-    """Whether the stream of the connection with this peer address (as
-    ``transport.get_extra_info("peername")`` gives it) was cut."""
+def ended_at_shutdown(peername) -> bool:
+    """Whether a stream of the connection with this peer address (as
+    ``transport.get_extra_info("peername")`` gives it) ended, cut or finished,
+    after the shutdown had begun."""
     if not isinstance(peername, (tuple, list)) or len(peername) < 2:
         return False
-    with _cut_lock:
-        return tuple(peername[:2]) in _cut_peers
+    with _ended_lock:
+        return tuple(peername[:2]) in _ended_peers
 
 
 class KeepPeer:
     """Keeps the connection's peer address in the scope (``PEER``) before
-    proxy headers replace ``client``, so a cut stream's connection can be told
-    apart from the others. The outermost middleware (``api/api.py``)."""
+    proxy headers replace ``client``, so the connection of a stream that ended
+    during the shutdown can be told apart from the others. The outermost
+    middleware (``api/api.py``)."""
 
     def __init__(self, app):
         self.app = app

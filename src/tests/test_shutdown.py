@@ -239,9 +239,11 @@ def test_the_mark_is_cleared_when_the_app_starts_again():
 
 
 class _Transport:
-    def __init__(self, closing, port):
+    def __init__(self, closing, port, sizes=(4096,)):
         self.closing = closing
         self.peername = ("127.0.0.1", port)
+        self.sizes = iter(sizes)
+        self.size = 0
         self.aborted = False
 
     def is_closing(self):
@@ -249,6 +251,10 @@ class _Transport:
 
     def get_extra_info(self, name):
         return self.peername if name == "peername" else None
+
+    def get_write_buffer_size(self):
+        self.size = next(self.sizes, self.size)
+        return self.size
 
     def abort(self):
         self.aborted = True
@@ -259,23 +265,28 @@ class _Connection:
         self.transport = transport
 
 
-def test_the_server_drops_only_the_connections_of_cut_streams(monkeypatch):
-    """A cut stream's connection waits for a client that reads nothing; a
-    download whose client pauses is closing too, and a request in progress is
-    not closing. Only the first is dropped."""
+def test_the_server_drops_only_stalled_connections_of_streams_ended_at_shutdown(
+    monkeypatch,
+):
+    """A stream cut, or finished, at the shutdown whose client reads nothing
+    keeps its connection closing for ever. A download whose client pauses is
+    closing too, a request in progress is not closing, and a stream whose
+    client still takes its data is left to end."""
     cut = _Transport(closing=True, port=40001)
-    paused_download = _Transport(closing=True, port=40002)
-    in_progress = _Transport(closing=False, port=40003)
-    cut_not_closed = _Transport(closing=False, port=40004)
+    finished = _Transport(closing=True, port=40002)
+    paused_download = _Transport(closing=True, port=40003)
+    in_progress = _Transport(closing=False, port=40004)
+    taken = _Transport(closing=True, port=40005, sizes=range(100_000, 0, -64))
     server = run_sindit.Server.__new__(run_sindit.Server)
+    transports = (cut, finished, paused_download, in_progress, taken)
     server.server_state = types.SimpleNamespace(
-        connections={
-            _Connection(t) for t in (cut, paused_download, in_progress, cut_not_closed)
-        }
+        connections={_Connection(t) for t in transports}
     )
     monkeypatch.setattr(run_sindit.Server, "STALL_CHECK_INTERVAL", 0.01)
     monkeypatch.setattr(
-        shutdown, "_cut_peers", {("127.0.0.1", 40001), ("127.0.0.1", 40004)}
+        shutdown,
+        "_ended_peers",
+        {("127.0.0.1", port) for port in (40001, 40002, 40004, 40005)},
     )
 
     async def a_while():
@@ -286,9 +297,43 @@ def test_the_server_drops_only_the_connections_of_cut_streams(monkeypatch):
     asyncio.run(a_while())
 
     assert cut.aborted
+    assert finished.aborted
     assert not paused_download.aborted
     assert not in_progress.aborted
-    assert not cut_not_closed.aborted
+    assert not taken.aborted
+
+
+@pytest.mark.parametrize("during_shutdown", [True, False])
+def test_a_stream_that_ends_at_shutdown_notes_its_peer(during_shutdown):
+    """Also one that finished (its last write fitted in the buffer): its
+    connection closes and may wait for a client that reads nothing."""
+    peer = ("127.0.0.1", 40100)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/stream",
+        "headers": [],
+        shutdown.PEER: peer,
+    }
+
+    async def chunks():
+        yield "chunk\n"
+
+    async def receive():
+        await asyncio.sleep(60)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    if during_shutdown:
+        shutdown.begin()
+    try:
+        asyncio.run(shutdown.StreamUntilShutdown(chunks())(scope, receive, send))
+        noted = shutdown.ended_at_shutdown(peer + (0, 0))
+    finally:
+        shutdown.reset()
+    assert noted is during_shutdown
 
 
 def test_the_peer_middleware_is_the_outermost():
