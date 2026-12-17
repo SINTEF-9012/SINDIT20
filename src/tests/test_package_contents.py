@@ -269,6 +269,16 @@ def test_a_data_folder_others_can_write_to_is_refused(tmp_path, mode):
         cli.configure(str(data), {})
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owners")
+def test_a_data_folder_of_another_user_is_refused(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: data.stat().st_uid + 1)
+
+    with pytest.raises(cli.UnsafeDataFolder):
+        cli.configure(str(data), {})
+
+
 def test_an_existing_private_data_folder_is_used(tmp_path):
     data = tmp_path / "data"
     data.mkdir()

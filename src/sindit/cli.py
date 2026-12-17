@@ -49,14 +49,14 @@ class NoDataFolder(ValueError):
 
 
 class UnsafeDataFolder(ValueError):
-    """Other users can write to the data folder, so they could replace the
-    accounts or vault files in it, whatever the files' own modes."""
+    """Another user owns the data folder or can write to it, so they could
+    replace the accounts or vault files in it, whatever the files' own modes."""
 
 
 def configure(data_dir: str | None, environ=os.environ) -> None:
     """Fill in the defaults and the data files' paths in *environ*. Creates the
-    data folder (mode 0700) if it does not exist, and refuses one that other
-    users can write to."""
+    data folder (mode 0700) if it does not exist, and refuses one that another
+    user owns or can write to."""
     for key, value in DEFAULTS.items():
         environ.setdefault(key, value)
     unplaced = [key for key in DATA_FILES if not os.path.isabs(environ.get(key) or "")]
@@ -70,11 +70,14 @@ def configure(data_dir: str | None, environ=os.environ) -> None:
         )
     data_dir = os.path.abspath(os.path.expanduser(data_dir))
     os.makedirs(data_dir, mode=0o700, exist_ok=True)
-    if os.name == "posix" and os.stat(data_dir).st_mode & 0o022:
-        raise UnsafeDataFolder(
-            "Other users can write to the data folder. Make it yours alone "
-            "(chmod 700 <folder>) and start again."
-        )
+    if os.name == "posix":
+        folder = os.stat(data_dir)
+        if folder.st_uid != os.geteuid() or folder.st_mode & 0o022:
+            raise UnsafeDataFolder(
+                "The data folder must be yours, and other users must not be "
+                "able to write to it (chown it to you, chmod 700) before the "
+                "backend starts."
+            )
     for key in unplaced:
         environ[key] = os.path.join(data_dir, environ.get(key) or DATA_FILES[key])
 

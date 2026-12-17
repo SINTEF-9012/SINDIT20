@@ -236,7 +236,7 @@ The backend from PyPI, without a checkout: the package `sindit` (2.4.1 or later)
    python3 -m venv ~/sindit-venv
    ~/sindit-venv/bin/pip install 'sindit>=2.4.1'
    ```
-3. Create the data folder, here `~/sindit-data`, and your account in it. The backend keeps its files there: the accounts (`user.json`), the workspaces (`workspace.json`, with the refresh tokens beside it) and the file vault (`vault.properties` with the token signing key unless you set `SECRET_KEY`, and a file per user beside it with that user's secrets). The folder must be writable by you alone (`sindit` refuses one that other users can write to); keep it private and back it up. The commands (bash) ask for the username and the password (not shown), and pass them on standard input, never on a command line:
+3. Create the data folder, here `~/sindit-data`, and your account in it. The backend keeps its files there: the accounts (`user.json`), the workspaces (`workspace.json`, with the refresh tokens beside it) and the file vault (`vault.properties` with the token signing key unless you set `SECRET_KEY`, and a file per user beside it with that user's secrets). The folder must be yours and writable by you alone (`sindit` refuses one that another user owns or can write to); keep it private and back it up. The commands (bash) ask for the username and the password (not shown), and pass them on standard input, never on a command line:
    ```bash
    mkdir -p -m 700 ~/sindit-data
    IFS= read -rp 'Username: ' SINDIT_USER && IFS= read -rsp 'Password: ' SINDIT_PASSWORD && echo &&
@@ -263,7 +263,7 @@ The backend from PyPI, without a checkout: the package `sindit` (2.4.1 or later)
 
    With Keycloak (a realm and a user as in [L2](#l2-everything-local-with-your-own-keycloak) step 2), set `USE_KEYCLOAK=True`, `KEYCLOAK_SERVER_URL` (its URL) and the `sindit` client's secret, read without showing it so that it stays out of your shell history (`KEYCLOAK_REALM` and `KEYCLOAK_CLIENT_ID` if yours are not `sindit`):
    ```bash
-   IFS= read -rsp 'Client secret: ' KEYCLOAK_CLIENT_SECRET && echo && export KEYCLOAK_CLIENT_SECRET
+   IFS= read -rsp 'Client secret: ' KEYCLOAK_CLIENT_SECRET && echo && export KEYCLOAK_CLIENT_SECRET &&
    USE_KEYCLOAK=True KEYCLOAK_SERVER_URL=http://localhost:8081 \
        ~/sindit-venv/bin/sindit --data-dir ~/sindit-data
    ```
