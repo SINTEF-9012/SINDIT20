@@ -35,6 +35,9 @@ DEFAULTS = {
     "GRPAPHDB_REPOSITORY": "SINDIT",
     "GRAPHDB_USERNAME": "",
     "GRAPHDB_PASSWORD": "",
+    # Used only with USE_KEYCLOAK (the realm and client of keycloak/).
+    "KEYCLOAK_REALM": "sindit",
+    "KEYCLOAK_CLIENT_ID": "sindit",
     "LOG_LEVEL": "INFO",
 }
 
@@ -45,9 +48,15 @@ class NoDataFolder(ValueError):
     """A file of the backend has no absolute path and no data folder is named."""
 
 
+class UnsafeDataFolder(ValueError):
+    """Other users can write to the data folder, so they could replace the
+    accounts or vault files in it, whatever the files' own modes."""
+
+
 def configure(data_dir: str | None, environ=os.environ) -> None:
     """Fill in the defaults and the data files' paths in *environ*. Creates the
-    data folder (mode 0700) if it does not exist."""
+    data folder (mode 0700) if it does not exist, and refuses one that other
+    users can write to."""
     for key, value in DEFAULTS.items():
         environ.setdefault(key, value)
     unplaced = [key for key in DATA_FILES if not os.path.isabs(environ.get(key) or "")]
@@ -61,6 +70,11 @@ def configure(data_dir: str | None, environ=os.environ) -> None:
         )
     data_dir = os.path.abspath(os.path.expanduser(data_dir))
     os.makedirs(data_dir, mode=0o700, exist_ok=True)
+    if os.name == "posix" and os.stat(data_dir).st_mode & 0o022:
+        raise UnsafeDataFolder(
+            "Other users can write to the data folder. Make it yours alone "
+            "(chmod 700 <folder>) and start again."
+        )
     for key in unplaced:
         environ[key] = os.path.join(data_dir, environ.get(key) or DATA_FILES[key])
 
@@ -92,11 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         configure(args.data_dir)
-    except (NoDataFolder, OSError) as e:
+    except (NoDataFolder, UnsafeDataFolder, OSError) as e:
         message = (
-            str(e)
-            if isinstance(e, NoDataFolder)
-            else f"The data folder cannot be created ({type(e).__name__})."
+            f"The data folder cannot be created ({type(e).__name__})."
+            if isinstance(e, OSError)
+            else str(e)
         )
         print(f"sindit: {message}", file=sys.stderr)
         return USAGE_ERROR

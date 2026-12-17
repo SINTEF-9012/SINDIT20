@@ -39,7 +39,7 @@ The quick start is D1. Every option has numbered steps in [docs/install.md](docs
 | [D6 Frontend only, in Docker](docs/install.md#d6-frontend-only-in-docker) | the frontend in Docker, from its own checkout | the backend's | a frontend against a backend its container reaches (a server, L1 or L2 on this machine; not D4 on this machine, whose API port is on the loopback) |
 | [L1 Everything local, without Keycloak](docs/install.md#l1-everything-local-without-keycloak) | GraphDB from its distribution, backend (uv) and frontend (npm), no Docker | accounts file | no Docker available |
 | [L2 Everything local, with your own Keycloak](docs/install.md#l2-everything-local-with-your-own-keycloak) | as L1; Keycloak elsewhere | your Keycloak | no Docker, with Keycloak |
-| [Python package (PyPI)](docs/install.md#the-python-package-pypi): `pip install sindit`, then `sindit` | the backend from PyPI in a virtual environment; GraphDB from its distribution or Docker; frontend (npm) from its checkout | accounts file or your Keycloak | the backend without a checkout of this repository |
+| [Python package (PyPI)](docs/install.md#the-python-package-pypi): `pip install 'sindit>=2.4.1'`, then `sindit` | the backend from PyPI in a virtual environment; GraphDB from its distribution or Docker; frontend (npm) from its checkout | accounts file or your Keycloak | the backend without a checkout of this repository |
 
 ## Development
 Install the dependency versions pinned in `uv.lock`, with the test tools (the Docker image and CI install the same, with `uv sync --locked`, and fail when `uv.lock` does not match `pyproject.toml`), and run the tests that need no services:

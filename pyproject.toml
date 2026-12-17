@@ -69,34 +69,26 @@ Changelog = "https://github.com/SINTEF-9012/SINDIT20/blob/main/CHANGELOG.md"
 [project.scripts]
 sindit = "sindit.cli:main"
 
-# What the package ships (B11.1; src/tests/test_package_contents.py checks it).
-# Hatchling reads only the top-level .gitignore, not src/sindit/.gitignore, so
-# the local data of a run from the checkout (accounts, workspaces, refresh
-# tokens, vault files in environment_and_configuration) is left out here: of
-# that folder only the configuration and the templates, and never the logos of
-# src/sindit/docs (the README links them from the repository).
+# What the package ships (B11.1; src/tests/test_package_contents.py checks it):
+# an allow-list, so that no local data of a run from the checkout (accounts,
+# workspaces, refresh tokens, vault files, wherever its settings put them in
+# src/sindit) is packaged; hatchling reads only the top-level .gitignore. The
+# code, the query templates and, of environment_and_configuration, the
+# configuration and the templates. No tests, no logos (src/sindit/docs). The
+# sdist adds pyproject.toml, the readme and the license file.
 [tool.hatch.build]
-exclude = [
-    "/src/sindit/.gitignore",
-    "/src/sindit/docs",
-    "/src/sindit/environment_and_configuration/*",
-    "!/src/sindit/environment_and_configuration/config.cfg",
-    "!/src/sindit/environment_and_configuration/dev_environment_backend.env",
-    "!/src/sindit/environment_and_configuration/docker_environment_backend.env",
-    "!/src/sindit/environment_and_configuration/user.example.json",
+include = [
+    "/src/sindit/**/*.py",
+    "/src/sindit/knowledge_graph/queries/*.sparql",
+    "/src/sindit/connectors/README.md",
+    "/src/sindit/environment_and_configuration/config.cfg",
+    "/src/sindit/environment_and_configuration/dev_environment_backend.env",
+    "/src/sindit/environment_and_configuration/docker_environment_backend.env",
+    "/src/sindit/environment_and_configuration/user.example.json",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/sindit"]
-
-[tool.hatch.build.targets.sdist]
-include = [
-    "/src/sindit",
-    "/README.pypi.md",
-    "/LICENSE",
-    "/pyproject.toml",
-]
-
+sources = ["src"]
 
 [project.optional-dependencies]
 test = [

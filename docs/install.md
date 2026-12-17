@@ -236,11 +236,10 @@ The backend from PyPI, without a checkout: the package `sindit` (2.4.1 or later)
    python3 -m venv ~/sindit-venv
    ~/sindit-venv/bin/pip install 'sindit>=2.4.1'
    ```
-3. Create the data folder, here `~/sindit-data`, and your account in it. The backend keeps its files there: the accounts (`user.json`), the workspaces (`workspace.json`, with the refresh tokens beside it) and the file vault (`vault.properties` with the token signing key unless you set `SECRET_KEY`, and a file per user beside it with that user's secrets). Keep it private and back it up. The commands ask for the username and the password (not shown), and pass them on standard input, never on a command line:
+3. Create the data folder, here `~/sindit-data`, and your account in it. The backend keeps its files there: the accounts (`user.json`), the workspaces (`workspace.json`, with the refresh tokens beside it) and the file vault (`vault.properties` with the token signing key unless you set `SECRET_KEY`, and a file per user beside it with that user's secrets). The folder must be writable by you alone (`sindit` refuses one that other users can write to); keep it private and back it up. The commands (bash) ask for the username and the password (not shown), and pass them on standard input, never on a command line:
    ```bash
    mkdir -p -m 700 ~/sindit-data
-   printf 'Username: '; read -r SINDIT_USER
-   printf 'Password: '; stty -echo; read -r SINDIT_PASSWORD; stty echo; echo
+   IFS= read -rp 'Username: ' SINDIT_USER && IFS= read -rsp 'Password: ' SINDIT_PASSWORD && echo &&
    printf '%s\n%s\n' "$SINDIT_USER" "$SINDIT_PASSWORD" | USER_PATH="$HOME/sindit-data/user.json" \
        ~/sindit-venv/bin/python -m sindit.authentication.first_account add
    unset SINDIT_PASSWORD
@@ -259,10 +258,17 @@ The backend from PyPI, without a checkout: the package `sindit` (2.4.1 or later)
    | `GRAPHDB_USERNAME`, `GRAPHDB_PASSWORD` | empty (GraphDB with security off, as in step 1) |
    | `USER_PATH`, `WORKSPACE_PATH`, `FSVAULT_PATH` | `user.json`, `workspace.json` and `vault.properties` in the data folder; relative paths are taken from it |
    | `USE_KEYCLOAK`, `USE_HASHICORP_VAULT` | off: the accounts file and the file vault |
+   | `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID` | `sindit`, `sindit` (with `USE_KEYCLOAK` only) |
    | `LOG_LEVEL` | `INFO` |
 
-   With Keycloak, set its variables as in [L2](#l2-everything-local-with-your-own-keycloak) step 3 and run `sindit` instead of `uv run …`; HashiCorp Vault: [Secrets](#secrets-hashicorp-vault-or-the-file-vault); the other settings: [Configuration](configuration.md).
-5. A frontend: run it from its checkout as in [L1](#l1-everything-local-without-keycloak) step 5 (`PUBLIC_SINDIT_BACKEND_API=http://localhost:9017`, and `PUBLIC_USE_KEYCLOAK=false` with the accounts file), open `http://localhost:5173` and sign in. The frontend in Docker ([D6](#d6-frontend-only-in-docker)) reaches the backend only if it listens on every address: start it with `FAST_API_HOST=0.0.0.0`.
+   With Keycloak (a realm and a user as in [L2](#l2-everything-local-with-your-own-keycloak) step 2), set `USE_KEYCLOAK=True`, `KEYCLOAK_SERVER_URL` (its URL) and the `sindit` client's secret, read without showing it so that it stays out of your shell history (`KEYCLOAK_REALM` and `KEYCLOAK_CLIENT_ID` if yours are not `sindit`):
+   ```bash
+   IFS= read -rsp 'Client secret: ' KEYCLOAK_CLIENT_SECRET && echo && export KEYCLOAK_CLIENT_SECRET
+   USE_KEYCLOAK=True KEYCLOAK_SERVER_URL=http://localhost:8081 \
+       ~/sindit-venv/bin/sindit --data-dir ~/sindit-data
+   ```
+   HashiCorp Vault: [Secrets](#secrets-hashicorp-vault-or-the-file-vault); the other settings: [Configuration](configuration.md).
+5. A frontend: run it from its checkout as in [L1](#l1-everything-local-without-keycloak) step 5 (`PUBLIC_SINDIT_BACKEND_API=http://localhost:9017`, and `PUBLIC_USE_KEYCLOAK=false` with the accounts file; with Keycloak, the settings of [L2](#l2-everything-local-with-your-own-keycloak) step 4), open `http://localhost:5173` and sign in. The frontend in Docker ([D6](#d6-frontend-only-in-docker)) reaches the backend only if it listens on every address: start it with `FAST_API_HOST=0.0.0.0`.
 
 To update, `~/sindit-venv/bin/pip install --upgrade 'sindit>=2.4.1'`, read the [changelog](../CHANGELOG.md)'s upgrading notes, and start it again; the data folder and GraphDB's data are kept. Maintainers publish the package from a clean checkout of a release tag (`uv build`, then `uv publish`); `src/tests/test_package_contents.py` checks what it holds.
 

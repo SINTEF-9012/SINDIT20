@@ -32,8 +32,9 @@ REPO = Path(__file__).resolve().parents[2]
 PACKAGE = REPO / "src" / "sindit"
 CONFIG = "environment_and_configuration"
 
-# Files of a local run, never shipped (names as a run from the checkout or
-# setup.sh writes them).
+# Files of a local run, never shipped: the names a run from the checkout
+# writes, also where other settings put them (relative paths are taken from
+# src/sindit: FSVAULT_PATH=local-vault.properties, a user's vault beside it).
 LOCAL_DATA = [
     f"{CONFIG}/user.json",
     f"{CONFIG}/workspace.json",
@@ -42,6 +43,13 @@ LOCAL_DATA = [
     f"{CONFIG}/vault_localtest.properties",
     f"{CONFIG}/alice/vault.properties",
     f"{CONFIG}/.env",
+    "local-vault.properties",
+    "local-vault_alice.properties",
+    "user.json",
+    "data/workspace.json",
+    "data/refresh_tokens.json",
+    "knowledge_graph/queries/notes.txt",
+    ".env",
 ]
 
 SHIPPED_CONFIG = [
@@ -250,6 +258,28 @@ def test_without_a_data_folder_every_file_needs_an_absolute_path(tmp_path):
     assert environ["WORKSPACE_PATH"] == "/a/workspace.json"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777])
+def test_a_data_folder_others_can_write_to_is_refused(tmp_path, mode):
+    data = tmp_path / "data"
+    data.mkdir()
+    data.chmod(mode)
+
+    with pytest.raises(cli.UnsafeDataFolder):
+        cli.configure(str(data), {})
+
+
+def test_an_existing_private_data_folder_is_used(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    data.chmod(0o750)
+    environ = {}
+
+    cli.configure(str(data), environ)
+
+    assert environ["USER_PATH"] == str(data / "user.json")
+
+
 def test_the_defaults_leave_set_variables_alone(tmp_path):
     environ = {"FAST_API_HOST": "0.0.0.0", "GRAPHDB_HOST": "graphdb.example"}
     cli.configure(str(tmp_path), environ)
@@ -259,6 +289,8 @@ def test_the_defaults_leave_set_variables_alone(tmp_path):
     assert environ["FAST_API_PORT"] == "9017"
     assert environ["GRPAPHDB_REPOSITORY"] == "SINDIT"
     assert environ["LOG_LEVEL"] == "INFO"
+    # Keycloak needs only USE_KEYCLOAK, its URL and the client secret.
+    assert environ["KEYCLOAK_REALM"] == environ["KEYCLOAK_CLIENT_ID"] == "sindit"
 
 
 def test_the_command_refuses_to_start_without_a_data_folder(monkeypatch, capsys):
