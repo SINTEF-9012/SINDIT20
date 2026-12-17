@@ -8,6 +8,9 @@ settings from environment variables only.
 """
 
 import os
+import sys
+
+import uvicorn
 
 from sindit.util.environment_and_configuration import (
     get_environment_variable,
@@ -15,6 +18,9 @@ from sindit.util.environment_and_configuration import (
     get_environment_variable_int,
 )
 from sindit.util.log import logger
+
+# uvicorn's exit status when the server does not start.
+STARTUP_FAILURE = 3
 
 
 def set_log_level() -> None:
@@ -55,8 +61,6 @@ def serve() -> None:
 
     wait_for_vault_at_startup()
 
-    import uvicorn
-
     # Importing them adds their routes to the app.
     from sindit.api import ai_deployment_endpoints  # noqa: F401
     from sindit.api import ai_inference_endpoints  # noqa: F401
@@ -74,7 +78,7 @@ def serve() -> None:
 
     # Run fast API
     logger.info("Running FastAPI...")
-    uvicorn.run(
+    config = uvicorn.Config(
         "sindit.api.api:app",
         host=get_environment_variable("FAST_API_HOST"),
         port=get_environment_variable_int("FAST_API_PORT"),
@@ -84,6 +88,30 @@ def serve() -> None:
         # uvicorn's own (FORWARDED_ALLOW_IPS, default 127.0.0.1) stays off.
         proxy_headers=False,
     )
+    run_server(Server(config))
+
+
+class Server(uvicorn.Server):
+    """uvicorn's server, which tells the open responses when it begins to shut
+    down (``api/shutdown.py``, B11.2): it waits for them to end before the
+    app's shutdown handlers run, and a stream would otherwise never end."""
+
+    async def shutdown(self, sockets=None) -> None:
+        from sindit.api import shutdown
+
+        shutdown.begin()
+        await super().shutdown(sockets=sockets)
+
+
+def run_server(server: "uvicorn.Server") -> None:
+    """Serve until stopped, as ``uvicorn.run`` does for one worker: Ctrl+C
+    ends it quietly; exit status 3 if the server did not start."""
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        sys.exit(STARTUP_FAILURE)
 
 
 if __name__ == "__main__":

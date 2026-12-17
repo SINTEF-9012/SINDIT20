@@ -1250,6 +1250,38 @@ def test_the_stream_generator_keeps_its_workspace(seeded):
     assert json.loads(asyncio.run(first()))["propertyDescription"] == "alice's"
 
 
+def test_the_stream_generator_ends_when_the_server_shuts_down(seeded):
+    """uvicorn waits for every response to end before the app's shutdown
+    handlers run: once the shutdown has begun, the stream ends, also while it
+    waits for its next read (B11.2; test_shutdown.py stops a server)."""
+    api = seeded
+    alice = _in_graph(api, "alice")
+    alice.save_node(
+        StreamingProperty(
+            **_streaming_property("alice's"),
+            propertyValue="21.5",
+            propertyValueTimestamp="2026-12-07T10:00:00",
+        )
+    )
+    shutdown = api.kg_endpoints.shutdown
+
+    async def read_all():
+        chunks = api.kg_endpoints.get_streaming_property(
+            kg=alice, node_uri=PROPERTY, refresh_rate=600
+        )
+        first = await chunks.__anext__()
+        shutdown.begin()
+        return first, [chunk async for chunk in chunks]
+
+    try:
+        first, rest = asyncio.run(asyncio.wait_for(read_all(), MEET_TIMEOUT))
+    finally:
+        shutdown.reset()
+
+    assert json.loads(first)["propertyDescription"] == "alice's"
+    assert rest == []
+
+
 # AI nodes in search and stream (BE-22, BE-61)
 
 NODE_ROUTES = ("/kg/node", "/kg/nodes", "/kg/nodes_by_type", "/kg/advanced_search_node")

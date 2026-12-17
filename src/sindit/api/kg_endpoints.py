@@ -1,4 +1,3 @@
-import asyncio
 from typing import Union, List
 from fastapi import HTTPException, Depends, Query
 from fastapi.responses import StreamingResponse
@@ -12,6 +11,7 @@ from sindit.api.authentication_endpoints import (
 from sindit.api.create_only import Overwrite, node_exists_error
 from sindit.api.errors import api_error
 from sindit.api.paging import Depth, Limit
+from sindit.api import shutdown
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
@@ -839,13 +839,15 @@ async def get_streaming_property(
     refresh_rate: int = 5,
 ):
     """Yield ``node_uri`` from ``kg`` (the requesting workspace's graph, BE-01)
-    each time its value timestamp changes."""
+    each time its value timestamp changes, until the client leaves or the
+    server shuts down (``api/shutdown.py``: the server waits for the response
+    to end before it stops, B11.2)."""
     if refresh_rate < 1:
         refresh_rate = 1
 
     pre_timestamp = None
 
-    while True:
+    while not shutdown.begun():
         # A GraphDB query blocks: run it in the thread pool, not on the
         # event loop that serves every other request (BE-24).
         node = await run_in_threadpool(kg.load_node_by_uri, node_uri)
@@ -856,7 +858,8 @@ async def get_streaming_property(
             yield node.model_dump_json(indent=4) + "\n"
             pre_timestamp = cur_timestamp
 
-        await asyncio.sleep(refresh_rate)
+        if await shutdown.wait_unless_shutting_down(refresh_rate):
+            return
 
 
 # Properties whose value a background runtime updates (BE-61).

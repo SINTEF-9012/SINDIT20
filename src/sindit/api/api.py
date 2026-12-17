@@ -4,6 +4,7 @@ from pathlib import Path
 
 import fastapi
 
+from sindit.api import shutdown
 from sindit.api.errors import install_error_handlers
 from sindit.api.network_access import install_from_environment
 from sindit.util.environment_and_configuration import (
@@ -115,6 +116,10 @@ install_error_handlers(app)
 # CORS_ALLOWED_ORIGINS; both default to none (BE-70). Added after the error
 # handlers, so error answers get CORS headers too.
 install_from_environment(app)
+
+# A server started again in the same process (tests) serves streams again;
+# run_sindit.serve marks the shutdown when uvicorn begins it (B11.2).
+app.router.add_event_handler("startup", shutdown.reset)
 
 # uvicorn's access log keeps the path, without the query string (B8.4); set
 # here too, so it holds however this app is served.

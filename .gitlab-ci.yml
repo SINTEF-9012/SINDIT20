@@ -161,6 +161,18 @@ shellcheck:
   script:
     - shellcheck setup.sh scripts/*.sh
 
+# The package as pip installs it (B11.2): the built wheel with the newest
+# versions pyproject.toml allows, not uv.lock's, started, signed in to and
+# stopped. The test runs from the locked environment and installs the package
+# into one of its own; about a minute, beside the other test jobs. Not in tag
+# pipelines (the images install uv.lock's versions).
+newest-dependencies:
+  stage: test
+  extends: [.base-rules, .locked-install]
+  image: python:3.11
+  script:
+    - uv run --no-sync pytest -m slow src/tests/test_newest_dependencies.py
+
 coverage:
   stage: test
   extends: [.base-rules, .locked-install]
