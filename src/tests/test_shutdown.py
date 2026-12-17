@@ -16,13 +16,14 @@ that waits as ``/kg/stream`` does, so nothing else is needed.
 
 import asyncio
 import http.client
+import re
 import signal
-import socket
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 
@@ -32,10 +33,10 @@ from sindit.api import shutdown
 STAND_IN = textwrap.dedent(
     """
     import sys
+    import time
 
     import uvicorn
     from fastapi import FastAPI
-    from fastapi.responses import StreamingResponse
 
     from sindit.api import shutdown
     from sindit.run_sindit import Server, run_server
@@ -51,22 +52,34 @@ STAND_IN = textwrap.dedent(
     app.router.add_event_handler("shutdown", shutdown_handlers_ran)
 
 
-    async def chunks():
-        # As /kg/stream: a chunk, then a long wait for the next read.
+    def held_read():
+        # A GraphDB read that does not answer.
+        print("read held", flush=True)
+        time.sleep(600)
+
+
+    async def chunks(mode):
+        # As /kg/stream: a chunk, then a long wait for the next read (idle),
+        # a read that does not answer (read), or writes to a client that
+        # reads nothing (stalled).
+        yield "chunk\\n"
         while not shutdown.begun():
-            yield "chunk\\n"
-            if await shutdown.wait_unless_shutting_down(600):
+            if mode == "stalled":
+                yield "x" * 1_000_000
+            elif mode == "read":
+                value = await shutdown.call_unless_shutting_down(held_read)
+                if value is shutdown.SHUTTING_DOWN:
+                    return
+            elif await shutdown.wait_unless_shutting_down(600):
                 return
 
 
-    @app.get("/stream")
-    def stream():
-        return StreamingResponse(chunks(), media_type="application/json")
+    @app.get("/stream/{mode}")
+    def stream(mode: str):
+        return shutdown.StreamUntilShutdown(chunks(mode))
 
 
-    run_server(
-        Server(uvicorn.Config(app, host="127.0.0.1", port=int(sys.argv[1])))
-    )
+    run_server(Server(uvicorn.Config(app, host="127.0.0.1", port=0)))
     """
 )
 
@@ -77,11 +90,8 @@ STOP_TIMEOUT = 20
 # signal (shell status 143), as it did before.
 _EXIT_STATUS = {signal.SIGINT: 0, signal.SIGTERM: -signal.SIGTERM}
 
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+# What uvicorn logs when a stalled stream is cut (no traceback).
+_CUT = "ASGI callable returned without completing response"
 
 
 class _Output:
@@ -97,9 +107,12 @@ class _Output:
         for line in stream:
             self.lines.append(line)
 
-    def wait_for(self, text, timeout):
+    def wait_for(self, pattern, timeout):
         deadline = time.monotonic() + timeout
-        while not any(text in line for line in self.lines):
+        while True:
+            for line in self.lines:
+                if match := re.search(pattern, line):
+                    return match
             assert time.monotonic() < deadline, "".join(self.lines)[-3000:]
             time.sleep(0.05)
 
@@ -108,13 +121,16 @@ class _Output:
         return "".join(self.lines)
 
 
+@pytest.mark.parametrize("mode", ["idle", "read", "stalled"])
 @pytest.mark.parametrize("stop", [signal.SIGINT, signal.SIGTERM])
-def test_a_signal_stops_the_server_with_an_open_stream(tmp_path, stop):
+def test_a_signal_stops_the_server_with_an_open_stream(tmp_path, stop, mode):
+    """One signal reaches the app's shutdown handlers while a stream waits for
+    its next read, waits for a read that does not answer, or writes to a client
+    that reads nothing."""
     script = tmp_path / "stand_in.py"
     script.write_text(STAND_IN)
-    port = _free_port()
     process = subprocess.Popen(
-        [sys.executable, str(script), str(port)],
+        [sys.executable, str(script)],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -122,19 +138,26 @@ def test_a_signal_stops_the_server_with_an_open_stream(tmp_path, stop):
     )
     output = _Output(process.stdout)
     try:
-        output.wait_for("Application startup complete", 30)
+        # Logged once the socket listens.
+        port = int(output.wait_for(r"Uvicorn running on http://[^:]+:(\d+)", 30)[1])
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-        connection.request("GET", "/stream")
+        connection.request("GET", f"/stream/{mode}")
         response = connection.getresponse()
         assert response.status == 200
-        assert response.readline() == b"chunk\n"
+        if mode == "stalled":
+            time.sleep(1)  # the writes fill the buffers
+        else:
+            assert response.readline() == b"chunk\n"
+        if mode == "read":
+            output.wait_for("read held", 10)
 
         process.send_signal(stop)
 
-        # The stream ends (its last chunk), and so does the server.
-        assert response.read() == b""
-        connection.close()
+        if mode != "stalled":
+            # The stream ends (its last chunk).
+            assert response.read() == b""
         assert process.wait(STOP_TIMEOUT) == _EXIT_STATUS[stop]
+        connection.close()
     finally:
         if process.poll() is None:
             process.kill()
@@ -143,7 +166,9 @@ def test_a_signal_stops_the_server_with_an_open_stream(tmp_path, stop):
     assert "shutdown handlers ran" in text
     assert "Application shutdown complete" in text
     assert "Traceback" not in text
-    assert "ERROR" not in text
+    errors = [line for line in text.splitlines() if "ERROR" in line]
+    # Only a stalled stream is cut, which uvicorn logs in one line.
+    assert all(mode == "stalled" and _CUT in line for line in errors), errors
 
 
 def test_the_wait_returns_early_once_the_shutdown_begins():
@@ -210,3 +235,52 @@ def test_the_mark_is_cleared_when_the_app_starts_again():
         and handler.__name__ == "reset"
         for handler in app.router.on_startup
     )
+
+
+class _Transport:
+    def __init__(self, closing, sizes):
+        self.closing = closing
+        self.sizes = list(sizes)
+        self.aborted = False
+
+    def is_closing(self):
+        return self.closing
+
+    def get_write_buffer_size(self):
+        return self.sizes.pop(0) if len(self.sizes) > 1 else self.sizes[0]
+
+    def abort(self):
+        self.aborted = True
+
+
+class _Connection:
+    def __init__(self, transport):
+        self.transport = transport
+
+
+def test_the_server_drops_only_closing_connections_whose_data_are_not_taken(
+    monkeypatch,
+):
+    """A stalled client's data stay buffered; a slow client's buffer shrinks; a
+    request in progress is not closing. Only the first is dropped."""
+    stalled = _Transport(closing=True, sizes=[4096])
+    slow = _Transport(closing=True, sizes=range(100_000, 0, -64))
+    in_progress = _Transport(closing=False, sizes=[4096])
+    flushed = _Transport(closing=True, sizes=[0])
+    server = run_sindit.Server.__new__(run_sindit.Server)
+    server.server_state = types.SimpleNamespace(
+        connections={_Connection(t) for t in (stalled, slow, in_progress, flushed)}
+    )
+    monkeypatch.setattr(run_sindit.Server, "STALL_CHECK_INTERVAL", 0.01)
+
+    async def a_while():
+        dropping = asyncio.ensure_future(server._drop_stalled_connections())
+        await asyncio.sleep(0.1)
+        dropping.cancel()
+
+    asyncio.run(a_while())
+
+    assert stalled.aborted
+    assert not slow.aborted
+    assert not in_progress.aborted
+    assert not flushed.aborted

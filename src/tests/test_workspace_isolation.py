@@ -1282,6 +1282,59 @@ def test_the_stream_generator_ends_when_the_server_shuts_down(seeded):
     assert rest == []
 
 
+def test_the_stream_generator_ends_at_shutdown_during_a_read(seeded):
+    """A read GraphDB does not answer (up to GRAPHDB_TIMEOUT) does not hold the
+    stream once the shutdown has begun (B11.2)."""
+    api = seeded
+    alice = _in_graph(api, "alice")
+    alice.save_node(
+        StreamingProperty(
+            **_streaming_property("alice's"),
+            propertyValue="21.5",
+            propertyValueTimestamp="2026-12-07T10:00:00",
+        )
+    )
+    shutdown = api.kg_endpoints.shutdown
+    reading = threading.Event()
+    answer = threading.Event()
+
+    class HeldAfterFirst:
+        """``alice``, whose reads after the first wait for ``answer``."""
+
+        reads = 0
+
+        def load_node_by_uri(self, node_uri):
+            self.reads += 1
+            if self.reads > 1:
+                reading.set()
+                answer.wait(30)
+            return alice.load_node_by_uri(node_uri)
+
+    async def read_all():
+        chunks = api.kg_endpoints.get_streaming_property(
+            kg=HeldAfterFirst(), node_uri=PROPERTY, refresh_rate=1
+        )
+        first = await chunks.__anext__()
+        rest = asyncio.ensure_future(_drain(chunks))
+        while not reading.is_set():
+            await asyncio.sleep(0.05)
+        shutdown.begin()
+        return first, await rest
+
+    try:
+        first, rest = asyncio.run(asyncio.wait_for(read_all(), MEET_TIMEOUT))
+    finally:
+        shutdown.reset()
+        answer.set()
+
+    assert json.loads(first)["propertyDescription"] == "alice's"
+    assert rest == []
+
+
+async def _drain(chunks):
+    return [chunk async for chunk in chunks]
+
+
 # AI nodes in search and stream (BE-22, BE-61)
 
 NODE_ROUTES = ("/kg/node", "/kg/nodes", "/kg/nodes_by_type", "/kg/advanced_search_node")

@@ -1,7 +1,5 @@
 from typing import Union, List
 from fastapi import HTTPException, Depends, Query
-from fastapi.responses import StreamingResponse
-from fastapi.concurrency import run_in_threadpool
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     User,
@@ -848,9 +846,12 @@ async def get_streaming_property(
     pre_timestamp = None
 
     while not shutdown.begun():
-        # A GraphDB query blocks: run it in the thread pool, not on the
-        # event loop that serves every other request (BE-24).
-        node = await run_in_threadpool(kg.load_node_by_uri, node_uri)
+        # A GraphDB query blocks: run it in a thread, not on the
+        # event loop that serves every other request (BE-24); not waited for
+        # once the server shuts down (B11.2).
+        node = await shutdown.call_unless_shutting_down(kg.load_node_by_uri, node_uri)
+        if node is shutdown.SHUTTING_DOWN:
+            return
 
         cur_timestamp = node.propertyValueTimestamp
 
@@ -882,9 +883,10 @@ def stream_property(
     streaming new data to the client in real time.
 
     **Important**: The client must handle this continuous stream of data, as the
-    loop will not terminate unless the connection is closed by the client or a
-    server error occurs. Each new chunk of data is sent whenever the node's
-    `propertyValueTimestamp` is updated.
+    loop will not terminate unless the connection is closed by the client, a
+    server error occurs or the server shuts down (the response then ends; one
+    whose client stops reading is cut a few seconds later). Each new chunk of
+    data is sent whenever the node's `propertyValueTimestamp` is updated.
 
     Parameters:
     - node_uri (str): The URI of the node to stream. Must refer to a
@@ -922,7 +924,7 @@ def stream_property(
             )
 
         # If the pre-check passes, then start the streaming response
-        return StreamingResponse(
+        return shutdown.StreamUntilShutdown(
             get_streaming_property(
                 kg=workspace.kg, node_uri=node_uri, refresh_rate=refresh_rate
             ),

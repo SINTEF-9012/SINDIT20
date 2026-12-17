@@ -7,6 +7,7 @@ the shell taking precedence). The package's command ``sindit``
 settings from environment variables only.
 """
 
+import asyncio
 import os
 import sys
 
@@ -94,13 +95,39 @@ def serve() -> None:
 class Server(uvicorn.Server):
     """uvicorn's server, which tells the open responses when it begins to shut
     down (``api/shutdown.py``, B11.2): it waits for them to end before the
-    app's shutdown handlers run, and a stream would otherwise never end."""
+    app's shutdown handlers run, and a stream would otherwise never end.
+
+    It also drops the connections it closes whose client stopped reading: a
+    closed connection waits until its buffered data are sent, so a stream cut
+    for that reason (``StreamUntilShutdown``) would still hold the shutdown.
+    Only connections already closing are dropped, and only while their buffer
+    does not shrink; requests in progress are left to end."""
+
+    # Seconds between two looks at the closing connections.
+    STALL_CHECK_INTERVAL = 1.0
 
     async def shutdown(self, sockets=None) -> None:
         from sindit.api import shutdown
 
         shutdown.begin()
-        await super().shutdown(sockets=sockets)
+        dropping = asyncio.ensure_future(self._drop_stalled_connections())
+        try:
+            await super().shutdown(sockets=sockets)
+        finally:
+            dropping.cancel()
+
+    async def _drop_stalled_connections(self) -> None:
+        buffered = {}
+        while True:
+            await asyncio.sleep(self.STALL_CHECK_INTERVAL)
+            for connection in list(self.server_state.connections):
+                transport = getattr(connection, "transport", None)
+                if transport is None or not transport.is_closing():
+                    continue
+                size = transport.get_write_buffer_size()
+                if size and buffered.get(connection) == size:
+                    transport.abort()
+                buffered[connection] = size
 
 
 def run_server(server: "uvicorn.Server") -> None:
