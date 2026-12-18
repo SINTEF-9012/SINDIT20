@@ -8,7 +8,7 @@ from concurrent.futures import Future, InvalidStateError
 import paho.mqtt.client as mqtt
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector_factory import ObjectBuilder
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util.datetime_util import (
     get_current_local_time,
@@ -152,7 +152,9 @@ class MQTTConnector(Connector):
                 return  # disconnected by stop()
             except Exception as e:
                 log_error(
-                    "Connector %s: MQTT network loop failed, reconnecting", e, self.uri
+                    "Connector %s: MQTT network loop failed, reconnecting",
+                    e,
+                    node_ref(self.uri),
                 )
             if not self._reconnect():
                 return
@@ -170,7 +172,7 @@ class MQTTConnector(Connector):
                     log_error(
                         "Connector %s: reconnecting failed, retrying",
                         e,
-                        self.uri,
+                        node_ref(self.uri),
                         level=logging.WARNING,
                     )
         return False
@@ -194,18 +196,15 @@ class MQTTConnector(Connector):
                 self.thread.join()
         finally:
             self._end_handshake()
-        logger.info("Connector " + self.uri + " stopped")
+        logger.info("Connector %s stopped", node_ref(self.uri))
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         logger.info(
-            "Connector "
-            + self.uri
-            + " connected to "
-            + self.host
-            + ":"
-            + str(self.port)
-            + " with result code "
-            + str(rc)
+            "Connector %s connected to %s:%s with result code %s",
+            node_ref(self.uri),
+            self.host,
+            self.port,
+            rc,
         )
 
         try:
@@ -224,7 +223,9 @@ class MQTTConnector(Connector):
                 self.update_connection_status(True)
             except Exception as e:
                 log_error(
-                    "Connector %s: failed to store the connection status", e, self.uri
+                    "Connector %s: failed to store the connection status",
+                    e,
+                    node_ref(self.uri),
                 )
 
             # Subscribe to the topic again after reconnection
@@ -238,27 +239,26 @@ class MQTTConnector(Connector):
                             log_error(
                                 "Connector %s: failed to subscribe property %s",
                                 e,
-                                self.uri,
-                                property.uri,
+                                node_ref(self.uri),
+                                node_ref(property.uri),
                             )
             finally:
                 self.observers_lock.release()
         except Exception as e:
             # An exception would end paho's network loop (BE-54).
-            log_error("Connector %s: failed to handle the CONNACK", e, self.uri)
+            log_error(
+                "Connector %s: failed to handle the CONNACK", e, node_ref(self.uri)
+            )
         finally:
             self._end_handshake()
 
     def _on_disconnect(self, client, userdata, disconnect_flags, rc, properties):
         logger.info(
-            "Connector "
-            + self.uri
-            + " disconnected from "
-            + self.host
-            + ":"
-            + str(self.port)
-            + " with result code "
-            + str(rc)
+            "Connector %s disconnected from %s:%s with result code %s",
+            node_ref(self.uri),
+            self.host,
+            self.port,
+            rc,
         )
 
         try:
@@ -266,7 +266,9 @@ class MQTTConnector(Connector):
             self.update_connection_status(False)
         except Exception as e:
             # An exception would end paho's network loop (BE-54).
-            log_error("Connector %s: failed to handle a disconnect", e, self.uri)
+            log_error(
+                "Connector %s: failed to handle a disconnect", e, node_ref(self.uri)
+            )
         finally:
             self._end_handshake()
 
@@ -282,14 +284,16 @@ class MQTTConnector(Connector):
                 if topic not in self._undecodable_topics:
                     self._undecodable_topics.add(topic)
                     logger.warning(
-                        f"Connector {self.uri}: ignoring messages that are not "
-                        f"UTF-8 text on topic {topic}"
+                        "Connector %s: ignoring messages that are not UTF-8 text "
+                        "on topic %s",
+                        node_ref(self.uri),
+                        topic,
                     )
                 return
             # The payload may be personal data or a secret: only its size.
             logger.debug(
                 "Connector %s: message of %d bytes on topic %s",
-                self.uri,
+                node_ref(self.uri),
                 len(msg.payload),
                 topic,
             )
@@ -306,7 +310,7 @@ class MQTTConnector(Connector):
             # update the values of the properties whose filter matches the topic
             self.notify(topic=topic)
         except Exception as e:
-            log_error("Connector %s: failed to handle a message", e, self.uri)
+            log_error("Connector %s: failed to handle a message", e, node_ref(self.uri))
 
     def subscribe(self, topic=None):
         """Subscribe to a topic."""
@@ -332,7 +336,7 @@ class MQTTConnector(Connector):
             try:
                 self.client.unsubscribe(topic)
             except Exception as e:
-                log_error("Connector %s: failed to unsubscribe", e, self.uri)
+                log_error("Connector %s: failed to unsubscribe", e, node_ref(self.uri))
 
     def get_messages(self):
         """Get the stored messages.

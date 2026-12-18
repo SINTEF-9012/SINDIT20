@@ -38,6 +38,7 @@ from sindit.connectors.connector_postgresql import (
 from sindit.connectors.property_influxdb import InfluxDBProperty
 from sindit.connectors.property_postgresql import PostgreSQLProperty
 from sindit.knowledge_graph.graph_model import DatabaseProperty, TimeseriesProperty
+from sindit.util.log import node_ref
 
 # The in-memory API of test_workspace_isolation.py (module-scoped there too).
 api = isolation.api
@@ -314,7 +315,7 @@ def test_a_property_with_several_statements_is_not_built_and_logged(caplog):
         )
 
     assert prop is None
-    assert PROPERTY in caplog.text and "one statement" in caplog.text
+    assert node_ref(PROPERTY) in caplog.text and "one statement" in caplog.text
 
 
 # BE-37
@@ -358,7 +359,7 @@ def test_names_that_are_not_names_are_not_built(identifiers, caplog):
         prop = _build("postgresql", _identifiers(**identifiers))
 
     assert prop is None
-    assert PROPERTY in caplog.text and "unusable identifiers" in caplog.text
+    assert node_ref(PROPERTY) in caplog.text and "unusable identifiers" in caplog.text
 
 
 def test_a_refused_name_is_not_logged(caplog):
@@ -486,7 +487,7 @@ def test_neither_query_nor_identifiers_is_not_built_and_logged(caplog):
         prop = _build("postgresql", _database_property(query="  "))
 
     assert prop is None
-    assert PROPERTY in caplog.text
+    assert node_ref(PROPERTY) in caplog.text
 
 
 # BE-48
@@ -579,7 +580,7 @@ def test_an_influxdb_property_without_bucket_or_field_is_logged(identifiers, cap
         prop = _build("influxdb", _timeseries_property(identifiers))
 
     assert prop is None
-    assert PROPERTY in caplog.text
+    assert node_ref(PROPERTY) in caplog.text
 
 
 def test_an_influxdb_connector_without_configuration_has_no_org():
@@ -604,7 +605,7 @@ def test_a_failing_background_build_is_logged_at_error(database, caplog, monkeyp
         _post_query_property(api)
 
     (record,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert PROPERTY in record.getMessage()
+    assert node_ref(PROPERTY) in record.getMessage()
     assert "RuntimeError" in record.getMessage()
     # The error's text is not logged (B4.2, BE-31); the frames at DEBUG
     # show this test's source line, which holds it.
@@ -712,7 +713,7 @@ def test_without_an_order_column_one_row_is_read_and_a_warning_logged(order_by, 
 
     assert _polled(prop, _postgresql(db)) == 21.5
     assert db.executed == [*BEFORE, 'SELECT "f" FROM "t" LIMIT 1', *AFTER]
-    assert PROPERTY in caplog.text and "no orderBy" in caplog.text
+    assert node_ref(PROPERTY) in caplog.text and "no orderBy" in caplog.text
 
 
 class FakeKG:

@@ -6,7 +6,7 @@ from sindit.knowledge_graph.graph_model import S3ObjectProperty
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.connectors.connector_s3 import S3Connector
 from sindit.util.datetime_util import get_current_local_time
-from sindit.util.log import error_summary, log_error, logger
+from sindit.util.log import error_summary, log_error, logger, node_ref
 import threading
 
 
@@ -112,12 +112,11 @@ class S3UploadPoller:
                 if prop.connector is None:
                     continue
 
-                logger.debug(f"Checking upload status for {prop.uri}")
-                logger.debug(f"{prop.bucket}/{prop.key}")
+                logger.debug(f"Checking upload status for {node_ref(prop.uri)}")
 
                 if prop._key_exists(prop.connector):
                     logger.info(
-                        f"Upload detected for {prop.bucket}/{prop.key}, "
+                        f"Upload detected for {node_ref(prop.uri)}, "
                         f"switching to download mode"
                     )
                     # Writes nothing if the property was replaced or
@@ -127,7 +126,9 @@ class S3UploadPoller:
                     self.unregister(prop)
             except Exception as e:
                 logger.error(
-                    f"Error checking upload for {prop.uri}: {error_summary(e)}"
+                    "Error checking upload for %s: %s",
+                    node_ref(prop.uri),
+                    error_summary(e),
                 )
 
 
@@ -186,7 +187,7 @@ class S3Property(Property):
         The stored S3 object is never deleted: the property only refers to
         it, and the knowledge graph may still do so (BE-17).
         """
-        logger.debug(f"Cleaning up S3 property {self.uri}")
+        logger.debug(f"Cleaning up S3 property {node_ref(self.uri)}")
         # Waits for a URL being written (by the upload poller) to finish;
         # after this the property writes nothing more.
         with self._publish_lock:
@@ -232,8 +233,8 @@ class S3Property(Property):
             self.expiration = connector.expiration
 
         logger.debug(
-            f"""Attaching S3 property {self.uri} to
-            S3 connector {connector.uri}"""
+            f"""Attaching S3 property {node_ref(self.uri)} to
+            S3 connector {node_ref(connector.uri)}"""
         )
         self.update_value(connector)
 
@@ -266,10 +267,10 @@ class S3Property(Property):
                 update_keys=["propertyValue", "propertyValueTimestamp", "urlMode"],
                 match_keys=["bucket", "key", "propertyConnection"],
             )
-            logger.debug(f"Stored {mode} URL for {self.uri}")
+            logger.debug(f"Stored {mode} URL for {node_ref(self.uri)}")
         except Exception as e:
             # The text can quote the URL (BE-31).
-            log_error("Failed to store the %s URL for %s", e, mode, self.uri)
+            log_error("Failed to store the %s URL for %s", e, mode, node_ref(self.uri))
 
     def _generate_upload_url(self, connector: S3Connector) -> None:
         """
@@ -279,7 +280,7 @@ class S3Property(Property):
         with self._publish_lock:
             if self._retired:
                 return
-            logger.debug(f"Creating presigned upload URL for {self.uri}")
+            logger.debug(f"Creating presigned upload URL for {node_ref(self.uri)}")
 
             # Use PUT method (use_post=False) for simpler uploads
             url = connector.create_presigned_url_for_upload_object(
@@ -297,7 +298,7 @@ class S3Property(Property):
         with self._publish_lock:
             if self._retired:
                 return
-            logger.debug(f"Creating presigned download URL for {self.uri}")
+            logger.debug(f"Creating presigned download URL for {node_ref(self.uri)}")
             url = connector.create_presigned_url_for_download_object(
                 bucket=self.bucket, key=self.key, expiration=self.expiration
             )
@@ -314,7 +315,7 @@ class S3Property(Property):
         2) If key doesn't exist: generates upload URL and starts polling thread
         3) If key exists: generates download URL
         """
-        logger.debug(f"Updating S3 property value {self.uri}")
+        logger.debug(f"Updating S3 property value {node_ref(self.uri)}")
         if self._retired:
             return
         if self.connector is None:
@@ -326,14 +327,16 @@ class S3Property(Property):
         # Check if client is ready (connector might still be starting)
         if not hasattr(s3_connector, "client") or s3_connector.client is None:
             logger.warning(
-                f"S3 connector {s3_connector.uri} not ready yet, "
-                f"skipping property update for {self.uri}"
+                f"S3 connector {node_ref(s3_connector.uri)} not ready yet, "
+                f"skipping property update for {node_ref(self.uri)}"
             )
             return
 
         # Ensure bucket exists
         if not self._bucket_exists(s3_connector):
-            logger.debug(f"Bucket does not exist, creating bucket for {self.uri}")
+            logger.debug(
+                f"Bucket does not exist, creating bucket for {node_ref(self.uri)}"
+            )
             s3_connector.create_bucket(self.bucket)
 
         # Check if file exists. If that cannot be told, nothing changes: no
@@ -343,30 +346,36 @@ class S3Property(Property):
             exists = self._key_exists(s3_connector)
         except Exception as e:
             logger.error(
-                f"Could not check whether the object of {self.uri} exists: "
+                f"Could not check whether the object of {node_ref(self.uri)} exists: "
                 f"{error_summary(e)}"
             )
             return
         if not exists:
             # File not uploaded yet - generate upload URL
-            logger.debug(f"Key does not exist, generating upload URL for {self.uri}")
+            logger.debug(
+                f"Key does not exist, generating upload URL for {node_ref(self.uri)}"
+            )
             self._generate_upload_url(s3_connector)
 
             # Register with shared poller if not already registered
             if self.create_download_url is None:
                 self.create_download_url = True
                 _upload_poller.register(self)
-                logger.debug(f"Registered {self.uri} with shared upload poller")
+                logger.debug(
+                    f"Registered {node_ref(self.uri)} with shared upload poller"
+                )
         else:
             # File exists - generate download URL
-            logger.debug(f"Key exists, generating download URL for {self.uri}")
+            logger.debug(
+                f"Key exists, generating download URL for {node_ref(self.uri)}"
+            )
             self._generate_download_url(s3_connector)
 
             # Unregister from poller if registered
             if self.create_download_url:
                 _upload_poller.unregister(self)
                 self.create_download_url = False
-                logger.debug(f"Unregistered {self.uri} from upload poller")
+                logger.debug(f"Unregistered {node_ref(self.uri)} from upload poller")
 
 
 class S3PropertyBuilder(ObjectBuilder):
@@ -384,7 +393,8 @@ class S3PropertyBuilder(ObjectBuilder):
             return new_property
         else:
             logger.error(
-                f"Node {uri} is not a S3ObjectProperty, " f"cannot create S3Property"
+                f"Node {node_ref(uri)} is not a S3ObjectProperty, "
+                f"cannot create S3Property"
             )
             return None
 

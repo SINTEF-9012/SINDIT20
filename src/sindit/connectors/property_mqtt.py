@@ -9,7 +9,7 @@ from sindit.connectors.streaming_path import (
 )
 from sindit.knowledge_graph.graph_model import StreamingProperty
 
-from sindit.util.log import logger
+from sindit.util.log import logger, node_ref
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.connectors.connector_factory import ObjectBuilder
 from sindit.connectors.connector_factory import property_factory
@@ -87,7 +87,7 @@ class MQTTProperty(Property):
 
     def _warn_once(self, message: str) -> None:
         if not self._invalid_path_logged:
-            logger.warning(f"Property {self.uri}: {message}")
+            logger.warning(f"Property {node_ref(self.uri)}: {message}")
             self._invalid_path_logged = True
 
 
@@ -98,7 +98,7 @@ class MQTTPropertyBuilder(ObjectBuilder):
             path_or_code = node.streamingPath
             if topic is None or str(topic) == "":
                 # Nothing to subscribe to (paho refuses an empty filter).
-                logger.warning(f"Property {uri} has no streaming topic")
+                logger.warning(f"Property {node_ref(uri)} has no streaming topic")
                 return None
 
             new_property = MQTTProperty(
@@ -111,7 +111,8 @@ class MQTTPropertyBuilder(ObjectBuilder):
             return new_property
         else:
             logger.error(
-                f"Node {uri} is not a StreamingProperty, cannot create MQTTProperty"
+                "Node %s is not a StreamingProperty, cannot create MQTTProperty",
+                node_ref(uri),
             )
             return None
 

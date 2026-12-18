@@ -24,7 +24,7 @@ from sindit.initialize_vault import (
 )
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.util.outbound import DestinationRefused, check_url
 from sindit.util.runtime_registry import workspace_closed, workspace_gone
 
@@ -232,7 +232,7 @@ def _build_connector_from_node(
     if not sindit_api_base_url:
         logger.error(
             "Dataspace %s is missing sinditApiBaseUrl; cannot build connector",
-            node.uri,
+            node_ref(node.uri),
         )
         return None
 
@@ -248,7 +248,7 @@ def _build_connector_from_node(
             )
         )
     except UnresolvedSecret as e:
-        log_error("Dataspace %s not started", e, node.uri)
+        log_error("Dataspace %s not started", e, node_ref(node.uri))
         return None
     workspace_uri = kg_connector.get_graph_uri()
 
@@ -278,7 +278,10 @@ def _mark_inactive(node_uri: str, workspace_kg: SINDITKGConnector) -> None:
         )
     except Exception as e:  # noqa: BLE001
         log_error(
-            "Failed to mark dataspace %s inactive", e, node_uri, level=logging.WARNING
+            "Failed to mark dataspace %s inactive",
+            e,
+            node_ref(node_uri),
+            level=logging.WARNING,
         )
 
 
@@ -360,7 +363,7 @@ def _update_dataspace_locked(
         connector = _build_connector_from_node(node, username, kg_connector)
     except DestinationRefused as e:
         # Settled: not retried by the startup or the requests' loading.
-        log_error("Dataspace %s not started", e, node_uri)
+        log_error("Dataspace %s not started", e, node_ref(node_uri))
         _record_refused(key, kg_connector)
         connector = None
     if connector is None:
@@ -373,12 +376,12 @@ def _update_dataspace_locked(
         connector.start()
     except DestinationRefused as e:
         # Its EDC redirected to a refused destination: settled, as above.
-        log_error("Dataspace %s not started", e, node_uri)
+        log_error("Dataspace %s not started", e, node_ref(node_uri))
         _record_refused(key, kg_connector)
         _mark_inactive(node_uri, kg_connector)
         return None
     except Exception as e:  # noqa: BLE001
-        log_error("Failed to start dataspace connector %s", e, key)
+        log_error("Failed to start dataspace connector %s", e, node_ref(node_uri))
         return None
 
     with _lock:
@@ -411,7 +414,7 @@ def _initial_sync(connector: DataspaceConnector, node, key: str) -> bool:
         connector.sync(node)
         synced = bool(getattr(connector, "last_sync_complete", True))
     except Exception as e:  # noqa: BLE001
-        log_error("Initial sync of dataspace %s failed", e, connector.uri)
+        log_error("Initial sync of dataspace %s failed", e, node_ref(connector.uri))
         synced = False
     complete = synced and bool(connector.is_connected)
     with _lock:
@@ -451,7 +454,10 @@ def remove_dataspace_node(node_uri: str, workspace_uri: str | None = None) -> bo
         connector.stop()
     except Exception as e:  # noqa: BLE001
         log_error(
-            "Error stopping dataspace connector %s", e, node_uri, level=logging.WARNING
+            "Error stopping dataspace connector %s",
+            e,
+            node_ref(node_uri),
+            level=logging.WARNING,
         )
     return True
 
@@ -492,12 +498,14 @@ def take_down_dataspace(
                 node, username, kg_connector, withdraw_only=True
             )
         except Exception as e:  # noqa: BLE001
-            log_error("Dataspace %s: no connector to withdraw offers", e, node_uri)
+            log_error(
+                "Dataspace %s: no connector to withdraw offers", e, node_ref(node_uri)
+            )
     if connector is None:
         logger.warning(
             "Dataspace %s deleted without withdrawing its EDC offers of %s",
-            node_uri,
-            ", ".join(listed),
+            node_ref(node_uri),
+            ", ".join(node_ref(uri) for uri in listed),
         )
         return listed
     return connector.withdraw_offers(listed)
@@ -551,7 +559,7 @@ def take_down_workspace_dataspaces(
                     logger.warning(
                         "Dataspace %s: %d offer(s) may still be in its EDC after "
                         "its workspace was deleted",
-                        node_uri,
+                        node_ref(node_uri),
                         len(left),
                     )
             else:
@@ -799,7 +807,7 @@ def _start_dataspaces(
         try:
             started = _start_dataspace(kg_connector, username, node_uri, replace)
         except Exception as e:  # noqa: BLE001
-            log_error("Failed to (re)start dataspace %s", e, node_uri)
+            log_error("Failed to (re)start dataspace %s", e, node_ref(node_uri))
             started = False
         if not started:
             not_running.append(node_uri)
@@ -924,6 +932,6 @@ def unpublish_node_from_dataspaces(
             log_error(
                 "Failed to unpublish node %s from dataspace %s",
                 e,
-                node_uri,
-                dataspace_uri,
+                node_ref(node_uri),
+                node_ref(dataspace_uri),
             )
