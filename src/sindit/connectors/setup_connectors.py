@@ -17,7 +17,7 @@ from sindit.initialize_vault import (
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.runtime_registry import Tickets, registry_key
+from sindit.util.runtime_registry import Tickets, registry_key, workspace_closed
 from sindit.util.log import account_ref, log_error, logger
 from sindit.util.outbound import DestinationRefused
 
@@ -213,6 +213,47 @@ def stop_all_connectors() -> None:
                 _retire_connector(key, connector)
             except Exception as e:  # noqa: BLE001
                 log_error("Could not stop connector %s", e, connector.uri)
+
+
+def stop_workspace_connectors(graph_uri: str) -> None:
+    """Stop and forget every connector and property of workspace
+    ``graph_uri`` (its delete, B10.1), as ``remove_connection_node`` and
+    ``remove_property_node`` do for one node: each under a ticket of its own,
+    so an update still queued for it does nothing; retired, so no status is
+    written. Call after ``close_workspace``: then nothing of the workspace is
+    installed again, and a start under way stops its connector again when it
+    returns (``_start_and_check``). Its other workspaces' runtimes, and
+    another workspace's with the same URIs, are left alone."""
+    with _registry_lock:
+        connection_keys = [key for key in connections if key[0] == graph_uri]
+        property_keys = [key for key in properties if key[0] == graph_uri]
+    for key in connection_keys:
+        ticket = _connection_tickets.take(key)
+        try:
+            with _registry_lock:
+                connection = connections.pop(key, None)
+                if connection is not None:
+                    _retire(connection)
+        finally:
+            _connection_tickets.release(key, ticket)
+        if connection is not None:
+            try:
+                _release_observers(connection)
+            finally:
+                _stop_quietly(connection)
+            connection.cleanup()
+    for key in property_keys:
+        ticket = _property_tickets.take(key)
+        try:
+            with _registry_lock:
+                prop = properties.pop(key, None)
+        finally:
+            _property_tickets.release(key, ticket)
+        if prop is not None:
+            _detach(prop)
+    with _registry_lock:
+        for key in [key for key in _orphaned_properties if key[0] == graph_uri]:
+            del _orphaned_properties[key]
 
 
 def _load_optional(kg: SINDITKGConnector, uri: str):
@@ -520,7 +561,9 @@ def create_property(
 
     def wait_for_connection():
         with _registry_lock:
-            if _property_tickets.is_current(key, ticket):
+            if _property_tickets.is_current(key, ticket) and not workspace_closed(
+                key[0]
+            ):
                 _orphaned_properties[key] = connection_uri
 
     # Only a connection of the property's own workspace (BE-12).
@@ -551,7 +594,10 @@ def create_property(
         connection.attach(new_property)
         with _registry_lock:
             current = connections.get(connection_key)
-            superseded = not _property_tickets.is_current(key, ticket)
+            # A workspace being deleted gets no runtime (B10.1).
+            superseded = not _property_tickets.is_current(
+                key, ticket
+            ) or workspace_closed(key[0])
             attached = current is connection and new_property.connector is connection
             if attached and not superseded:
                 previous = properties.get(key)
@@ -765,7 +811,10 @@ def _update_connection(
         return None
 
     with _registry_lock:
-        current = _connection_tickets.is_current(key, ticket)
+        # A workspace being deleted gets no runtime (B10.1).
+        current = _connection_tickets.is_current(key, ticket) and not (
+            workspace_closed(key[0])
+        )
         if current:
             old_connector = connections.get(key)
             connections[key] = connector
@@ -774,7 +823,8 @@ def _update_connection(
         else:
             registered = connections.get(key)
     if not current:
-        # Never started; a newer update decides.
+        # Never started; a newer update decides (or the workspace is being
+        # deleted).
         _stop_quietly(connector)
         return registered
     if old_connector is not None:

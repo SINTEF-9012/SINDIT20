@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Added: delete a workspace** (B10.1, decisions 49 and 50). There was no way to remove a workspace, so test and misnamed workspaces piled up. `DELETE /ws/workspace` with `{"workspace": "<name or URI>"}` in the body stops the workspace's connections, properties, AI invokers and dataspaces, withdraws its dataspaces' EDC offers (contract agreements are kept), removes its knowledge graph and takes it off the list; vault secrets are kept. `DefaultWorkspace` is never deleted, and deleting the current workspace makes `DefaultWorkspace` current. See [Deleting a workspace](docs/api.md#deleting-a-workspace).
+
 ## 2.4.1
 
 - **Fixed: Ctrl+C and SIGTERM stop the backend while a stream is open** (B11.2). uvicorn waits for every response in progress to end before it stops, and a `GET /kg/stream` response never ended, so the backend kept waiting (*Waiting for connections to close*) until a second Ctrl+C or Docker's kill: its shutdown (stopping the connections) did not run, and the forced exit logged `CancelledError` tracebacks. A stream now ends its response when the backend begins to shut down, also while it waits for GraphDB; a client reads it as a closed connection. One whose client stopped reading is cut a few seconds later. CI also tests the package with the newest dependency versions `pyproject.toml` allows, which pip installs (not those of `uv.lock`).

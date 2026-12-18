@@ -7,6 +7,7 @@ from urllib.parse import unquote
 from pydantic import ValidationError
 
 from sindit.util.log import account_ref, logger
+from sindit.util.runtime_registry import reopen_workspace
 from sindit.util.private_file import (
     NotDurableError,
     read_private_file,
@@ -58,6 +59,28 @@ class WorkspaceExists(Exception):
 
     def __init__(self):
         super().__init__("A workspace with this name already exists")
+
+
+class WorkspaceNotFound(Exception):
+    """``delete_workspace`` found no such workspace of the account (deleted
+    meanwhile)."""
+
+
+class DefaultWorkspaceKept(Exception):
+    """``delete_workspace`` was asked to delete the account's
+    ``DefaultWorkspace``, which is never deleted (decision 49)."""
+
+
+class WorkspaceGraphShared(Exception):
+    """``delete_workspace`` found that the workspace's graph is not one only
+    it uses: another workspace of the account selects the same graph, or the
+    graph is not one of the account's own (an older or edited registry), so
+    dropping it could remove data another workspace shows."""
+
+
+# The workspace every account gets first (``get_current_workspace``), as
+# ``workspace_key`` reads it: never deleted (decision 49).
+DEFAULT_WORKSPACE = "DefaultWorkspace"
 
 
 def graph_name(username: str) -> str:
@@ -309,7 +332,8 @@ class WorkspaceService:
                 ws["is_default"] = False
 
             # Check if workspace with same name exists for user
-            if workspace_name in workspaces[user.username]:
+            created = workspace_name not in workspaces[user.username]
+            if not created:
                 new_workspace = Workspace(**workspaces[user.username][workspace_name])
                 new_workspace.is_default = True
             else:
@@ -321,7 +345,79 @@ class WorkspaceService:
 
             workspaces[user.username][workspace_name] = new_workspace.model_dump()
             self._save_workspaces(workspaces)
+            if created:
+                # A workspace deleted earlier under this name may have its
+                # runtimes refused (B10.1): this one is new.
+                reopen_workspace(effective_graph_uri(new_workspace.uri))
             return new_workspace
+
+    def _stored_name(self, username: str, workspace: Workspace) -> str | None:
+        """The name *workspace* (one ``find_workspace`` returned) is stored
+        under for *username*, or None if it is no longer stored. Call with
+        the lock held."""
+        for name, ws in self.workspaces.get(username, {}).items():
+            if ws.get("name") == workspace.name and str(ws.get("uri")) == str(
+                workspace.uri
+            ):
+                return name
+        return None
+
+    def check_deletable(self, user: User, workspace: Workspace) -> str:
+        """The name *workspace* is stored under, if ``delete_workspace`` may
+        delete it and drop its graph. Raises :class:`WorkspaceNotFound` (no
+        longer stored), :class:`DefaultWorkspaceKept` (decision 49) or
+        :class:`WorkspaceGraphShared`; :class:`UsernameCollisionError` if the
+        account is refused."""
+        with self._lock:
+            self._check_graph_name(user.username)
+            name = self._stored_name(user.username, workspace)
+            if name is None:
+                raise WorkspaceNotFound()
+            if name == workspace_key(DEFAULT_WORKSPACE):
+                raise DefaultWorkspaceKept()
+            graph = effective_graph_uri(str(workspace.uri))
+            others = [
+                effective_graph_uri(str(ws.get("uri", "")))
+                for other, ws in self.workspaces[user.username].items()
+                if other != name
+            ]
+            if _uri_claim(str(workspace.uri)) != graph_name(user.username) or (
+                graph in others
+            ):
+                raise WorkspaceGraphShared()
+            return name
+
+    def delete_workspace(self, user: User, workspace: Workspace) -> Workspace:
+        """Remove *workspace* from the account's registry entry and return
+        the account's current workspace afterwards, in one change (B10.1).
+
+        If no workspace of the account is current afterwards (it was the
+        current one), ``DefaultWorkspace`` becomes current, created in the
+        same change if the account has none (decision 50): the account
+        always keeps a workspace, a current one and so its graph name
+        (BE-13). Raises as :meth:`check_deletable`. The graph and runtimes
+        are the caller's (the route drops and stops them first)."""
+        with self._lock:
+            name = self.check_deletable(user, workspace)
+            workspaces = copy.deepcopy(self.workspaces)
+            user_workspaces = workspaces[user.username]
+            del user_workspaces[name]
+            if not any(ws.get("is_default") for ws in user_workspaces.values()):
+                default_name = workspace_key(DEFAULT_WORKSPACE)
+                default = user_workspaces.get(default_name)
+                if default is None:
+                    default = Workspace(
+                        name=default_name,
+                        uri=f"{KG_NS}{graph_name(user.username)}/{default_name}",
+                        is_default=True,
+                    ).model_dump()
+                    user_workspaces[default_name] = default
+                default["is_default"] = True
+            self._save_workspaces(workspaces)
+            current = next(
+                ws for ws in user_workspaces.values() if ws.get("is_default")
+            )
+            return Workspace(**current)
 
     def _save_workspaces(self, workspaces: dict) -> None:
         """Write *workspaces* to the file atomically, owner-only, then make it

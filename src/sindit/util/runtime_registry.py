@@ -88,3 +88,30 @@ class KeyLocks:
                 entry[1] -= 1
                 if entry[1] == 0:
                     del self._keys[key]
+
+
+# Workspace graphs being deleted or deleted (B10.1): no runtime of theirs may
+# be installed. Marked before a workspace's runtimes are stopped, so a start,
+# refresh or startup loading under way installs nothing afterwards (each
+# registry checks under its own lock, where it installs); cleared when the
+# delete fails, or when a workspace with that graph is created again.
+_closed_lock = threading.Lock()
+_closed_workspaces: set[str] = set()
+
+
+def close_workspace(graph_uri: str) -> None:
+    """Refuse every runtime of workspace ``graph_uri`` from now on."""
+    with _closed_lock:
+        _closed_workspaces.add(str(graph_uri))
+
+
+def reopen_workspace(graph_uri: str) -> None:
+    """Let runtimes of workspace ``graph_uri`` be installed again."""
+    with _closed_lock:
+        _closed_workspaces.discard(str(graph_uri))
+
+
+def workspace_closed(graph_uri: str) -> bool:
+    """Whether workspace ``graph_uri`` is being deleted or was deleted."""
+    with _closed_lock:
+        return str(graph_uri) in _closed_workspaces

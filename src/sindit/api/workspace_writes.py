@@ -18,7 +18,10 @@ import functools
 import threading
 from collections import deque
 
+from fastapi import HTTPException
 from fastapi.concurrency import run_in_threadpool
+
+from sindit.util.runtime_registry import workspace_closed
 
 
 class WorkspaceWriteLock:
@@ -81,11 +84,25 @@ def workspace_write_lock(workspace_uri: str) -> WorkspaceWriteLock:
         return _locks.setdefault(workspace_uri, WorkspaceWriteLock())
 
 
-def one_write_per_workspace(route):
+def one_write_per_workspace(route=None, *, refuse_deleted: bool = True):
     """Run the blocking ``route`` (called with a ``workspace:
     RequestWorkspace`` keyword argument, as FastAPI does) in the thread pool
     under its workspace's write lock, waiting for the lock on the event
-    loop."""
+    loop.
+
+    A request whose workspace was deleted while it waited for the lock
+    answers 403, as one naming that workspace afterwards does, and changes
+    nothing (B10.1), unless ``refuse_deleted`` is false (the delete itself:
+    ``@one_write_per_workspace(refuse_deleted=False)``)."""
+    if route is None:
+        return functools.partial(one_write_per_workspace, refuse_deleted=refuse_deleted)
+
+    def refuse_if_deleted(uri: str) -> None:
+        if refuse_deleted and workspace_closed(uri):
+            # Imported here: this module needs no app to be imported.
+            from sindit.api.authentication_endpoints import UNKNOWN_WORKSPACE
+
+            raise HTTPException(status_code=403, detail=UNKNOWN_WORKSPACE)
 
     @functools.wraps(route)
     async def locked(*args, **kwargs):
@@ -101,6 +118,7 @@ def one_write_per_workspace(route):
             if not claim.acquire(blocking=False):
                 return None
             try:
+                refuse_if_deleted(kwargs["workspace"].uri)
                 return route(*args, **kwargs)
             finally:
                 lock.release()

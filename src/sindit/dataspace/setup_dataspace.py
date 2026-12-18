@@ -16,6 +16,9 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
+    GraphDBQueryError,
+)
 from sindit.dataspace.connector_dataspace import DataspaceConnector, _extract_node_uris
 from sindit.initialize_vault import (
     UnresolvedSecret,
@@ -26,6 +29,7 @@ from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import log_error, logger
 from sindit.util.outbound import DestinationRefused, check_url
+from sindit.util.runtime_registry import workspace_closed
 
 # Active dataspace connectors keyed by ``"<workspace_uri>::<node_uri>"``.
 # The composite key is required because different users / workspaces may create
@@ -369,7 +373,16 @@ def _update_dataspace_locked(
         return None
 
     with _lock:
-        dataspace_connectors[key] = connector
+        # A workspace being deleted gets no connector (B10.1).
+        closed = workspace_closed(kg_connector.get_graph_uri())
+        if not closed:
+            dataspace_connectors[key] = connector
+    if closed:
+        try:
+            connector.stop(no_update_connection_status=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
     _initial_sync(connector, node, key)
     return connector
 
@@ -471,6 +484,54 @@ def take_down_dataspace(
         )
         return listed
     return connector.withdraw_offers(listed)
+
+
+def take_down_workspace_dataspaces(
+    username: str | None, *, kg_connector: SINDITKGConnector
+) -> None:
+    """Take down every dataspace of ``kg_connector``'s workspace before the
+    workspace is deleted (B10.1), each as ``DELETE /dataspace/management``
+    does (:func:`take_down_dataspace`, under its lock: connector stopped,
+    offers withdrawn, agreements kept), without loading or syncing them: the
+    dataspaces stored in the workspace and those running for it. Then the
+    workspace's dataspaces count as gone, so callbacks that name no
+    workspace are not held up by them. Call after ``close_workspace``. If
+    the stored dataspaces cannot be listed, raises ``GraphDBQueryError``
+    before anything is taken down; an offer that could not be withdrawn is
+    logged, and the delete goes on."""
+    require_vault_owner(username)
+    workspace_uri = kg_connector.get_graph_uri()
+    stored = _list_dataspace_uris(kg_connector)
+    if stored is None:
+        raise GraphDBQueryError("The workspace's dataspaces could not be listed")
+    prefix = f"{workspace_uri}::"
+    with _lock:
+        running = [
+            k[len(prefix) :] for k in dataspace_connectors if k.startswith(prefix)
+        ]
+    for node_uri in dict.fromkeys(stored + running):
+        with dataspace_lock(workspace_uri, node_uri):
+            try:
+                node = kg_connector.get_dataspace_node_by_uri(node_uri)
+            except NodeNotFound:
+                node = None
+            if isinstance(node, DataspaceManagement):
+                left = take_down_dataspace(node, username, kg_connector=kg_connector)
+                if left:
+                    logger.warning(
+                        "Dataspace %s: %d offer(s) may still be in its EDC after "
+                        "its workspace was deleted",
+                        node_uri,
+                        len(left),
+                    )
+            else:
+                remove_dataspace_node(node_uri, workspace_uri=workspace_uri)
+            forget_dataspace(workspace_uri, node_uri)
+    with _lock:
+        _initialized_workspaces.discard(workspace_uri)
+        _not_started.pop(workspace_uri, None)
+        _lazy_retry_at.pop(workspace_uri, None)
+        _unlisted_workspaces.discard(workspace_uri)
 
 
 # --------------------------------------------------------------------- init

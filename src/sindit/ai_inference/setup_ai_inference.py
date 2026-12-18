@@ -43,7 +43,12 @@ from sindit.initialize_vault import (
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.runtime_registry import KeyLocks, Tickets, registry_key
+from sindit.util.runtime_registry import (
+    KeyLocks,
+    Tickets,
+    registry_key,
+    workspace_closed,
+)
 from sindit.util.log import log_error, logger
 from sindit.util.outbound import DestinationRefused
 
@@ -294,13 +299,19 @@ def update_deployment_invoker(
     return None
 
 
-def _replace_deployment(key, invoker, refused: bool = False) -> None:
+def _replace_deployment(key, invoker, refused: bool = False) -> bool:
     """Install ``invoker`` (None: none) as deployment ``key``'s, attach the
     property invokers waiting for it, and stop the one it replaces. The
     registry lock is held only for the swap; the old invoker is stopped
-    after it, and before the new one starts (B6.9)."""
+    after it, and before the new one starts (B6.9). False if ``invoker`` was
+    not installed: its workspace is being deleted (B10.1)."""
     with _registry_lock:
         taken_out = _tear_down_deployment(key, keep_properties=True)
+        if invoker is not None and workspace_closed(key[0]):
+            invoker = None  # not started: nothing to stop
+            installed = False
+        else:
+            installed = True
         if refused:
             _refused_deployments.add(key)
         if invoker is not None:
@@ -318,6 +329,7 @@ def _replace_deployment(key, invoker, refused: bool = False) -> None:
                         ai_inference_properties[prop_key] = prop_invoker
     # A late answer of the old endpoint is not stored once this returns.
     _release(taken_out)
+    return installed
 
 
 def _update_deployment(
@@ -396,7 +408,8 @@ def _update_deployment(
 
     # The old invoker stops; its property invokers are rebuilt for the new
     # one (a late answer of the old endpoint is not stored).
-    _replace_deployment(key, invoker)
+    if not _replace_deployment(key, invoker):
+        return None  # never started: its workspace is being deleted
     try:
         invoker.start()
     except Exception as exc:
@@ -428,6 +441,36 @@ def remove_deployment_invoker(
     finally:
         _tickets.release(key, ticket)
     return removed
+
+
+def stop_workspace_invokers(graph_uri: str) -> None:
+    """Stop and forget every AI invoker of workspace ``graph_uri`` (its
+    delete, B10.1), as ``remove_deployment_invoker`` does for one deployment:
+    each deployment under a ticket and its lock, so a request still queued
+    for it does nothing and one running has ended first; property invokers
+    with their deployment, any other one (and waiting ones) after. Call after
+    ``close_workspace``: then nothing of the workspace is installed again.
+    No status is written."""
+    with _registry_lock:
+        deployment_keys = [key for key in ai_model_invokers if key[0] == graph_uri]
+    for key in deployment_keys:
+        ticket = _tickets.take(key)
+        try:
+            with _tickets.lock(key):
+                with _registry_lock:
+                    taken_out = _tear_down_deployment(key, keep_properties=False)
+                _release(taken_out)
+        finally:
+            _tickets.release(key, ticket)
+    with _registry_lock:
+        taken_out = []
+        for key in [key for key in ai_inference_properties if key[0] == graph_uri]:
+            taken_out.append(_take_out(ai_inference_properties.pop(key)))
+        for key in [key for key in _orphaned_properties if key[0] == graph_uri]:
+            del _orphaned_properties[key]
+        for key in [key for key in _refused_deployments if key[0] == graph_uri]:
+            _refused_deployments.discard(key)
+    _release(taken_out)
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +583,10 @@ def _update_inference_property(
                 return current
             del ai_inference_properties[key]
             taken_out.append(_take_out(current, detach=True))
+        if workspace_closed(key[0]):
+            # Its workspace is being deleted (B10.1).
+            _orphaned_properties.pop(key, None)
+            return None
         if invoker is None:
             logger.warning(
                 "update_inference_property_node: no active invoker for deployment %s",

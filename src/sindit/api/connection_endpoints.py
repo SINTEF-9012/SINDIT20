@@ -110,6 +110,23 @@ def _begin_refresh(workspace: RequestWorkspace, detail: str) -> tuple[str, str]:
     return key
 
 
+def reserve_refreshes(username: str, graph_uri: str) -> bool:
+    """Count a refresh of ``username`` in workspace ``graph_uri`` as running
+    while the workspace is deleted (B10.1), so none starts meanwhile; False
+    (nothing reserved) if one runs. Ended by :func:`end_reserved_refreshes`."""
+    key = (username, graph_uri)
+    with _refresh_lock:
+        if key in _refreshes_running:
+            return False
+        _refreshes_running.add(key)
+    return True
+
+
+def end_reserved_refreshes(username: str, graph_uri: str) -> None:
+    with _refresh_lock:
+        _refreshes_running.discard((username, graph_uri))
+
+
 def _collecting(collected: list, refresh) -> None:
     with collect_queued_work(collected):
         refresh()

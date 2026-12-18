@@ -1,0 +1,3 @@
+# Remove a workspace's named graph with every triple in it (B10.1). SILENT:
+# a graph that is gone already (a retry of the delete) is no error.
+DROP SILENT GRAPH [graph_uri]
