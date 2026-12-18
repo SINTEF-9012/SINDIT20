@@ -110,11 +110,14 @@ def id_for_log(edc_id: Any) -> str:
 
 
 def path_for_log(path: str) -> str:
-    """A management API path with every id in it through :func:`id_for_log`."""
-    return "/".join(
-        segment if segment in _API_WORDS else id_for_log(segment)
-        for segment in str(path).split("/")
-    )
+    """A management API path with the id in it through :func:`id_for_log`:
+    everything after the API's words, as one id (``/v3/assets/<id>``), so
+    an id with a ``/`` gets the reference the connector's lines give it."""
+    segments = str(path).split("/")
+    for i, segment in enumerate(segments):
+        if segment not in _API_WORDS:
+            return "/".join(segments[:i] + [id_for_log("/".join(segments[i:]))])
+    return str(path)
 
 
 def _sindit_query_params(asset: Any) -> dict[str, list[str]] | None:

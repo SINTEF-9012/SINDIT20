@@ -290,7 +290,7 @@ def test_edc_ids_it_did_not_make_are_logged_by_reference(monkeypatch, caplog):
     asset with a URI as its id whose read fails (the client's error text is
     logged too), name no username."""
     from sindit.dataspace import connector_dataspace
-    from sindit.dataspace.edc_mapping import id_for_log
+    from sindit.dataspace.edc_mapping import id_for_log, path_for_log
 
     dataspace = PREFIX + "smoke-dataspace"
     node = PREFIX + "ntl-climate-chamber-cc01"
@@ -319,6 +319,8 @@ def test_edc_ids_it_did_not_make_are_logged_by_reference(monkeypatch, caplog):
     assert USERNAME not in logged and WORKSPACE not in logged
     asset_id = edc_test.edc_asset_id(node, dataspace, PREFIX.rstrip("/"))
     assert id_for_log(asset_id) == asset_id
+    assert path_for_log("/v3/assets/" + asset_id) == "/v3/assets/" + asset_id
+    assert path_for_log("/v3/assets/" + node) == "/v3/assets/" + id_for_log(node)
 
 
 def test_ai_invoker_threads_are_named_by_reference():
