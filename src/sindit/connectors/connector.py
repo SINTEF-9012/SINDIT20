@@ -4,7 +4,7 @@ from datetime import datetime
 import json
 import threading
 from sindit.common.semantic_knowledge_graph.rdf_model import RDFModel, URIRefNode
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 
 
@@ -52,7 +52,11 @@ class Connector:
         if self.observers_lock is None:
             self.observers_lock = threading.Lock() """
 
-        logger.info(f"Attaching property {property.uri} to connector {self.uri}")
+        logger.info(
+            "Attaching property %s to connector %s",
+            node_ref(property.uri),
+            node_ref(self.uri),
+        )
         self.observers_lock.acquire()
         try:
             if property.uri not in self._observers:
@@ -72,7 +76,7 @@ class Connector:
         """
         Detach a property from the connector.
         """
-        logger.info(f"Detaching {property.uri} from {self}")
+        logger.info(f"Detaching {node_ref(property.uri)} from {node_ref(self.uri)}")
 
         self.observers_lock.acquire()
         try:
@@ -92,7 +96,7 @@ class Connector:
         """
         Notify all attached properties.
         """
-        logger.debug(f"Node {self.uri} notifies all attached properties")
+        logger.debug(f"Node {node_ref(self.uri)} notifies all attached properties")
         self.observers_lock.acquire()
 
         try:
@@ -101,7 +105,9 @@ class Connector:
                     try:
                         observer.update_value(self, **kwargs)
                     except Exception as e:
-                        log_error("Failed to notify observer %s", e, observer.uri)
+                        log_error(
+                            "Failed to notify observer %s", e, node_ref(observer.uri)
+                        )
 
         finally:
             self.observers_lock.release()
@@ -193,7 +199,7 @@ class Property(ABC):
             try:
                 node = self.kg_connector.load_node_by_uri(uri)
             except Exception as e:
-                log_error("Failed to load node %s", e, uri)
+                log_error("Failed to load node %s", e, node_ref(uri))
                 if raise_errors:
                     raise
             if node is None and raise_errors:
@@ -239,17 +245,21 @@ class Property(ABC):
                         match_text={"propertyDataType": data_type},
                     )
                     logger.debug(
-                        f"Property {uri} saved to KG with value type: {type(value)}"
+                        "Property %s saved to KG with value type: %s",
+                        node_ref(uri),
+                        type(value),
                     )
                 except Exception as e:
-                    log_error("Failed to save node %s to KG", e, uri)
+                    log_error("Failed to save node %s to KG", e, node_ref(uri))
                     if raise_errors:
                         raise
 
             # Values may be personal data: only their type is logged.
             logger.debug(
-                f"Property {uri} updated with a {type(value).__name__} value, "
-                f"timestamp {timestamp}"
+                "Property %s updated with a %s value, timestamp %s",
+                node_ref(uri),
+                type(value).__name__,
+                timestamp,
             )
 
             self.value = value

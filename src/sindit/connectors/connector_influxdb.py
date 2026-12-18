@@ -5,7 +5,7 @@ from influxdb_client import InfluxDBClient
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util import outbound
-from sindit.util.log import log_error, logger, redact_url
+from sindit.util.log import log_error, logger, node_ref, redact_url
 
 from sindit.connectors.connector_factory import ObjectBuilder
 from sindit.connectors.connector_factory import connector_factory
@@ -143,13 +143,13 @@ class InfluxDBConnector(Connector):
                 log_error(
                     "Connector %s could not close its client",
                     e,
-                    self.uri,
+                    node_ref(self.uri),
                     level=logging.DEBUG,
                 )
         if not kwargs.get("no_update_connection_status"):
             self.update_connection_status(False)
 
-        logger.info(f"Connector {self.uri} disconnected from InfluxDB")
+        logger.info(f"Connector {node_ref(self.uri)} disconnected from InfluxDB")
 
     def start(self, **kwargs):
         """Instantiate a connection to the InfluxDB server.
@@ -187,7 +187,7 @@ class InfluxDBConnector(Connector):
         if self.client.ping():
             logger.info(
                 "Connector %s successfully connected to InfluxDB %s",
-                self.uri,
+                node_ref(self.uri),
                 redact_url(f"{self.host}:{self.port}"),
             )
             self.update_connection_status(True)
@@ -389,11 +389,13 @@ class InfluxDBConnector(Connector):
             stop_event = self._stop_event
         while not stop_event.is_set():
             try:
-                logger.debug(f"InfluxDB node {self.uri} updating property")
+                logger.debug(f"InfluxDB node {node_ref(self.uri)} updating property")
                 self.notify()
             except Exception as e:
                 log_error(
-                    "InfluxDB connector %s: error updating its properties", e, self.uri
+                    "InfluxDB connector %s: error updating its properties",
+                    e,
+                    node_ref(self.uri),
                 )
             stop_event.wait(self.update_interval)
 

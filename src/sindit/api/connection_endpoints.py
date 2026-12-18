@@ -15,7 +15,7 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
 
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.api.api import app
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
@@ -369,7 +369,7 @@ def refresh_connection_by_uri(
     background_tasks.add_task(
         _refresh_task(
             key,
-            f"refresh of connection {connection_uri} (replace={replace})",
+            f"refresh of connection {node_ref(connection_uri)} (replace={replace})",
             refresh,
             workspace.kg.get_graph_uri(),
         )
@@ -464,7 +464,7 @@ def refresh_property_by_uri(
     background_tasks.add_task(
         _refresh_task(
             key,
-            f"refresh of property {property_uri} (replace={replace})",
+            f"refresh of property {node_ref(property_uri)} (replace={replace})",
             refresh,
             workspace.kg.get_graph_uri(),
         )

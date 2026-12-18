@@ -49,7 +49,7 @@ from sindit.util.runtime_registry import (
     registry_key,
     workspace_gone,
 )
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.util.outbound import DestinationRefused
 
 # ---------------------------------------------------------------------------
@@ -159,7 +159,12 @@ def _stop_quietly(invoker) -> None:
     try:
         invoker.stop(no_update_connection_status=True)
     except Exception as exc:
-        log_error("Could not stop AI invoker %s", exc, invoker.uri, level=logging.DEBUG)
+        log_error(
+            "Could not stop AI invoker %s",
+            exc,
+            node_ref(invoker.uri),
+            level=logging.DEBUG,
+        )
 
 
 def _take_out(prop_invoker, detach: bool = False):
@@ -206,7 +211,9 @@ def _set_inactive(uri: str, kg: SINDITKGConnector) -> None:
             False,
         )
     except Exception as exc:
-        log_error("AI deployment %s: could not store isActive=False", exc, uri)
+        log_error(
+            "AI deployment %s: could not store isActive=False", exc, node_ref(uri)
+        )
 
 
 def _tear_down_deployment(key: tuple[str, str], keep_properties: bool) -> list:
@@ -234,7 +241,7 @@ def _tear_down_deployment(key: tuple[str, str], keep_properties: bool) -> list:
     def stop():
         _retire(old)
         _stop_quietly(old)
-        logger.info("AI invoker %s stopped", key[1])
+        logger.info("AI invoker %s stopped", node_ref(key[1]))
 
     return [stop] + taken_out
 
@@ -293,7 +300,11 @@ def update_deployment_invoker(
         try:
             _update()
         except Exception as exc:
-            log_error("update_deployment_invoker (async): failed for %s", exc, key[1])
+            log_error(
+                "update_deployment_invoker (async): failed for %s",
+                exc,
+                node_ref(key[1]),
+            )
 
     _pool.submit(_update_logged)
     return None
@@ -379,7 +390,7 @@ def _update_deployment(
         log_error(
             "update_deployment_invoker: no invoker for %s",
             exc,
-            node_uri,
+            node_ref(node_uri),
             level=logging.WARNING,
         )
         _replace_deployment(key, None)
@@ -402,7 +413,7 @@ def _update_deployment(
         log_error(
             "update_deployment_invoker: no invoker for %s",
             exc,
-            node_uri,
+            node_ref(node_uri),
             level=logging.WARNING,
         )
         _replace_deployment(key, None, refused=True)
@@ -417,7 +428,9 @@ def _update_deployment(
         invoker.start()
     except Exception as exc:
         log_error(
-            "update_deployment_invoker: failed to start invoker for %s", exc, node_uri
+            "update_deployment_invoker: failed to start invoker for %s",
+            exc,
+            node_ref(node_uri),
         )
         _set_inactive(node_uri, kg)
 
@@ -558,7 +571,7 @@ def _update_inference_property(
             logger.debug(
                 "update_inference_property_node: %s has no inferenceDeployment, "
                 "skipping",
-                node_uri,
+                node_ref(node_uri),
             )
             return None
         deployment_key = registry_key(kg, deployment_uri)
@@ -595,7 +608,7 @@ def _update_inference_property(
         if invoker is None:
             logger.warning(
                 "update_inference_property_node: no active invoker for deployment %s",
-                deployment_uri,
+                node_ref(deployment_uri),
             )
             _orphaned_properties[key] = deployment_uri
             return None

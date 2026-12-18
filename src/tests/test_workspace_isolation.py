@@ -86,7 +86,7 @@ from sindit.knowledge_graph.relationship_model import (
     ConnectedToRelationship,
 )
 from sindit.util.datetime_util import get_current_local_time
-from sindit.util.log import account_ref
+from sindit.util.log import account_ref, node_ref
 from sindit.util.runtime_registry import Tickets
 
 PASSWORD = "only-for-this-test"
@@ -3146,7 +3146,9 @@ def test_a_retired_connector_stops_when_a_property_cleanup_raises(
     assert cleanups == [teardown]
     if teardown == "shutdown":
         assert any(
-            record.getMessage().startswith(f"Could not stop connector {CONNECTION}")
+            record.getMessage().startswith(
+                f"Could not stop connector {node_ref(CONNECTION)}"
+            )
             and "RuntimeError" in record.getMessage()
             for record in caplog.records
         )

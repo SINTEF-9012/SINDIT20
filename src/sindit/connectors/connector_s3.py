@@ -2,7 +2,7 @@ from sindit.connectors.connector import Connector
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util import outbound
-from sindit.util.log import log_error, logger, redact_url
+from sindit.util.log import log_error, logger, node_ref, redact_url
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -213,7 +213,7 @@ class S3Connector(Connector):
             self.thread.daemon = True
             self.thread.start()
         except Exception as e:
-            log_error("S3 connector %s: client not started", e, self.uri)
+            log_error("S3 connector %s: client not started", e, node_ref(self.uri))
             self._set_connection_status(False, **kwargs)
 
     def check_destination(self) -> None:
@@ -231,7 +231,7 @@ class S3Connector(Connector):
                 log_error(
                     "Connector %s could not close its client",
                     e,
-                    self.uri,
+                    node_ref(self.uri),
                     level=logging.DEBUG,
                 )
         self._set_connection_status(False, **kwargs)
@@ -239,7 +239,7 @@ class S3Connector(Connector):
             self._stop_event.set()
             self.thread.join()
             self.thread = None
-        logger.info(f"S3 connector {self.uri} stopped")
+        logger.info(f"S3 connector {node_ref(self.uri)} stopped")
 
     def list_buckets(self):
         """
@@ -380,7 +380,7 @@ class S3Connector(Connector):
                     ExpiresIn=expiration,
                 )
         except ClientError as e:
-            log_error("S3 connector %s: no upload URL", e, self.uri)
+            log_error("S3 connector %s: no upload URL", e, node_ref(self.uri))
             return None
 
         return response
@@ -391,10 +391,16 @@ class S3Connector(Connector):
         """
         while not self._stop_event.is_set():
             try:
-                logger.debug(f"S3 Connector node {self.uri} updating property")
+                logger.debug(
+                    f"S3 Connector node {node_ref(self.uri)} updating property"
+                )
                 self.notify()
             except Exception as e:
-                log_error("S3 connector %s: error updating its properties", e, self.uri)
+                log_error(
+                    "S3 connector %s: error updating its properties",
+                    e,
+                    node_ref(self.uri),
+                )
             self._stop_event.wait(self.expiration)
 
 

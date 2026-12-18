@@ -193,3 +193,16 @@ def account_ref(username: str) -> str:
     first 12 hex digits of its SHA-256 (docs/api.md: 'Usernames and workspace
     graphs'). Logs name an account by it, never by its username."""
     return hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
+
+
+def node_ref(uri) -> str:
+    """A short reference to the node *uri* for the log (a connection, a
+    property, an AI node, a dataspace): the first 12 hex digits of the
+    SHA-256 of the URI as text, as ``account_ref`` (docs/api.md: 'Usernames
+    and workspace graphs'). Clients build node URIs from their workspace's
+    prefix, which holds the username and the workspace name, so logs name a
+    node by it, never by its URI (B12.1); the same URI gives the same
+    reference in every line."""
+    if uri is None:
+        return "<none>"
+    return hashlib.sha256(str(uri).encode("utf-8")).hexdigest()[:12]

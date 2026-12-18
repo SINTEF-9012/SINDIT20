@@ -47,7 +47,7 @@ from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util import outbound
-from sindit.util.log import log_error, logger, redact_url
+from sindit.util.log import log_error, logger, node_ref, redact_url
 
 # Polls of one deployment's properties that run at the same time: a slow
 # model call of one property does not hold up the others (BE-41).
@@ -116,7 +116,7 @@ class AIModelInvoker(Connector):
 
     def _new_executor(self) -> ThreadPoolExecutor:
         return ThreadPoolExecutor(
-            max_workers=POLL_WORKERS, thread_name_prefix=f"ai-poll-{self.uri}"
+            max_workers=POLL_WORKERS, thread_name_prefix=f"ai-poll-{node_ref(self.uri)}"
         )
 
     def start(self, **kwargs) -> None:
@@ -133,11 +133,11 @@ class AIModelInvoker(Connector):
 
         self.thread = threading.Thread(
             target=self._poll_loop,
-            name=f"ai-invoker-{self.uri}",
+            name=f"ai-invoker-{node_ref(self.uri)}",
             daemon=True,
         )
         self.thread.start()
-        logger.info("AIModelInvoker started for deployment %s", self.uri)
+        logger.info("AIModelInvoker started for deployment %s", node_ref(self.uri))
 
     def stop(self, **kwargs) -> None:
         """Stop background polling and mark the deployment as inactive."""
@@ -154,7 +154,7 @@ class AIModelInvoker(Connector):
         if not no_update:
             self._persist_is_active(False)
 
-        logger.info("AIModelInvoker stopped for deployment %s", self.uri)
+        logger.info("AIModelInvoker stopped for deployment %s", node_ref(self.uri))
 
     def _poll_loop(self) -> None:
         """Background thread: start a poll of each attached property that is
@@ -167,7 +167,7 @@ class AIModelInvoker(Connector):
             try:
                 wait = self._poll_due()
             except Exception as exc:
-                log_error("AIModelInvoker %s: poll error", exc, self.uri)
+                log_error("AIModelInvoker %s: poll error", exc, node_ref(self.uri))
                 wait = self.update_interval
             if self._stop_event.is_set():
                 break
@@ -226,11 +226,18 @@ class AIModelInvoker(Connector):
                 # Detached or replaced (or this invoker) while queued: no
                 # model call.
                 return
-            logger.debug("AIModelInvoker %s: notifying %s", self.uri, observer.uri)
+            logger.debug(
+                "AIModelInvoker %s: notifying %s",
+                node_ref(self.uri),
+                node_ref(observer.uri),
+            )
             observer.update_value(self)
         except Exception as exc:
             log_error(
-                "AIModelInvoker %s: failed to notify %s", exc, self.uri, observer.uri
+                "AIModelInvoker %s: failed to notify %s",
+                exc,
+                node_ref(self.uri),
+                node_ref(observer.uri),
             )
         finally:
             interval = getattr(observer, "update_interval", None)
@@ -283,7 +290,9 @@ class AIModelInvoker(Connector):
         payload = self._build_payload(endpoint_type, input_data)
 
         # Without a query: it can hold the endpoint's key (BE-31).
-        logger.debug("AIModelInvoker %s: POST %s", self.uri, redact_url(endpoint_url))
+        logger.debug(
+            "AIModelInvoker %s: POST %s", node_ref(self.uri), redact_url(endpoint_url)
+        )
         # Only to an allowed address, checked when connecting; a redirect is
         # not followed: it could lead anywhere, and the answer is stored and
         # returned to the user (BE-69).
@@ -409,7 +418,7 @@ class AIModelInvoker(Connector):
             log_error(
                 "AIModelInvoker %s: could not persist isActive=%s",
                 exc,
-                self.uri,
+                node_ref(self.uri),
                 is_active,
                 level=logging.WARNING,
             )

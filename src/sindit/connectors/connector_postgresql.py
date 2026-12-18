@@ -5,7 +5,7 @@ import psycopg2
 from sindit.connectors.connector import Connector
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util import outbound
-from sindit.util.log import LogSafe, log_error, logger
+from sindit.util.log import LogSafe, log_error, logger, node_ref
 from sindit.connectors.connector_factory import ObjectBuilder, connector_factory
 
 
@@ -302,7 +302,9 @@ class PostgreSQLConnector(Connector):
         self._stored_status = None
         connection = self._try_connect("could not connect")
         if connection is not None:
-            logger.info(f"Connector {self.uri} successfully connected to PostgreSQL")
+            logger.info(
+                f"Connector {node_ref(self.uri)} successfully connected to PostgreSQL"
+            )
         with self._connection_lock:
             self.connection = connection
         self._report(stop_event, connection is not None)
@@ -340,7 +342,7 @@ class PostgreSQLConnector(Connector):
         if not kwargs.get("no_update_connection_status"):
             self.update_connection_status(False)
 
-        logger.info(f"Connector {self.uri} disconnected from PostgreSQL")
+        logger.info(f"Connector {node_ref(self.uri)} disconnected from PostgreSQL")
 
     def query(self, query_str, params=None):
         """Execute a read query on the PostgreSQL database (``read``).
@@ -427,7 +429,8 @@ class PostgreSQLConnector(Connector):
             raise
         except Exception as e:
             logger.error(
-                f"Connector {self.uri} {failure} to PostgreSQL " f"({type(e).__name__})"
+                f"Connector {node_ref(self.uri)} {failure} to PostgreSQL "
+                f"({type(e).__name__})"
             )
             return None
 
@@ -438,7 +441,7 @@ class PostgreSQLConnector(Connector):
             connection.close()
         except Exception as e:
             logger.debug(
-                f"Connector {self.uri} could not close a connection "
+                f"Connector {node_ref(self.uri)} could not close a connection "
                 f"({type(e).__name__})"
             )
 
@@ -451,7 +454,9 @@ class PostgreSQLConnector(Connector):
                 cursor.execute("SELECT 1")
         except Exception as e:
             logger.debug(
-                f"Connector {self.uri} connection check failed ({type(e).__name__})"
+                "Connector %s connection check failed (%s)",
+                node_ref(self.uri),
+                type(e).__name__,
             )
             return False
         return not connection.closed
@@ -478,7 +483,7 @@ class PostgreSQLConnector(Connector):
                 self.kg_connector.set_connection_status(self.uri, is_connected)
             except Exception as e:
                 logger.error(
-                    f"Connector {self.uri} could not store its status "
+                    f"Connector {node_ref(self.uri)} could not store its status "
                     f"({type(e).__name__}); tried again on the next poll"
                 )
                 return
@@ -500,7 +505,7 @@ class PostgreSQLConnector(Connector):
             while not stop_event.is_set():
                 if connection is not None and not self._usable(connection):
                     logger.warning(
-                        f"Connector {self.uri} lost its PostgreSQL connection"
+                        f"Connector {node_ref(self.uri)} lost its PostgreSQL connection"
                     )
                     self._publish(stop_event, None)
                     self._close(connection)
@@ -511,11 +516,13 @@ class PostgreSQLConnector(Connector):
                         connection = self._try_connect("could not reconnect")
                     except outbound.DestinationRefused as e:
                         # Polling ends; a refresh or save builds it again.
-                        log_error("Connector %s stopped polling", e, self.uri)
+                        log_error("Connector %s stopped polling", e, node_ref(self.uri))
                         self._report(stop_event, False)
                         break
                     if connection is not None:
-                        logger.info(f"Connector {self.uri} reconnected to PostgreSQL")
+                        logger.info(
+                            f"Connector {node_ref(self.uri)} reconnected to PostgreSQL"
+                        )
                         self._publish(stop_event, connection)
                 tried = False
                 self._report(stop_event, connection is not None)
@@ -530,13 +537,15 @@ class PostgreSQLConnector(Connector):
                     delay = self.reconnect_delay
                     wait = self.update_interval
                     try:
-                        logger.debug(f"PostgreSQL node {self.uri} updating property")
+                        logger.debug(
+                            f"PostgreSQL node {node_ref(self.uri)} updating property"
+                        )
                         self.notify()
                     except Exception as e:
                         log_error(
                             "PostgreSQL connector %s: error updating its properties",
                             e,
-                            self.uri,
+                            node_ref(self.uri),
                         )
                 stop_event.wait(wait)
         finally:

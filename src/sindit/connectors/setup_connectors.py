@@ -18,7 +18,7 @@ from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.runtime_registry import Tickets, registry_key, workspace_gone
-from sindit.util.log import account_ref, log_error, logger
+from sindit.util.log import account_ref, log_error, logger, node_ref
 from sindit.util.outbound import DestinationRefused
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
@@ -172,7 +172,12 @@ def _stop_quietly(connector) -> None:
     try:
         connector.stop(no_update_connection_status=True)
     except Exception as e:
-        log_error("Could not stop connector %s", e, connector.uri, level=logging.DEBUG)
+        log_error(
+            "Could not stop connector %s",
+            e,
+            node_ref(connector.uri),
+            level=logging.DEBUG,
+        )
 
 
 # Set by the app's shutdown, cleared by its startup (B7.3): no connector
@@ -212,7 +217,7 @@ def stop_all_connectors() -> None:
             try:
                 _retire_connector(key, connector)
             except Exception as e:  # noqa: BLE001
-                log_error("Could not stop connector %s", e, connector.uri)
+                log_error("Could not stop connector %s", e, node_ref(connector.uri))
 
 
 def stop_workspace_connectors(graph_uri: str) -> None:
@@ -315,7 +320,7 @@ def update_property_node(
         else:
             _pending_update(_property_updates, key, ended)
     if ticket is None:
-        logger.debug(f"Property {node.uri} is being updated already")
+        logger.debug(f"Property {node_ref(node.uri)} is being updated already")
         return None
     _collect(ended)
 
@@ -342,7 +347,7 @@ def update_property_node(
         except Exception as e:
             # The route has answered already: the log is where it shows
             # (BE-49).
-            log_error("Error updating property %s", e, key[1])
+            log_error("Error updating property %s", e, node_ref(key[1]))
 
     _submit(_update_logged)
     return None  # Async operations don't return the property immediately
@@ -523,7 +528,7 @@ def _restore_orphans(
                 reload=True,
             )
         except Exception as e:
-            log_error("Property %s not rebuilt", e, uri)
+            log_error("Property %s not rebuilt", e, node_ref(uri))
 
 
 # TODO: Add support for other types of properties here
@@ -783,9 +788,9 @@ def _update_connection(
         if isinstance(e, (UnresolvedSecret, DestinationRefused)):
             # Its text (LogSafe) names the secret path, never the secret,
             # and no destination address.
-            log_error("Connection %s not created", e, node.uri)
+            log_error("Connection %s not created", e, node_ref(node.uri))
         else:
-            log_error("Error updating connection node %s", e, node.uri)
+            log_error("Error updating connection node %s", e, node_ref(node.uri))
         with _registry_lock:
             if not _connection_tickets.is_current(key, ticket):
                 return None  # a newer update decides
@@ -806,7 +811,10 @@ def _update_connection(
             except Exception as err:
                 status_error = err
         if old is not None:
-            logger.info(f"Connection {node.uri} stopped: its replacement was not built")
+            logger.info(
+                "Connection %s stopped: its replacement was not built",
+                node_ref(node.uri),
+            )
             _retire_connector(key, old)
         if status_error is not None:
             raise status_error
@@ -860,7 +868,7 @@ def _start_connector(
         else:
             connector.start_ended = ended
     if ended is None:
-        logger.debug(f"Connector {connector.uri} is starting already")
+        logger.debug(f"Connector {node_ref(connector.uri)} is starting already")
         return
     _collect(ended)
 
@@ -923,7 +931,9 @@ def _mark_start_failed(key, connector: Connector) -> None:
         # the stored node is read or written back.
         _write_status(connector, False)
     except Exception as e:
-        log_error("Could not mark connector %s as not connected", e, connector.uri)
+        log_error(
+            "Could not mark connector %s as not connected", e, node_ref(connector.uri)
+        )
 
 
 def _start_connector_sync(key, connector: Connector):
@@ -946,13 +956,13 @@ def _start_and_check(key, connector: Connector):
             log_error(
                 "Could not stop connector %s before starting",
                 e,
-                connector.uri,
+                node_ref(connector.uri),
                 level=logging.DEBUG,
             )
 
         connector.start()
     except Exception as e:
-        log_error("Error starting connector %s", e, connector.uri)
+        log_error("Error starting connector %s", e, node_ref(connector.uri))
         _mark_start_failed(key, connector)
     with _registry_lock:
         current = connections.get(key) is connector and not _shut_down.is_set()
@@ -971,7 +981,9 @@ def _start_connector_async(key, connector: Connector, release) -> None:
             with _registry_lock:
                 if connections.get(key) is not connector:
                     return
-            logger.info(f"Starting connector {connector.uri} in background...")
+            logger.info(
+                f"Starting connector {node_ref(connector.uri)} in background..."
+            )
             _start_and_check(key, connector)
         finally:
             release()
@@ -1067,7 +1079,8 @@ def initialize_connections_and_properties(
                     )
             if waiting:
                 logger.info(
-                    f"Property {node.uri} not refreshed: its connection was not built"
+                    "Property %s not refreshed: its connection was not built",
+                    node_ref(node.uri),
                 )
                 continue
         update_property_node(
