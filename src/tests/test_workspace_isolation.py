@@ -3723,6 +3723,7 @@ WRITE_ROUTES = {
     ("POST", "/ai_deployment/deployment"),
     ("POST", "/ai_inference/property"),
     ("POST", "/ai_inference/invoke"),
+    ("DELETE", "/ws/workspace"),
 }
 
 

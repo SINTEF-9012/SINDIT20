@@ -26,6 +26,7 @@ from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
 from sindit.util.log import log_error, logger
 from sindit.util.outbound import DestinationRefused, check_url
+from sindit.util.runtime_registry import workspace_closed, workspace_gone
 
 # Active dataspace connectors keyed by ``"<workspace_uri>::<node_uri>"``.
 # The composite key is required because different users / workspaces may create
@@ -148,11 +149,22 @@ def _settled(workspace_uri: str) -> bool:
     )
 
 
-def _record_started(workspace_uri: str, node_uri: str, gone: bool = False) -> None:
+def _record_started(
+    workspace_uri: str,
+    node_uri: str,
+    gone: bool = False,
+    kg_connector: SINDITKGConnector | None = None,
+) -> None:
     """Record whether the dataspace runs (or is ``gone``, or refused by the
-    outbound policy) after a start."""
+    outbound policy) after a start, made through ``kg_connector``."""
     key = _connector_key(workspace_uri, node_uri)
     with _lock:
+        if (
+            workspace_gone(kg_connector)
+            if kg_connector is not None
+            else workspace_closed(workspace_uri)
+        ):
+            return  # deleted: its delete keeps the record (B10.1)
         uris = _not_started.setdefault(workspace_uri, set())
         if gone or key in dataspace_connectors or key in _refused:
             uris.discard(node_uri)
@@ -304,7 +316,7 @@ def update_dataspace_node(
         try:
             return _update_dataspace_locked(node, replace, username, kg_connector, key)
         finally:
-            _record_started(workspace_uri, node_uri)
+            _record_started(workspace_uri, node_uri, kg_connector=kg_connector)
 
 
 def _update_dataspace_locked(
@@ -316,6 +328,8 @@ def _update_dataspace_locked(
 ) -> DataspaceConnector | None:
     """:func:`update_dataspace_node`, with the dataspace's lock held."""
     node_uri = str(node.uri)
+    if workspace_gone(kg_connector):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     with _lock:
         existing = dataspace_connectors.get(key)
     if existing is not None and not replace:
@@ -330,13 +344,14 @@ def _update_dataspace_locked(
             dataspace_connectors.pop(key, None)
             _incomplete.discard(key)
             # Not running until replaced, in the same step (BE-21).
-            _not_started.setdefault(key.split("::", 1)[0], set()).add(node_uri)
+            if not workspace_gone(kg_connector):
+                _not_started.setdefault(key.split("::", 1)[0], set()).add(node_uri)
 
     # ``isActive`` is system-maintained (set by ``start``/``stop`` and
     # health-check), so we always build & start the connector here. The
     # actual reachability of the EDC determines the persisted status.
     with _lock:
-        if key in _refused:
+        if key in _refused and not workspace_gone(kg_connector):
             # Not running until this attempt ends: callbacks naming no
             # workspace stay closed for its URI meanwhile (BE-21).
             _not_started.setdefault(key.split("::", 1)[0], set()).add(node_uri)
@@ -346,8 +361,7 @@ def _update_dataspace_locked(
     except DestinationRefused as e:
         # Settled: not retried by the startup or the requests' loading.
         log_error("Dataspace %s not started", e, node_uri)
-        with _lock:
-            _refused.add(key)
+        _record_refused(key, kg_connector)
         connector = None
     if connector is None:
         # Nothing runs for this dataspace now (the one it replaced was
@@ -360,8 +374,7 @@ def _update_dataspace_locked(
     except DestinationRefused as e:
         # Its EDC redirected to a refused destination: settled, as above.
         log_error("Dataspace %s not started", e, node_uri)
-        with _lock:
-            _refused.add(key)
+        _record_refused(key, kg_connector)
         _mark_inactive(node_uri, kg_connector)
         return None
     except Exception as e:  # noqa: BLE001
@@ -369,9 +382,26 @@ def _update_dataspace_locked(
         return None
 
     with _lock:
-        dataspace_connectors[key] = connector
+        # A workspace being deleted gets no connector (B10.1).
+        closed = workspace_gone(kg_connector)
+        if not closed:
+            dataspace_connectors[key] = connector
+    if closed:
+        try:
+            connector.stop(no_update_connection_status=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
     _initial_sync(connector, node, key)
     return connector
+
+
+def _record_refused(key: str, kg_connector: SINDITKGConnector) -> None:
+    """Record that the outbound policy refused dataspace ``key``, unless its
+    workspace is being deleted (B10.1)."""
+    with _lock:
+        if not workspace_gone(kg_connector):
+            _refused.add(key)
 
 
 def _initial_sync(connector: DataspaceConnector, node, key: str) -> bool:
@@ -473,6 +503,76 @@ def take_down_dataspace(
     return connector.withdraw_offers(listed)
 
 
+def take_down_workspace_dataspaces(
+    username: str | None, *, kg_connector: SINDITKGConnector
+) -> list[str]:
+    """Take down every dataspace of ``kg_connector``'s workspace before the
+    workspace is deleted (B10.1), each as ``DELETE /dataspace/management``
+    does (:func:`take_down_dataspace`, under its lock: connector stopped,
+    offers withdrawn, agreements kept), without loading or syncing them: the
+    dataspaces stored in the workspace and those running for it. Returns
+    their URIs. They count as not started until the caller has deleted the
+    workspace (:func:`forget_workspace_dataspaces`) or, if that failed,
+    reconciled them (:func:`reconcile_dataspace`), so callbacks that name no
+    workspace stay closed for their URIs meanwhile. Call after
+    ``close_workspace``. A failed read of the stored dataspaces raises (as
+    GraphDB raised it) before anything is taken down; an offer that could not
+    be withdrawn is logged, and the delete goes on."""
+    require_vault_owner(username)
+    workspace_uri = kg_connector.get_graph_uri()
+    stored: list[str] = []
+    while True:
+        page = kg_connector.get_dataspace_node_uris(
+            after=stored[-1] if stored else "", limit=DATASPACE_PAGE_SIZE
+        )
+        stored.extend(str(uri) for uri in page)
+        if len(page) < DATASPACE_PAGE_SIZE:
+            break
+    with _lock:
+        # Its own registry key, as ``dataspaces_listing_nodes`` selects them:
+        # never another workspace's whose graph URI starts with this one's.
+        running = [
+            c.uri
+            for key, c in dataspace_connectors.items()
+            if key == _connector_key(workspace_uri, c.uri)
+        ]
+    uris = list(dict.fromkeys(stored + running))
+    for node_uri in uris:
+        with dataspace_lock(workspace_uri, node_uri):
+            with _lock:
+                _not_started.setdefault(workspace_uri, set()).add(node_uri)
+            try:
+                node = kg_connector.get_dataspace_node_by_uri(node_uri)
+            except NodeNotFound:
+                node = None
+            if isinstance(node, DataspaceManagement):
+                left = take_down_dataspace(node, username, kg_connector=kg_connector)
+                if left:
+                    logger.warning(
+                        "Dataspace %s: %d offer(s) may still be in its EDC after "
+                        "its workspace was deleted",
+                        node_uri,
+                        len(left),
+                    )
+            else:
+                remove_dataspace_node(node_uri, workspace_uri=workspace_uri)
+    return uris
+
+
+def forget_workspace_dataspaces(workspace_uri: str, node_uris: list[str]) -> None:
+    """Forget the dataspaces of a deleted workspace (taken down by
+    :func:`take_down_workspace_dataspaces`) and what is known about the
+    workspace's loading: they no longer hold up callbacks that name no
+    workspace (B10.1)."""
+    for node_uri in node_uris:
+        forget_dataspace(workspace_uri, node_uri)
+    with _lock:
+        _initialized_workspaces.discard(workspace_uri)
+        _not_started.pop(workspace_uri, None)
+        _lazy_retry_at.pop(workspace_uri, None)
+        _unlisted_workspaces.discard(workspace_uri)
+
+
 # --------------------------------------------------------------------- init
 
 
@@ -502,6 +602,8 @@ def load_dataspaces_for_current_graph(
     """
     require_vault_owner(username)
     current_graph = kg_connector.get_graph_uri()
+    if workspace_gone(kg_connector):
+        return  # its workspace was deleted (B10.1)
     with _lock:
         if not force and (
             current_graph in _initialized_workspaces
@@ -513,10 +615,15 @@ def load_dataspaces_for_current_graph(
         # Not read: whatever was loaded before may be out of date; the next
         # request tries again (BE-21).
         with _lock:
-            _initialized_workspaces.discard(current_graph)
-            _lazy_retry_at.pop(current_graph, None)
+            if not workspace_gone(kg_connector):
+                _initialized_workspaces.discard(current_graph)
+                _lazy_retry_at.pop(current_graph, None)
         return
     with _lock:
+        if workspace_gone(kg_connector):
+            # Deleted meanwhile: its outcome says nothing about a workspace
+            # created since with the same graph (B10.1).
+            return
         if not_running:
             _lazy_retry_at[current_graph] = time.monotonic() + LAZY_RETRY_INTERVAL
             _initialized_workspaces.discard(current_graph)
@@ -541,11 +648,15 @@ def start_missing_dataspaces(
     """
     require_vault_owner(username)
     current_graph = kg_connector.get_graph_uri()
+    if workspace_gone(kg_connector):
+        return True  # its workspace was deleted: nothing to start (B10.1)
     not_running = _start_dataspaces(kg_connector, username, replace=False, stop=stop)
     if not_running is None:
         return False
     if not not_running:
         with _lock:
+            if workspace_gone(kg_connector):
+                return True  # deleted meanwhile: records nothing (B10.1)
             _lazy_retry_at.pop(current_graph, None)
             if _settled(current_graph):
                 _initialized_workspaces.add(current_graph)
@@ -656,8 +767,12 @@ def _start_dataspaces(
     them with ``replace``, else those not running). Returns the URIs of those
     that do not run, or ``None`` if the nodes could not be read."""
     current_graph = kg_connector.get_graph_uri()
+    if workspace_gone(kg_connector):
+        return []  # deleted: nothing to start or record (B10.1)
     uris = _list_dataspace_uris(kg_connector, stop)
     with _lock:
+        if workspace_gone(kg_connector):
+            return []
         if uris is None:
             _unlisted_workspaces.add(current_graph)
         else:
@@ -706,7 +821,9 @@ def _start_dataspace(
         finally:
             # Recorded before the lock is released, so a delete that follows
             # is not undone (started, or found gone: not pending).
-            _record_started(current_graph, node_uri, gone=started)
+            _record_started(
+                current_graph, node_uri, gone=started, kg_connector=kg_connector
+            )
 
 
 def _start_dataspace_locked(
@@ -714,6 +831,8 @@ def _start_dataspace_locked(
 ) -> bool:
     """:func:`_start_dataspace`, with the dataspace's lock held."""
     current_graph = kg_connector.get_graph_uri()
+    if workspace_gone(kg_connector):
+        return True  # its workspace was deleted: nothing to start (B10.1)
     key = _connector_key(current_graph, node_uri)
     try:
         node = kg_connector.get_dataspace_node_by_uri(node_uri)

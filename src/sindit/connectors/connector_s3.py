@@ -6,6 +6,7 @@ from sindit.util.log import log_error, logger, redact_url
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+import logging
 import threading
 
 
@@ -220,10 +221,19 @@ class S3Connector(Connector):
 
     def stop(self, **kwargs):
         """
-        Stop the S3 client.
+        Stop the S3 client. The refresh thread stops also when closing the
+        client fails (B10.1).
         """
         if self.client is not None:
-            self.client.close()
+            try:
+                self.client.close()
+            except Exception as e:
+                log_error(
+                    "Connector %s could not close its client",
+                    e,
+                    self.uri,
+                    level=logging.DEBUG,
+                )
         self._set_connection_status(False, **kwargs)
         if self.thread is not None:
             self._stop_event.set()

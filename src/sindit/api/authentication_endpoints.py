@@ -99,10 +99,21 @@ def get_request_workspace(
     if current_user.disabled:
         raise HTTPException(status_code=400, detail="Inactive user")
     try:
-        if x_workspace is None:
-            workspace = workspaceService.get_current_workspace(current_user)
-        else:
-            workspace = workspaceService.find_workspace(current_user, x_workspace)
+        # Looked up and bound in one step: the connector belongs to the
+        # workspace found, not to one created after its delete (B10.1).
+        with workspaceService.selecting():
+            if x_workspace is None:
+                workspace = workspaceService.get_current_workspace(current_user)
+            else:
+                workspace = workspaceService.find_workspace(current_user, x_workspace)
+            # Bound to the request's workspace; the shared root connector has
+            # no workspace graph and is never changed by a login (BE-01,
+            # decision 26).
+            kg = (
+                None
+                if workspace is None
+                else sindit_kg_connector.for_graph(workspace.uri.strip())
+            )
     except UsernameCollisionError as e:
         # Another account owns the workspace graph name this username maps to
         # (BE-13): the account is refused on every route, before any graph is
@@ -110,9 +121,6 @@ def get_request_workspace(
         raise HTTPException(status_code=403, detail=str(e))
     if workspace is None:
         raise HTTPException(status_code=403, detail=UNKNOWN_WORKSPACE)
-    # Bound to the request's workspace; the shared root connector has no
-    # workspace graph and is never changed by a login (BE-01, decision 26).
-    kg = sindit_kg_connector.for_graph(workspace.uri.strip())
     return RequestWorkspace(
         user=current_user, uri=kg.get_graph_uri(), kg=kg, record=workspace
     )

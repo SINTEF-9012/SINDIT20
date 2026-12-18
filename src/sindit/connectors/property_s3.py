@@ -64,6 +64,16 @@ class S3UploadPoller:
             if not self._properties:
                 self._stop_event.set()
 
+    def unregister_workspace(self, graph_uri: str) -> None:
+        """Stop polling for every property of workspace ``graph_uri`` (its
+        delete, B10.1). Its properties are cleaned up when their connection
+        stops; this also covers one left registered, which then writes no
+        URL any more."""
+        with self._lock:
+            left = [p for key, p in self._properties.items() if key[0] == graph_uri]
+        for prop in left:
+            prop.cleanup()  # unregisters it
+
     def _start_polling(self):
         """Start a polling worker with its own stop event (lock held).
 

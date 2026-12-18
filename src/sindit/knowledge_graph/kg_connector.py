@@ -29,6 +29,7 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 from sindit.knowledge_graph.dataspace_model import DataspaceURIClassMapping
+from sindit.util.runtime_registry import workspace_generation
 from sindit.knowledge_graph.sparql_values import (
     TEXT_OPERATORS,
     InvalidSparqlValue,
@@ -59,6 +60,7 @@ def _query_path(name: str) -> str:
 load_node_query_file = _query_path("load_node.sparql")
 load_nodes_query_file = _query_path("load_nodes.sparql")
 delete_node_query_file = _query_path("delete_node.sparql")
+drop_graph_query_file = _query_path("drop_graph.sparql")
 insert_data_query_file = _query_path("insert_data.sparql")
 insert_delete_query_file = _query_path("insert_delete.sparql")
 insert_delete_data_query_file = _query_path("insert_delete_data.sparql")
@@ -373,6 +375,8 @@ class SINDITKGConnector:
         workspace whatever other connectors do."""
         scoped = SINDITKGConnector(self.__kg_service)
         scoped.__graph_uri = self._workspace_graph(graph_uri)
+        # Which workspace with this graph it belongs to (B10.1).
+        scoped.workspace_generation = workspace_generation(str(scoped.__graph_uri))
         return scoped
 
     def get_graph_uris(self):
@@ -930,6 +934,12 @@ class SINDITKGConnector:
         # A failure raises, never adding GraphDB's bytes body to a text
         # (that raised TypeError before, BE-32).
         return self._update(query)
+
+    def drop_workspace_graph(self) -> bool:
+        """Remove this connector's workspace graph with everything in it, in
+        one update (a workspace's delete, B10.1); a graph that is gone
+        already is no error. A failure raises ``GraphDBQueryError``."""
+        return self._update(self._query(drop_graph_query_file))
 
     def delete_with_owned(self, node: RDFModel, owned: "OwnedNodes") -> bool:
         """Delete ``node`` and what :meth:`properties_owned_by` found it
