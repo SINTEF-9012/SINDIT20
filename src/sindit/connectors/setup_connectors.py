@@ -181,6 +181,9 @@ _failed_stops: dict[tuple[str, str], list[Connector]] = {}
 # listed meanwhile. ``_retry_ended`` is notified when such a call ends.
 _retrying: set[int] = set()
 _retry_ended = threading.Condition(_registry_lock)
+# Those of them whose retry the shutdown no longer waited for: if its stop
+# raises, that retry calls ``stop`` once more itself.
+_handed_over: set[int] = set()
 # Seconds the shutdown's retry waits for retries already under way (a
 # startup loading's or a refresh's) to end, so it can try those that failed.
 SHUTDOWN_RETRY_WAIT = 10
@@ -223,73 +226,82 @@ def _stop_quietly(key: tuple[str, str], connector) -> None:
         _forget_failed_stop(key, connector)
 
 
+def _end_retry(connector) -> None:
+    """The retry of ``connector`` is over (lock held)."""
+    _retrying.discard(id(connector))
+    _handed_over.discard(id(connector))
+    _retry_ended.notify_all()
+
+
 def retry_failed_stops(graph_uri: str | None = None, wait: float = 0) -> None:
     """Call ``stop`` again on the connectors of workspace ``graph_uri``
     (every workspace's when None) whose stop raised (B12.2): one whose stop
     returns is forgotten, one whose stop raises again stays kept. A connector
     another retry is stopping now is left to it; with ``wait``, that retry
     is waited for up to ``wait`` seconds first, so those it could not stop
-    are tried here too (the shutdown); while the app shuts down, a retry
-    whose stop raises tries once more itself, for one the shutdown no longer
-    waited for. One registered again under its key
-    (a start that ended while the app shut down) belongs to the registry and
-    is only forgotten here. Never raises; the registry lock is not held
-    during a stop."""
+    are tried here too (the shutdown). One such retry still under way then
+    is handed the last try: if its stop raises, it calls ``stop`` once more
+    itself (``_handed_over``). One registered again under its key (a start
+    that ended while the app shut down) belongs to the registry and is only
+    forgotten here. Never raises; the registry lock is not held during a
+    stop."""
 
-    def under_way():
-        return any(
-            id(connector) in _retrying
+    def matching():
+        return [
+            (key, connector)
             for key, kept in _failed_stops.items()
             if graph_uri is None or key[0] == graph_uri
             for connector in kept
-        )
+        ]
+
+    def under_way():
+        return [c for _, c in matching() if id(c) in _retrying]
 
     with _registry_lock:
         deadline = time.monotonic() + wait
         while wait and under_way():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # Not waited for any longer: the last try is theirs.
+                _handed_over.update(id(c) for c in under_way())
                 break
             _retry_ended.wait(remaining)
-        taken = [
-            (key, connector)
-            for key, kept in _failed_stops.items()
-            if graph_uri is None or key[0] == graph_uri
-            for connector in kept
-            if id(connector) not in _retrying
-        ]
+        taken = [(key, c) for key, c in matching() if id(c) not in _retrying]
         _retrying.update(id(connector) for _, connector in taken)
     for key, connector in taken:
-        try:
-            with _registry_lock:
-                registered = connections.get(key) is connector
-            if not registered:
-                try:
+        last_try = False
+        while True:
+            try:
+                with _registry_lock:
+                    registered = connections.get(key) is connector
+                if not registered:
                     connector.stop(no_update_connection_status=True)
-                except Exception:
-                    if not _shut_down.is_set():
-                        raise
-                    # The app is shutting down, and its retry waits for this
-                    # one at most SHUTDOWN_RETRY_WAIT: it may have ended
-                    # already, so one more try here.
-                    connector.stop(no_update_connection_status=True)
-        except Exception as e:  # noqa: BLE001
-            log_error(
-                "Connector %s did not stop again",
-                e,
-                node_ref(connector.uri),
-                level=logging.DEBUG,
-            )
-        else:
-            _forget_failed_stop(key, connector)
-            if not registered:
-                logger.info(
-                    "Connector %s stopped on another try", node_ref(connector.uri)
+            except Exception as e:  # noqa: BLE001
+                with _registry_lock:
+                    # Decided with the retry's end in one step, so a
+                    # shutdown either hands this over first or no longer
+                    # finds it under way and tries it itself.
+                    again = not last_try and id(connector) in _handed_over
+                    if not again:
+                        _end_retry(connector)
+                if again:
+                    last_try = True
+                    continue
+                log_error(
+                    "Connector %s did not stop again",
+                    e,
+                    node_ref(connector.uri),
+                    level=logging.DEBUG,
                 )
-        finally:
-            with _registry_lock:
-                _retrying.discard(id(connector))
-                _retry_ended.notify_all()
+            else:
+                with _registry_lock:
+                    _forget_failed_stop(key, connector)
+                    _end_retry(connector)
+                if not registered:
+                    logger.info(
+                        "Connector %s stopped on another try", node_ref(connector.uri)
+                    )
+            break
 
 
 # Set by the app's shutdown, cleared by its startup (B7.3): no connector
