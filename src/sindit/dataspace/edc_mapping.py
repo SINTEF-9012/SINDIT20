@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 from urllib.parse import parse_qs, quote
+
+from sindit.util.log import node_ref
 
 EDC_NS = "https://w3id.org/edc/v0.0.1/ns/"
 # Mirror the canonical context used by the SINTEF MVD seed payloads
@@ -68,6 +71,50 @@ def legacy_edc_asset_id(uri: str) -> str:
 
 def contract_definition_id_for(asset_id: str) -> str:
     return f"{CONTRACT_DEFINITION_ID_PREFIX}{asset_id}"
+
+
+# The ids SINDIT makes: an asset's (:func:`edc_asset_id`,
+# :func:`legacy_edc_asset_id`) and its contract definition's, and the fixed
+# ones. Each is a hash or a constant, so it names no node.
+_GENERATED_ID = re.compile(
+    "(?:"
+    + re.escape(CONTRACT_DEFINITION_ID_PREFIX)
+    + ")?"
+    + re.escape(ASSET_ID_PREFIX)
+    + "[0-9a-f]{16}"
+)
+_FIXED_IDS = frozenset({DEFAULT_PUBLIC_POLICY_ID, SINDIT_BEARER_SECRET_NAME})
+# Path segments of the management API that are not ids.
+_API_WORDS = frozenset(
+    {
+        "",
+        "v3",
+        "assets",
+        "request",
+        "policydefinitions",
+        "contractdefinitions",
+        "contractagreements",
+        "secrets",
+    }
+)
+
+
+def id_for_log(edc_id: Any) -> str:
+    """An EDC id as the log shows it (B12.1): an id SINDIT makes as it is;
+    any other (an EDC answer or its inventory can hold any id, a node URI
+    too) by ``node_ref``."""
+    text = str(edc_id)
+    if text in _FIXED_IDS or _GENERATED_ID.fullmatch(text):
+        return text
+    return f"other id {node_ref(text)}"
+
+
+def path_for_log(path: str) -> str:
+    """A management API path with every id in it through :func:`id_for_log`."""
+    return "/".join(
+        segment if segment in _API_WORDS else id_for_log(segment)
+        for segment in str(path).split("/")
+    )
 
 
 def _sindit_query_params(asset: Any) -> dict[str, list[str]] | None:

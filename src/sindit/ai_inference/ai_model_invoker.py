@@ -116,7 +116,7 @@ class AIModelInvoker(Connector):
 
     def _new_executor(self) -> ThreadPoolExecutor:
         return ThreadPoolExecutor(
-            max_workers=POLL_WORKERS, thread_name_prefix=f"ai-poll-{self.uri}"
+            max_workers=POLL_WORKERS, thread_name_prefix=f"ai-poll-{node_ref(self.uri)}"
         )
 
     def start(self, **kwargs) -> None:
@@ -133,7 +133,7 @@ class AIModelInvoker(Connector):
 
         self.thread = threading.Thread(
             target=self._poll_loop,
-            name=f"ai-invoker-{self.uri}",
+            name=f"ai-invoker-{node_ref(self.uri)}",
             daemon=True,
         )
         self.thread.start()

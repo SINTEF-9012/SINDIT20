@@ -34,6 +34,7 @@ from sindit.dataspace.edc_mapping import (
     build_http_asset,
     contract_definition_id_for,
     edc_asset_id,
+    id_for_log,
     is_legacy_asset,
     legacy_edc_asset_id,
 )
@@ -241,7 +242,7 @@ class DataspaceConnector(Connector):
         logger.info(
             "Published SINDIT node %s as EDC asset %s on dataspace %s",
             node_ref(getattr(node, "uri", node)),
-            asset_id,
+            id_for_log(asset_id),
             node_ref(self.uri),
         )
         return asset_id
@@ -305,7 +306,7 @@ class DataspaceConnector(Connector):
         logger.info(
             "Dataspace %s: old EDC asset %s withdrawn (%s)",
             node_ref(self.uri),
-            legacy_id,
+            id_for_log(legacy_id),
             outcome,
         )
         return outcome
@@ -318,7 +319,7 @@ class DataspaceConnector(Connector):
                 "Not unpublishing %s from dataspace %s: EDC asset %s is %s",
                 node_ref(node_uri),
                 node_ref(self.uri),
-                asset_id,
+                id_for_log(asset_id),
                 "absent" if existing is None else "published elsewhere",
             )
             return "absent" if existing is None else "elsewhere"
@@ -327,7 +328,7 @@ class DataspaceConnector(Connector):
             "Unpublished SINDIT node %s from dataspace %s (asset=%s, %s)",
             node_ref(node_uri),
             node_ref(self.uri),
-            asset_id,
+            id_for_log(asset_id),
             outcome,
         )
         return outcome
@@ -346,7 +347,7 @@ class DataspaceConnector(Connector):
                 "Dataspace %s: kept EDC asset %s for its contract agreements; "
                 "it is no longer offered",
                 node_ref(self.uri),
-                asset_id,
+                id_for_log(asset_id),
             )
         return outcome
 
@@ -514,7 +515,7 @@ class DataspaceConnector(Connector):
             try:
                 existing = self.client.get_asset(legacy_id)
             except EDCManagementClientError as e:
-                log_error("Failed to read old EDC asset %s", e, legacy_id)
+                log_error("Failed to read old EDC asset %s", e, id_for_log(legacy_id))
                 failed[node_uri] = OLD_OFFER_KEPT
                 complete = False
                 continue
@@ -546,7 +547,7 @@ class DataspaceConnector(Connector):
             try:
                 current = self.client.get_asset(asset_id)
             except EDCManagementClientError as e:
-                log_error("Failed to read orphan asset %s", e, asset_id)
+                log_error("Failed to read orphan asset %s", e, id_for_log(asset_id))
                 # Named only if the inventory record is this workspace's: one
                 # without a workspace may be another's (its URI not shown).
                 if self._published_here(remote[asset_id]):
@@ -565,7 +566,9 @@ class DataspaceConnector(Connector):
                     # references it (decision 11, BE-73).
                     outcome = self._withdraw_asset(asset_id)
                 except EDCManagementClientError as e:
-                    log_error("Failed to remove orphan asset %s", e, asset_id)
+                    log_error(
+                        "Failed to remove orphan asset %s", e, id_for_log(asset_id)
+                    )
                     outcome = None
             removed += outcome == "deleted"
             if outcome is None:
@@ -601,14 +604,14 @@ class DataspaceConnector(Connector):
                 "on the next sync",
                 e,
                 node_ref(self.uri),
-                asset_id,
+                id_for_log(asset_id),
             )
             return None
         if outcome != "referenced":  # a kept asset is logged when kept
             logger.info(
                 "Dataspace %s: old EDC asset %s %s (now %s)",
                 node_ref(self.uri),
-                asset_id,
+                id_for_log(asset_id),
                 outcome,
                 self._asset_id(node_uri) if node_uri else "not listed",
             )

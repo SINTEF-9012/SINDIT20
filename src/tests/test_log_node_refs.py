@@ -45,10 +45,18 @@ PREFIX = f"http://sindit.sintef.no/2.0#{USERNAME}/{WORKSPACE}/"
 _LEVELS = {"debug", "info", "warning", "error", "critical", "log", "exception"}
 # Calls that make a logged value safe: a reference, a URL without user info
 # and query (endpoints, not nodes), an EDC asset id (a SHA-256 prefix).
-_SAFE_CALLS = {"node_ref", "account_ref", "redact_url", "_asset_id"}
+_SAFE_CALLS = {
+    "node_ref",
+    "account_ref",
+    "redact_url",
+    "_asset_id",
+    "id_for_log",
+    "path_for_log",
+}
 # Identifiers that hold a node URI, a workspace graph or a registry key made
-# of them, or an S3 object key (a client's file name).
-_RISKY = re.compile(r"uri|graph", re.IGNORECASE)
+# of them, an S3 object key (a client's file name), or an EDC id (an EDC
+# answer can hold any id).
+_RISKY = re.compile(r"uri|graph|_id$", re.IGNORECASE)
 _RISKY_EXACT = {"key", "listed"}
 
 
@@ -85,13 +93,22 @@ def _unsafe_names(expr: ast.AST):
         yield from _unsafe_names(expr.orelse)
         return
     name = None
-    if isinstance(expr, ast.Name):
+    if (
+        isinstance(expr, ast.Call)
+        and _call_name(expr) == "getattr"
+        and len(expr.args) >= 2
+        and isinstance(expr.args[1], ast.Constant)
+        and isinstance(expr.args[1].value, str)
+    ):
+        name = expr.args[1].value  # getattr(node, "uri", None)
+    elif isinstance(expr, ast.Name):
         name = expr.id
     elif isinstance(expr, ast.Attribute):
         name = expr.attr
     if name is not None and (_RISKY.search(name) or name in _RISKY_EXACT):
         yield name
         return
+    # Otherwise ``getattr``'s object and default are looked at as usual.
     for child in ast.iter_child_nodes(expr):
         yield from _unsafe_names(child)
 
@@ -127,6 +144,9 @@ def test_the_static_check_finds_a_uri_in_any_form():
         'logger.info("{} stopped".format(key[1]))',
         'logger.debug(f"{prop.bucket}/{prop.key}")',
         'logger.warning("Graph %s", graph_uri)',
+        'logger.warning("Node %s", getattr(node, "uri", None))',
+        'logger.info("EDC asset %s", asset_id)',
+        'log_error("Failed to read %s", e, legacy_id)',
     ]
     for source in sources:
         call = ast.parse(source).body[0].value
@@ -246,3 +266,77 @@ def test_dataspace_lines_name_no_username(monkeypatch, caplog, listed):
             connector.sync(types.SimpleNamespace(dataspaceAssets=[]))
         connector.stop()
     _assert_no_names(caplog, dataspace)
+
+
+class OtherIdEDC(ReachableEDC):
+    """An EDC whose answers and inventory hold ids SINDIT did not make: a
+    publish answers the node URI as the asset's ``@id``."""
+
+    def post(self, path, json=None, **kwargs):
+        if path == "/v3/assets":
+            self._call("POST", path)
+            return types.SimpleNamespace(
+                status_code=200, json=lambda: {"@id": json["properties"]["name"]}
+            )
+        if path == "/v3/contractdefinitions":
+            self._call("POST", path)
+            return types.SimpleNamespace(status_code=200, json=lambda: {})
+        return super().post(path, json=json, **kwargs)
+
+
+def test_edc_ids_it_did_not_make_are_logged_by_reference(monkeypatch, caplog):
+    """An EDC id is logged as it is only when SINDIT made it (a hash):
+    a publish whose answer names the node URI as the id, and an inventory
+    asset with a URI as its id whose read fails (the client's error text is
+    logged too), name no username."""
+    from sindit.dataspace import connector_dataspace
+    from sindit.dataspace.edc_mapping import id_for_log
+
+    dataspace = PREFIX + "smoke-dataspace"
+    node = PREFIX + "ntl-climate-chamber-cc01"
+    other_id = f"sindit-{USERNAME}-{WORKSPACE}"  # the prefix only
+    monkeypatch.setattr(edc_test, "DS", dataspace)
+    monkeypatch.setattr(edc_test, "WS", PREFIX.rstrip("/"))
+    monkeypatch.setattr(edc_test, "NODE", node)
+    monkeypatch.setattr(connector_dataspace, "is_publishable", lambda node: True)
+    monkeypatch.setattr(
+        connector_dataspace,
+        "build_http_asset",
+        lambda node, **kwargs: {"@id": "x", "properties": {"name": node.uri}},
+    )
+    stray = _offer()  # this dataspace's data address, under another id
+    stray["@id"] = other_id
+    edc = OtherIdEDC(stray)
+    edc.failing.add("/v3/assets/" + other_id)
+    connector = _connector(edc)
+    connector.kg_connector = StatusKG()
+    with caplog.at_level(logging.DEBUG, logger="sindit"):
+        assert connector.publish_node(types.SimpleNamespace(uri=node)) == node
+        connector.sync(types.SimpleNamespace(dataspaceAssets=[]))
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert id_for_log(node) in logged and id_for_log(other_id) in logged
+    assert "Failed to read orphan asset" in logged
+    assert USERNAME not in logged and WORKSPACE not in logged
+    asset_id = edc_test.edc_asset_id(node, dataspace, PREFIX.rstrip("/"))
+    assert id_for_log(asset_id) == asset_id
+
+
+def test_ai_invoker_threads_are_named_by_reference():
+    """A handler with ``%(threadName)s`` shows the AI invoker's threads."""
+    import threading
+
+    from sindit.ai_inference.ai_model_invoker import AIModelInvoker
+
+    uri = PREFIX + "ai-deployment"
+    invoker = AIModelInvoker(
+        deployment_node=types.SimpleNamespace(uri=uri), kg_connector=StatusKG()
+    )
+    invoker.start()
+    try:
+        worker = invoker._executor.submit(lambda: threading.current_thread().name)
+        names = [invoker.thread.name, worker.result(timeout=10)]
+    finally:
+        invoker.stop()
+    for name in names:
+        assert node_ref(uri) in name
+        assert USERNAME not in name and WORKSPACE not in name
