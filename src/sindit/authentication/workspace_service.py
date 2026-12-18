@@ -299,6 +299,13 @@ class WorkspaceService:
             )
         raise UsernameCollisionError()
 
+    def selecting(self):
+        """The registry lock, for a caller that binds the workspace it looks
+        up (``SINDITKGConnector.for_graph``) in the same step, so it binds
+        the workspace it found and not one created after a delete (B10.1).
+        Hold it only for in-memory work."""
+        return self._lock
+
     def check_account(self, user: User) -> None:
         """Raise :class:`UsernameCollisionError` if the account is refused
         (another account owns its graph name); reads and creates nothing

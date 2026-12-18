@@ -234,12 +234,18 @@ def _workspace_to_delete(
     request's workspace is (its write lock, its graph); 404 if it names none
     of the caller's workspaces (also another account's)."""
     try:
-        workspace = workspaceService.find_workspace(current_user, payload.workspace)
+        # Looked up and bound in one step (see get_request_workspace).
+        with workspaceService.selecting():
+            workspace = workspaceService.find_workspace(current_user, payload.workspace)
+            kg = (
+                None
+                if workspace is None
+                else sindit_kg_connector.for_graph(workspace.uri.strip())
+            )
     except UsernameCollisionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     if workspace is None:
         raise HTTPException(status_code=404, detail=WORKSPACE_NOT_FOUND)
-    kg = sindit_kg_connector.for_graph(workspace.uri.strip())
     return RequestWorkspace(
         user=current_user, uri=kg.get_graph_uri(), kg=kg, record=workspace
     )

@@ -292,6 +292,11 @@ def env(api, monkeypatch):
     for connector in api.setup_dataspace.dataspace_connectors.values():
         connector.stop(no_update_connection_status=True)
     api.setup_dataspace.dataspace_connectors.clear()
+    for name in ("_unlisted_workspaces", "_incomplete", "_refused"):
+        getattr(api.setup_dataspace, name).clear()
+    for name in ("_not_started", "_lazy_retry_at"):
+        getattr(api.setup_dataspace, name).clear()
+    api.setup_dataspace._initialized_workspaces.clear()
     api.connection_endpoints._refreshes_running.clear()
     runtime_registry._closed_workspaces.clear()
     api.workspace_service._save_workspaces(registry)
@@ -328,6 +333,10 @@ def _runtimes(api, graph):
         if key.startswith(f"{graph}::")
     ]
     return keys
+
+
+def _unreadable(self, *args, **kwargs):
+    raise GraphDBQueryError("down")
 
 
 def _until(condition):
@@ -631,11 +640,12 @@ def test_a_closed_workspace_gets_no_runtime(env):
     # A loading that overlaps the delete records nothing for the workspace.
     api.setup_dataspace.forget_workspace_dataspaces(graph, [DATASPACE])
     api.setup_dataspace.start_missing_dataspaces("alice", kg)
-    api.kg_service.failure = GraphDBQueryError("down")
-    api.setup_dataspace.load_dataspaces_for_current_graph(
-        force=True, username="alice", kg_connector=kg
-    )
-    api.kg_service.failure = None
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(SINDITKGConnector, "get_dataspace_node_uris", _unreadable)
+        api.setup_dataspace.load_dataspaces_for_current_graph(
+            force=True, username="alice", kg_connector=kg
+        )
+    assert graph not in api.setup_dataspace._unlisted_workspaces
     assert not api.setup_dataspace.dataspace_ownership_unknown(DATASPACE)
 
 
@@ -717,8 +727,65 @@ def test_a_deleted_workspaces_requests_and_runtimes_stay_out_of_a_new_one(env):
         )
         is None
     )
-    assert api.connectors.update_connection_node(
+    running = api.connectors.update_connection_node(
         Connection(uri=CONNECTION), username="alice", kg_connector=new_kg, reload=True
+    )
+    assert running
+    # A stale replace or load of the deleted workspace changes nothing of
+    # the new one, and records nothing for its graph.
+    assert (
+        api.connectors.update_connection_node(
+            Connection(uri=CONNECTION),
+            username="alice",
+            kg_connector=old_kg,
+            reload=True,
+        )
+        is None
+    )
+    assert api.connectors.connections[(api.plant, CONNECTION)] is running
+    assert not running.retired
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(SINDITKGConnector, "get_dataspace_node_uris", _unreadable)
+        api.setup_dataspace.load_dataspaces_for_current_graph(
+            force=True, username="alice", kg_connector=old_kg
+        )
+    assert api.plant not in api.setup_dataspace._unlisted_workspaces
+
+
+def test_a_request_binds_the_workspace_it_found(env, monkeypatch):
+    """A delete and a new workspace of the same name made while a request
+    looks its workspace up: the request is bound to the one it found (the
+    deleted one) and writes nothing into the new one."""
+    api = env
+    service = api.workspace_service
+    alice = User(username="alice")
+    record = service.find_workspace(alice, "Plant")
+    real_find = service.find_workspace
+    meanwhile = []
+
+    def delete_and_create():
+        runtime_registry.close_workspace(api.plant)
+        service.delete_workspace(alice, record)
+        service.create_workspace(alice, "Plant")
+
+    def find(user, workspace):
+        found = real_find(user, workspace)
+        if not meanwhile:
+            meanwhile.append(threading.Thread(target=delete_and_create))
+            meanwhile[0].start()
+            meanwhile[0].join(0.3)  # done now, unless it waits for the lookup
+        return found
+
+    monkeypatch.setattr(service, "find_workspace", find)
+    response = api.client.post(
+        "/kg/asset",
+        json={"uri": EX + "late-asset", "label": "late"},
+        headers={**_auth(api), "X-Workspace": "Plant"},
+    )
+    meanwhile[0].join(WAIT)
+    assert response.status_code == 403
+    assert (URIRef(EX + "late-asset"), None, None) not in api.kg_service.dataset.graph(
+        URIRef(api.plant)
     )
 
 

@@ -347,6 +347,8 @@ def _update_deployment(
     node_uri = key[1]
     if not _tickets.is_current(key, ticket):
         return None  # a newer request decides
+    if workspace_gone(kg):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     if reload:
         node = _load_optional(kg, node_uri)
         if not _tickets.is_current(key, ticket):
@@ -525,6 +527,8 @@ def _update_inference_property(
     reload: bool,
 ) -> AIInferencePropertyInvoker | None:
     node_uri = key[1]
+    if workspace_gone(kg):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     if reload:
         node = _load_optional(kg, node_uri)
         if not isinstance(node, AIInferenceProperty):

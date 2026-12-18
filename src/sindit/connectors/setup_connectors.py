@@ -359,6 +359,8 @@ def _update_property_sync(
 ) -> Property:
     """Update the property ``key`` for the request holding ``ticket``; a
     request superseded by a newer one changes nothing."""
+    if workspace_gone(kg_connector):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     # Warning: connection has to be created before the property.
     # Otherwise, the property will not be attached to the connection
     # or call intialize_connections_and_properties() again
@@ -755,6 +757,8 @@ def _update_connection(
     kg: SINDITKGConnector,
     reload: bool,
 ) -> Connector:
+    if workspace_gone(kg):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     if reload:
         node = _load_optional(kg, key[1])
         if not isinstance(node, Connection):
