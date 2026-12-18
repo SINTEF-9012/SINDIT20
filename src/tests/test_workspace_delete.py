@@ -16,10 +16,13 @@ test_workspace_isolation.py; the EDC is the fake of
 test_dataspace_endpoints.py.
 """
 
+import asyncio
 import copy
 import logging
 import sys
 import threading
+import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -34,9 +37,15 @@ from sindit.authentication.workspace_service import (
     WorkspaceService,
     graph_name_owners,
 )
+from fastapi import HTTPException
+
+from sindit.api import workspace_writes
+from sindit.authentication import workspace_service as workspace_module
 from sindit.common.semantic_knowledge_graph.GraphDBPersistenceService import (
     GraphDBQueryError,
+    GraphDBTimeoutError,
 )
+from sindit.connectors.connector_s3 import S3Connector
 from sindit.common.semantic_knowledge_graph.rdf_model import URIRefNode
 from sindit.dataspace.edc_mapping import contract_definition_id_for, edc_asset_id
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
@@ -45,6 +54,7 @@ from sindit.knowledge_graph.graph_model import KG_NS, AbstractAsset, Connection
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.util import runtime_registry
 from sindit.util.log import account_ref
+from sindit.util.private_file import NotDurableError
 from tests.test_dataspace_endpoints import FakeEDC
 
 api = isolation.api
@@ -150,16 +160,53 @@ def test_service_keeps_a_workspace_whose_graph_is_not_its_own(registry_path, uri
         service.delete_workspace(alice, copy_ws)
 
 
+def test_service_keeps_a_workspace_another_account_also_selects(registry_path):
+    """A refused account of an older registry may select the same graph:
+    dropping it would empty what that entry shows too."""
+    service = WorkspaceService()
+    alice = User(username="alice")
+    service.get_current_workspace(alice)
+    plant = service.create_workspace(alice, "Plant")
+    registry = copy.deepcopy(service.workspaces)
+    registry["alice."] = {
+        "Plant": {"name": "Plant", "uri": plant.uri, "is_default": True}
+    }
+    service._save_workspaces(registry)
+    with pytest.raises(WorkspaceGraphShared):
+        service.delete_workspace(alice, plant)
+
+
+def test_service_keeps_an_alias_of_another_workspaces_graph(registry_path):
+    """An entry selecting the graph create_workspace makes for another name
+    (here DefaultWorkspace's, with no DefaultWorkspace entry) is not
+    deleted: DefaultWorkspace, created by the delete, would get the dropped
+    graph."""
+    service = WorkspaceService()
+    alice = User(username="alice")
+    service.create_workspace(alice, "Line", create_only=True)
+    registry = copy.deepcopy(service.workspaces)
+    registry["alice"]["Plant"] = {
+        "name": "Plant",
+        "uri": f"{KG_NS}alice/DefaultWorkspace",
+        "is_default": False,
+    }
+    service._save_workspaces(registry)
+    with pytest.raises(WorkspaceGraphShared):
+        service.delete_workspace(alice, service.find_workspace(alice, "Plant"))
+
+
 def test_service_a_workspace_created_again_may_run_again(registry_path):
     service = WorkspaceService()
     alice = User(username="alice")
     service.get_current_workspace(alice)
     plant = service.create_workspace(alice, "Plant")
+    generation = runtime_registry.workspace_generation(plant.uri)
     runtime_registry.close_workspace(plant.uri)
     service.delete_workspace(alice, plant)
     assert runtime_registry.workspace_closed(plant.uri)
     service.create_workspace(alice, "Plant")
     assert not runtime_registry.workspace_closed(plant.uri)
+    assert runtime_registry.workspace_generation(plant.uri) == generation + 1
 
 
 # ------------------------------------------------------------------ routes
@@ -281,6 +328,13 @@ def _runtimes(api, graph):
         if key.startswith(f"{graph}::")
     ]
     return keys
+
+
+def _until(condition):
+    deadline = time.monotonic() + WAIT
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
 
 
 def _triples(api, graph):
@@ -409,11 +463,47 @@ def test_a_failed_graph_drop_keeps_the_workspace_and_a_retry_finishes(env, monke
     assert "Plant" in _names_listed(api)
     assert _runtimes(api, api.plant) == []  # stopped
     assert not runtime_registry.workspace_closed(api.plant)  # may run again
+    # Its dataspace still counts as not running: a callback naming no
+    # workspace is not resolved for its URI.
+    assert api.setup_dataspace.dataspace_ownership_unknown(DATASPACE)
 
     response = _delete(api, "Plant")
     assert response.status_code == 200, response.text
     assert _triples(api, api.plant) == 0
     assert _names_listed(api) == ["DefaultWorkspace"]
+    assert not api.setup_dataspace.dataspace_ownership_unknown(DATASPACE)
+
+
+def test_a_graphdb_timeout_answers_504_and_keeps_the_workspace(env, monkeypatch):
+    api = env
+
+    def times_out(self, *args, **kwargs):
+        raise GraphDBTimeoutError("timed out")
+
+    monkeypatch.setattr(SINDITKGConnector, "get_dataspace_node_uris", times_out)
+    response = _delete(api, "Plant")
+    assert response.status_code == 504
+    assert "Plant" in _names_listed(api)
+    assert _triples(api, api.plant)
+
+
+def test_a_removal_not_yet_on_disk_stays_deleted(env, monkeypatch):
+    """The registry file was replaced but not flushed: the workspace is gone
+    from the list, so it stays closed (a write that waited answers 403)."""
+    api = env
+    real_write = workspace_module.write_private_file
+
+    def not_durable(path, data):
+        real_write(path, data)
+        raise NotDurableError("not flushed")
+
+    monkeypatch.setattr(workspace_module, "write_private_file", not_durable)
+    response = _delete(api, "Plant")
+    assert response.status_code == 500
+    monkeypatch.setattr(workspace_module, "write_private_file", real_write)
+    assert _names_listed(api) == ["DefaultWorkspace"]
+    assert runtime_registry.workspace_closed(api.plant)
+    assert not api.setup_dataspace.dataspace_ownership_unknown(DATASPACE)
 
 
 def test_a_write_waiting_behind_the_delete_answers_403(env, monkeypatch):
@@ -429,6 +519,15 @@ def test_a_write_waiting_behind_the_delete_answers_403(env, monkeypatch):
         return real_drop(self)
 
     monkeypatch.setattr(SINDITKGConnector, "drop_workspace_graph", slow_drop)
+    queued = threading.Event()
+    real_acquire = workspace_writes.WorkspaceWriteLock.acquire
+
+    async def acquire(self):
+        if self._held:
+            queued.set()  # it waits behind the delete
+        await real_acquire(self)
+
+    monkeypatch.setattr(workspace_writes.WorkspaceWriteLock, "acquire", acquire)
     with ThreadPoolExecutor(2) as pool:
         delete = pool.submit(_delete, api, "Plant")
         assert dropping.wait(WAIT)
@@ -438,10 +537,7 @@ def test_a_write_waiting_behind_the_delete_answers_403(env, monkeypatch):
             json={"uri": EX + "late-asset", "label": "late"},
             headers={**_auth(api), "X-Workspace": "Plant"},
         )
-        try:
-            write.result(0.5)
-        except TimeoutError:
-            pass  # waits for the workspace's lock, as it should
+        assert queued.wait(WAIT)
         go_on.set()
         assert delete.result(WAIT).status_code == 200
         assert write.result(WAIT).status_code == 403
@@ -481,11 +577,9 @@ def test_a_startup_loading_racing_the_delete_leaves_nothing_running(env, monkeyp
     )
     with ThreadPoolExecutor(1) as executor:
         delete = executor.submit(_delete, api, "Plant")
-        try:
-            delete.result(0.5)
-            pytest.fail("the delete did not wait for the startup loading")
-        except TimeoutError:
-            pass
+        # It waits for the loading (a callback on its future), not the lock.
+        _until(lambda: loads[graph]._done_callbacks)
+        assert not delete.done()
         api.connectors.initialize_connections_and_properties(
             replace=False, async_start=True, username="alice", kg_connector=kg
         )
@@ -534,6 +628,15 @@ def test_a_closed_workspace_gets_no_runtime(env):
         is None
     )
     assert _runtimes(api, graph) == []
+    # A loading that overlaps the delete records nothing for the workspace.
+    api.setup_dataspace.forget_workspace_dataspaces(graph, [DATASPACE])
+    api.setup_dataspace.start_missing_dataspaces("alice", kg)
+    api.kg_service.failure = GraphDBQueryError("down")
+    api.setup_dataspace.load_dataspaces_for_current_graph(
+        force=True, username="alice", kg_connector=kg
+    )
+    api.kg_service.failure = None
+    assert not api.setup_dataspace.dataspace_ownership_unknown(DATASPACE)
 
 
 def test_a_workspace_created_again_starts_empty_and_runs(env):
@@ -577,3 +680,78 @@ def test_a_dataspace_that_does_not_run_has_its_offers_withdrawn(env):
     assert contract not in FakeEDC.contracts
     assert api.asset_ids[ASSET] not in FakeEDC.assets
     assert api.asset_ids[AGREED] in FakeEDC.assets
+
+
+def test_a_deleted_workspaces_requests_and_runtimes_stay_out_of_a_new_one(env):
+    """A write or runtime bound to the deleted workspace is refused also once
+    a workspace with the same graph was created again; the new workspace's
+    are not."""
+    api = env
+    old_kg = api.plant_kg
+    assert _delete(api, "Plant").status_code == 200
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": "Plant"}, headers=_auth(api)
+    )
+    assert response.status_code == 200
+    new_kg = api.kg.for_graph(api.plant)
+    api.plant_kg.save_node(
+        Connection(uri=CONNECTION, type="mqtt", host="broker.invalid", port=1883)
+    )
+    ran = []
+
+    @workspace_writes.one_write_per_workspace
+    def write(workspace):
+        ran.append(workspace.kg)
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(write(workspace=types.SimpleNamespace(uri=api.plant, kg=old_kg)))
+    assert refused.value.status_code == 403
+    asyncio.run(write(workspace=types.SimpleNamespace(uri=api.plant, kg=new_kg)))
+    assert ran == [new_kg]
+    assert (
+        api.connectors.update_connection_node(
+            Connection(uri=CONNECTION),
+            username="alice",
+            kg_connector=old_kg,
+            reload=True,
+        )
+        is None
+    )
+    assert api.connectors.update_connection_node(
+        Connection(uri=CONNECTION), username="alice", kg_connector=new_kg, reload=True
+    )
+
+
+def test_another_workspaces_dataspace_with_a_longer_graph_uri_is_left_alone(env):
+    api = env
+    other = types.SimpleNamespace(uri=DATASPACE, stopped=[])
+    other.stop = lambda **kwargs: other.stopped.append(True)
+    key = f"{api.plant}::extra::{DATASPACE}"
+    api.setup_dataspace.dataspace_connectors[key] = other
+    try:
+        assert _delete(api, "Plant").status_code == 200
+        assert api.setup_dataspace.dataspace_connectors.get(key) is other
+        assert other.stopped == []
+    finally:
+        api.setup_dataspace.dataspace_connectors.pop(key, None)
+
+
+def test_an_s3_connector_stops_its_thread_when_its_client_fails_to_close():
+    connector = S3Connector(
+        host="minio.invalid",
+        port=9000,
+        access_key_id="test-only",
+        secret_access_key="test-only",
+    )
+
+    class FailingClient:
+        def close(self):
+            raise RuntimeError("close failed")
+
+    connector.client = FailingClient()
+    connector.thread = threading.Thread(target=connector._stop_event.wait, daemon=True)
+    connector.thread.start()
+    thread = connector.thread
+    connector.stop(no_update_connection_status=True)
+    thread.join(WAIT)
+    assert not thread.is_alive()

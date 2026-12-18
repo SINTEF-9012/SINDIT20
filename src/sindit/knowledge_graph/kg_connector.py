@@ -29,6 +29,7 @@ from sindit.knowledge_graph.graph_model import (
 )
 from sindit.knowledge_graph.relationship_model import RelationshipURIClassMapping
 from sindit.knowledge_graph.dataspace_model import DataspaceURIClassMapping
+from sindit.util.runtime_registry import workspace_generation
 from sindit.knowledge_graph.sparql_values import (
     TEXT_OPERATORS,
     InvalidSparqlValue,
@@ -374,6 +375,8 @@ class SINDITKGConnector:
         workspace whatever other connectors do."""
         scoped = SINDITKGConnector(self.__kg_service)
         scoped.__graph_uri = self._workspace_graph(graph_uri)
+        # Which workspace with this graph it belongs to (B10.1).
+        scoped.workspace_generation = workspace_generation(str(scoped.__graph_uri))
         return scoped
 
     def get_graph_uris(self):

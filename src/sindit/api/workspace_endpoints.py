@@ -26,7 +26,9 @@ from sindit.api.authentication_endpoints import (
     get_request_workspace,
 )
 from sindit.dataspace.setup_dataspace import (
+    forget_workspace_dataspaces,
     load_dataspaces_for_current_graph,
+    reconcile_dataspace,
     take_down_workspace_dataspaces,
 )
 
@@ -40,7 +42,11 @@ from sindit.api.errors import api_error
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_authentication import workspaceService
 from sindit.util.log import account_ref, logger
-from sindit.util.runtime_registry import close_workspace, reopen_workspace
+from sindit.util.runtime_registry import (
+    close_workspace,
+    reopen_workspace,
+    workspace_gone,
+)
 
 WORKSPACE_EXISTS = "A workspace with this name already exists"
 # Fixed answers of DELETE /ws/workspace: they name neither the workspace nor
@@ -304,6 +310,10 @@ def delete_workspace(
     again to finish (B10.1, decisions 49 and 50).
     """
     user = workspace.user
+    if workspace_gone(workspace.kg):
+        # Deleted by another request meanwhile (and maybe created again: then
+        # the body named the deleted one).
+        raise HTTPException(status_code=404, detail=WORKSPACE_NOT_FOUND)
     try:
         workspaceService.check_deletable(user, workspace.record)
     except WorkspaceNotFound:
@@ -321,18 +331,29 @@ def delete_workspace(
         # From here on nothing of the workspace is installed: a start,
         # refresh or startup loading under way stops what it starts.
         close_workspace(workspace.uri)
+        dataspaces = []
         try:
             stop_workspace_connectors(workspace.uri)
             stop_workspace_invokers(workspace.uri)
             _upload_poller.unregister_workspace(workspace.uri)
-            take_down_workspace_dataspaces(user.username, kg_connector=workspace.kg)
+            dataspaces = take_down_workspace_dataspaces(
+                user.username, kg_connector=workspace.kg
+            )
             workspace.kg.drop_workspace_graph()
             current = workspaceService.delete_workspace(user, workspace.record)
         except Exception as e:
-            # Still listed: its runtimes may run again (a refresh), and a
-            # delete again finishes it.
-            reopen_workspace(workspace.uri)
+            if workspaceService.is_stored(user, workspace.record):
+                # Still listed: its runtimes may run again (a refresh), its
+                # dataspaces start again on the next request, and a delete
+                # again finishes it.
+                reopen_workspace(workspace.uri)
+                for node_uri in dataspaces:
+                    reconcile_dataspace(workspace.uri, node_uri)
+            else:
+                # Removed, though maybe not yet on disk: it stays deleted.
+                forget_workspace_dataspaces(workspace.uri, dataspaces)
             raise api_error(e, "deleting a workspace")
+        forget_workspace_dataspaces(workspace.uri, dataspaces)
     finally:
         end_reserved_refreshes(user.username, workspace.uri)
     logger.info("Deleted a workspace of account %s", account_ref(user.username))

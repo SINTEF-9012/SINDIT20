@@ -7,7 +7,7 @@ from urllib.parse import unquote
 from pydantic import ValidationError
 
 from sindit.util.log import account_ref, logger
-from sindit.util.runtime_registry import reopen_workspace
+from sindit.util.runtime_registry import new_workspace as workspace_created
 from sindit.util.private_file import (
     NotDurableError,
     read_private_file,
@@ -73,9 +73,9 @@ class DefaultWorkspaceKept(Exception):
 
 class WorkspaceGraphShared(Exception):
     """``delete_workspace`` found that the workspace's graph is not one only
-    it uses: another workspace of the account selects the same graph, or the
-    graph is not one of the account's own (an older or edited registry), so
-    dropping it could remove data another workspace shows."""
+    it uses: it is not the graph ``create_workspace`` makes for its name, or
+    another stored workspace (of any account) selects it (an older or edited
+    registry), so dropping it could remove data another workspace shows."""
 
 
 # The workspace every account gets first (``get_current_workspace``), as
@@ -346,9 +346,9 @@ class WorkspaceService:
             workspaces[user.username][workspace_name] = new_workspace.model_dump()
             self._save_workspaces(workspaces)
             if created:
-                # A workspace deleted earlier under this name may have its
+                # A workspace deleted earlier under this name has its
                 # runtimes refused (B10.1): this one is new.
-                reopen_workspace(effective_graph_uri(new_workspace.uri))
+                workspace_created(effective_graph_uri(new_workspace.uri))
             return new_workspace
 
     def _stored_name(self, username: str, workspace: Workspace) -> str | None:
@@ -378,14 +378,21 @@ class WorkspaceService:
             graph = effective_graph_uri(str(workspace.uri))
             others = [
                 effective_graph_uri(str(ws.get("uri", "")))
-                for other, ws in self.workspaces[user.username].items()
-                if other != name
+                for username, user_workspaces in self.workspaces.items()
+                for other, ws in user_workspaces.items()
+                if (username, other) != (user.username, name)
             ]
-            if _uri_claim(str(workspace.uri)) != graph_name(user.username) or (
+            if graph != f"{KG_NS}{graph_name(user.username)}/{name}" or (
                 graph in others
             ):
                 raise WorkspaceGraphShared()
             return name
+
+    def is_stored(self, user: User, workspace: Workspace) -> bool:
+        """Whether *workspace* (one ``find_workspace`` returned) is still
+        stored for the user."""
+        with self._lock:
+            return self._stored_name(user.username, workspace) is not None
 
     def delete_workspace(self, user: User, workspace: Workspace) -> Workspace:
         """Remove *workspace* from the account's registry entry and return
@@ -405,7 +412,8 @@ class WorkspaceService:
             if not any(ws.get("is_default") for ws in user_workspaces.values()):
                 default_name = workspace_key(DEFAULT_WORKSPACE)
                 default = user_workspaces.get(default_name)
-                if default is None:
+                created = default is None
+                if created:
                     default = Workspace(
                         name=default_name,
                         uri=f"{KG_NS}{graph_name(user.username)}/{default_name}",
@@ -413,7 +421,11 @@ class WorkspaceService:
                     ).model_dump()
                     user_workspaces[default_name] = default
                 default["is_default"] = True
+            else:
+                created = False
             self._save_workspaces(workspaces)
+            if created:
+                workspace_created(effective_graph_uri(default["uri"]))
             current = next(
                 ws for ws in user_workspaces.values() if ws.get("is_default")
             )

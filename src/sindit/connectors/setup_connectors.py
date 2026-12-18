@@ -17,7 +17,7 @@ from sindit.initialize_vault import (
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.runtime_registry import Tickets, registry_key, workspace_closed
+from sindit.util.runtime_registry import Tickets, registry_key, workspace_gone
 from sindit.util.log import account_ref, log_error, logger
 from sindit.util.outbound import DestinationRefused
 
@@ -561,9 +561,7 @@ def create_property(
 
     def wait_for_connection():
         with _registry_lock:
-            if _property_tickets.is_current(key, ticket) and not workspace_closed(
-                key[0]
-            ):
+            if _property_tickets.is_current(key, ticket) and not workspace_gone(kg):
                 _orphaned_properties[key] = connection_uri
 
     # Only a connection of the property's own workspace (BE-12).
@@ -597,7 +595,7 @@ def create_property(
             # A workspace being deleted gets no runtime (B10.1).
             superseded = not _property_tickets.is_current(
                 key, ticket
-            ) or workspace_closed(key[0])
+            ) or workspace_gone(kg)
             attached = current is connection and new_property.connector is connection
             if attached and not superseded:
                 previous = properties.get(key)
@@ -812,9 +810,7 @@ def _update_connection(
 
     with _registry_lock:
         # A workspace being deleted gets no runtime (B10.1).
-        current = _connection_tickets.is_current(key, ticket) and not (
-            workspace_closed(key[0])
-        )
+        current = _connection_tickets.is_current(key, ticket) and not workspace_gone(kg)
         if current:
             old_connector = connections.get(key)
             connections[key] = connector

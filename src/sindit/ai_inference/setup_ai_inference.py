@@ -47,7 +47,7 @@ from sindit.util.runtime_registry import (
     KeyLocks,
     Tickets,
     registry_key,
-    workspace_closed,
+    workspace_gone,
 )
 from sindit.util.log import log_error, logger
 from sindit.util.outbound import DestinationRefused
@@ -299,15 +299,16 @@ def update_deployment_invoker(
     return None
 
 
-def _replace_deployment(key, invoker, refused: bool = False) -> bool:
+def _replace_deployment(key, invoker, refused: bool = False, kg=None) -> bool:
     """Install ``invoker`` (None: none) as deployment ``key``'s, attach the
     property invokers waiting for it, and stop the one it replaces. The
     registry lock is held only for the swap; the old invoker is stopped
     after it, and before the new one starts (B6.9). False if ``invoker`` was
-    not installed: its workspace is being deleted (B10.1)."""
+    not installed: the workspace of ``kg`` (the request's) is being deleted
+    (B10.1)."""
     with _registry_lock:
         taken_out = _tear_down_deployment(key, keep_properties=True)
-        if invoker is not None and workspace_closed(key[0]):
+        if invoker is not None and kg is not None and workspace_gone(kg):
             invoker = None  # not started: nothing to stop
             installed = False
         else:
@@ -408,7 +409,7 @@ def _update_deployment(
 
     # The old invoker stops; its property invokers are rebuilt for the new
     # one (a late answer of the old endpoint is not stored).
-    if not _replace_deployment(key, invoker):
+    if not _replace_deployment(key, invoker, kg=kg):
         return None  # never started: its workspace is being deleted
     try:
         invoker.start()
@@ -583,7 +584,7 @@ def _update_inference_property(
                 return current
             del ai_inference_properties[key]
             taken_out.append(_take_out(current, detach=True))
-        if workspace_closed(key[0]):
+        if workspace_gone(kg):
             # Its workspace is being deleted (B10.1).
             _orphaned_properties.pop(key, None)
             return None
