@@ -1,5 +1,5 @@
 from sindit.knowledge_graph.graph_model import TimeseriesProperty
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.connectors.connector import Connector, Property
 from sindit.connectors.connector_influxdb import InfluxDBConnector
@@ -52,7 +52,7 @@ class InfluxDBProperty(Property):
                 stop="now()",
             )
             if df is None or df.empty:
-                logger.debug(f"No data found for property {self.uri}")
+                logger.debug(f"No data found for property {node_ref(self.uri)}")
             else:
                 if "_time" in df.columns:
                     self.timestamp = df["_time"].iloc[0]
@@ -69,7 +69,9 @@ class InfluxDBProperty(Property):
                         )
                 except Exception as e:
                     self.timestamp = get_current_local_time()
-                    log_error("Property %s: timestamp not converted", e, self.uri)
+                    log_error(
+                        "Property %s: timestamp not converted", e, node_ref(self.uri)
+                    )
 
                 self.value = None
                 if self.field is not None:
@@ -144,7 +146,7 @@ class InfluxDBPropertyBuilder(ObjectBuilder):
             bucket = identifiers.get("bucket")
             if not bucket or not field:
                 logger.error(
-                    f"Node {uri} needs a bucket and a field in its "
+                    f"Node {node_ref(uri)} needs a bucket and a field in its "
                     "timeseriesIdentifiers, cannot create InfluxDBProperty"
                 )
                 return None
@@ -161,7 +163,7 @@ class InfluxDBPropertyBuilder(ObjectBuilder):
         else:
             logger.error(
                 (
-                    f"Node {node.uri} is not a TimeseriesProperty, "
+                    f"Node {node_ref(node.uri)} is not a TimeseriesProperty, "
                     "cannot create InfluxDBProperty"
                 )
             )

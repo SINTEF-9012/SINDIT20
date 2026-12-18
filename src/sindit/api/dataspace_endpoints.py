@@ -49,7 +49,7 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.kg_connector import NodeExists, NodeNotFound
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue, sparql_iri
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.util.outbound import check_configured
 
 # Depth at which the callback serves a published node (the node and its direct
@@ -287,7 +287,7 @@ def create_dataspace_management(
                 logger.info(
                     "Ignoring client sinditWorkspaceUri for dataspace %s; "
                     "using the caller's workspace",
-                    payload.uri,
+                    node_ref(payload.uri),
                 )
             payload.sinditWorkspaceUri = workspace.uri
             result = workspace.kg.save_node(payload, overwrite=overwrite)
@@ -448,7 +448,12 @@ def publish_nodes_to_dataspace(
                 try:
                     connector.publish_node(node)
                 except Exception as e:  # noqa: BLE001
-                    log_error("Dataspace %s: publishing %s failed", e, uri, node_uri)
+                    log_error(
+                        "Dataspace %s: publishing %s failed",
+                        e,
+                        node_ref(uri),
+                        node_ref(node_uri),
+                    )
                     failed[node_uri] = (
                         OWNED_ELSEWHERE
                         if isinstance(e, EDCAssetOwnedElsewhere)
@@ -677,7 +682,7 @@ def dataspace_node_callback(
         log_error(
             "Callback key validation error for %s",
             e,
-            dataspace_uri,
+            node_ref(dataspace_uri),
             level=logging.WARNING,
         )
         # Not told to the unauthenticated caller (BE-32).
@@ -698,7 +703,7 @@ def dataspace_node_callback(
         raise not_found
     node = _load_or_none(
         lambda: workspace_kg.load_node_by_uri(node_uri, depth=CALLBACK_NODE_DEPTH),
-        f"node {node_uri}",
+        f"node {node_ref(node_uri)}",
     )
     # A node listed before only these classes were published (B8.3).
     if node is None or not is_publishable(node):
@@ -769,7 +774,7 @@ def _published_node_uris(workspace_kg, dataspace_uri: str) -> set[str]:
     dataspace node is absent."""
     ds_node = _load_or_none(
         lambda: workspace_kg.get_dataspace_node_by_uri(dataspace_uri),
-        f"the published list of {dataspace_uri}",
+        f"the published list of {node_ref(dataspace_uri)}",
     )
     if not isinstance(ds_node, DataspaceManagement):
         return set()
@@ -849,7 +854,7 @@ def _list_published(ws: RequestWorkspace, ds_node, published, connector):
             log_error(
                 "Dataspace %s: saving its published list raised, but it was saved",
                 e,
-                dataspace_uri,
+                node_ref(dataspace_uri),
                 level=logging.WARNING,
             )
             return

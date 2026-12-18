@@ -88,3 +88,63 @@ class KeyLocks:
                 entry[1] -= 1
                 if entry[1] == 0:
                     del self._keys[key]
+
+
+# Workspace graphs being deleted or deleted (B10.1): no runtime of theirs may
+# be installed. Marked before a workspace's runtimes are stopped, so a start,
+# refresh or startup loading under way installs nothing afterwards (each
+# registry checks under its own lock, where it installs); cleared when the
+# delete fails, or when a workspace with that graph is created again.
+_closed_lock = threading.Lock()
+_closed_workspaces: set[str] = set()
+# How often a workspace with each graph was created again after a delete
+# (B10.1): a bound KG connector keeps the generation of its graph when it was
+# made (``SINDITKGConnector.for_graph``), so a request or runtime of a deleted
+# workspace is told apart from one of a new workspace with the same graph.
+_generations: dict[str, int] = {}
+
+
+def close_workspace(graph_uri: str) -> None:
+    """Refuse every runtime of workspace ``graph_uri`` from now on."""
+    with _closed_lock:
+        _closed_workspaces.add(str(graph_uri))
+
+
+def reopen_workspace(graph_uri: str) -> None:
+    """Let runtimes of workspace ``graph_uri`` be installed again (its delete
+    failed: the same workspace)."""
+    with _closed_lock:
+        _closed_workspaces.discard(str(graph_uri))
+
+
+def new_workspace(graph_uri: str) -> None:
+    """A workspace with graph ``graph_uri`` was created: its runtimes may be
+    installed, and those of an earlier workspace with that graph may not."""
+    with _closed_lock:
+        if str(graph_uri) in _closed_workspaces:
+            _closed_workspaces.discard(str(graph_uri))
+            _generations[str(graph_uri)] = _generations.get(str(graph_uri), 0) + 1
+
+
+def workspace_generation(graph_uri: str) -> int:
+    with _closed_lock:
+        return _generations.get(str(graph_uri), 0)
+
+
+def workspace_closed(graph_uri: str) -> bool:
+    """Whether workspace ``graph_uri`` is being deleted or was deleted."""
+    with _closed_lock:
+        return str(graph_uri) in _closed_workspaces
+
+
+def workspace_gone(kg_connector) -> bool:
+    """Whether the workspace ``kg_connector`` was bound to is being deleted
+    or was deleted, also when a workspace with the same graph was created
+    since: then nothing may be installed or written for it."""
+    graph = kg_connector.get_graph_uri()
+    # None for a connector not made by ``for_graph`` (a stand-in in tests).
+    generation = getattr(kg_connector, "workspace_generation", None)
+    with _closed_lock:
+        return graph in _closed_workspaces or (
+            isinstance(generation, int) and generation != _generations.get(graph, 0)
+        )

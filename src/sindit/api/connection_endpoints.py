@@ -15,7 +15,7 @@ from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.knowledge_graph.graph_model import AbstractAssetProperty, Connection
 from sindit.knowledge_graph.sparql_values import InvalidSparqlValue
 
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 from sindit.api.api import app
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
@@ -108,6 +108,23 @@ def _begin_refresh(workspace: RequestWorkspace, detail: str) -> tuple[str, str]:
             raise HTTPException(status_code=409, detail=detail)
         _refreshes_running.add(key)
     return key
+
+
+def reserve_refreshes(username: str, graph_uri: str) -> bool:
+    """Count a refresh of ``username`` in workspace ``graph_uri`` as running
+    while the workspace is deleted (B10.1), so none starts meanwhile; False
+    (nothing reserved) if one runs. Ended by :func:`end_reserved_refreshes`."""
+    key = (username, graph_uri)
+    with _refresh_lock:
+        if key in _refreshes_running:
+            return False
+        _refreshes_running.add(key)
+    return True
+
+
+def end_reserved_refreshes(username: str, graph_uri: str) -> None:
+    with _refresh_lock:
+        _refreshes_running.discard((username, graph_uri))
 
 
 def _collecting(collected: list, refresh) -> None:
@@ -352,7 +369,7 @@ def refresh_connection_by_uri(
     background_tasks.add_task(
         _refresh_task(
             key,
-            f"refresh of connection {connection_uri} (replace={replace})",
+            f"refresh of connection {node_ref(connection_uri)} (replace={replace})",
             refresh,
             workspace.kg.get_graph_uri(),
         )
@@ -447,7 +464,7 @@ def refresh_property_by_uri(
     background_tasks.add_task(
         _refresh_task(
             key,
-            f"refresh of property {property_uri} (replace={replace})",
+            f"refresh of property {node_ref(property_uri)} (replace={replace})",
             refresh,
             workspace.kg.get_graph_uri(),
         )

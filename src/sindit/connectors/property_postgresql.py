@@ -3,7 +3,7 @@ from sindit.connectors.connector import Connector, Property
 from datetime import datetime
 from sindit.knowledge_graph.kg_connector import SINDITKGConnector
 from sindit.knowledge_graph.graph_model import DatabaseProperty
-from sindit.util.log import logger
+from sindit.util.log import logger, node_ref
 from sindit.connectors.connector_postgresql import (
     PostgreSQLConnector,
     check_read_query,
@@ -83,17 +83,19 @@ class PostgreSQLProperty(Property):
 
                 # Log and update value in the knowledge graph
                 # Values may be personal data: not logged.
-                logger.debug(f"Property {self.uri} updated, timestamp {self.timestamp}")
+                logger.debug(
+                    f"Property {node_ref(self.uri)} updated, timestamp {self.timestamp}"
+                )
 
                 self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
             else:
-                logger.debug(f"No data found for property {self.uri}")
+                logger.debug(f"No data found for property {node_ref(self.uri)}")
 
     def _update_from_query(self, postgresql_connector: PostgreSQLConnector) -> None:
         """Read the value from the first row of ``self.query``."""
         columns, row = postgresql_connector.query_first_row(self.query)
         if row is None:
-            logger.debug(f"No data found for property {self.uri}")
+            logger.debug(f"No data found for property {node_ref(self.uri)}")
             return
         self.timestamp = datetime.now()
         if len(row) == 1:
@@ -101,7 +103,7 @@ class PostgreSQLProperty(Property):
         else:
             self.value = {column: value for column, value in zip(columns, row)}
         logger.debug(
-            f"Property {self.uri} updated ({len(row)} columns), "
+            f"Property {node_ref(self.uri)} updated ({len(row)} columns), "
             f"timestamp {self.timestamp}"
         )
         self.update_property_value_to_kg(self.uri, self.value, self.timestamp)
@@ -139,7 +141,7 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
                         check_read_query(query)
                     except ValueError as e:
                         logger.error(
-                            f"Node {uri} has an unusable query ({e}), "
+                            f"Node {node_ref(uri)} has an unusable query ({e}), "
                             "cannot create PostgreSQLProperty."
                         )
                         return None
@@ -147,7 +149,7 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
                         uri=uri, query=query, kg_connector=kg_connector
                     )
                 logger.error(
-                    f"Node {uri} has no query and is missing table or field "
+                    f"Node {node_ref(uri)} has no query and is missing table or field "
                     "identifiers, cannot create PostgreSQLProperty."
                 )
                 return None
@@ -163,20 +165,20 @@ class PostgreSQLPropertyBuilder(ObjectBuilder):
                 )
             except ValueError as e:
                 logger.error(
-                    f"Node {uri} has unusable identifiers ({e}), "
+                    f"Node {node_ref(uri)} has unusable identifiers ({e}), "
                     "cannot create PostgreSQLProperty."
                 )
                 return None
 
             if order_by is None:
                 logger.warning(
-                    f"Node {uri} has no orderBy in its propertyIdentifiers: "
+                    f"Node {node_ref(uri)} has no orderBy in its propertyIdentifiers: "
                     "it reads any row of its table, not the newest"
                 )
             return new_property
         else:
             logger.error(
-                f"Node {uri} is not an instance of DatabaseProperty, "
+                f"Node {node_ref(uri)} is not an instance of DatabaseProperty, "
                 "cannot create PostgreSQLProperty."
             )
             return None

@@ -29,7 +29,7 @@ from sindit.dataspace.edc_client import EDCManagementClient
 from sindit.knowledge_graph.graph_model import StreamingProperty
 from sindit.util import client_api, outbound
 from sindit.util.environment_and_configuration import get_environment_variable
-from sindit.util.log import error_summary, log_error, redact_url
+from sindit.util.log import error_summary, log_error, node_ref, redact_url
 
 EX = "http://example.org/b4-2#"
 # What a presigned URL looks like; the signature is made up.
@@ -106,7 +106,7 @@ def test_no_presigned_url_is_logged_when_storing_it_fails(caplog, mode):
             prop._generate_download_url(prop.connector)
 
     logged = _logged(caplog)
-    assert f"Failed to store the {mode} URL for {prop.uri}" in logged
+    assert f"Failed to store the {mode} URL for {node_ref(prop.uri)}" in logged
     assert SIGNATURE not in logged
     assert "X-Amz-" not in logged
     assert prop.value == PRESIGNED  # the URL itself is still kept
@@ -300,7 +300,7 @@ def test_no_mqtt_payload_is_logged(monkeypatch, caplog):
 
     logged = _logged(caplog)
     assert f"message of {len(PAYLOAD)} bytes on topic factory/t" in logged
-    assert f"Failed to save node {uri} to KG" in logged
+    assert f"Failed to save node {node_ref(uri)} to KG" in logged
     assert "payload-only-text" not in logged
 
 

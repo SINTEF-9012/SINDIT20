@@ -12,6 +12,7 @@ text, so clients logged their users out during an outage.
 The route tests reuse the in-memory API of test_workspace_isolation.py.
 """
 
+import contextlib
 import logging
 import sys
 import types
@@ -535,7 +536,9 @@ def test_errors_no_route_caught_answer_json(fresh, monkeypatch, error, status, d
     monkeypatch.setattr(
         auth_endpoints,
         "workspaceService",
-        types.SimpleNamespace(get_current_workspace=down),
+        types.SimpleNamespace(
+            get_current_workspace=down, selecting=contextlib.nullcontext
+        ),
     )
 
     response = fresh.client.get("/kg/nodes", headers=_auth(fresh, "alice"))

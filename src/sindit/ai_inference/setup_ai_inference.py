@@ -43,8 +43,13 @@ from sindit.initialize_vault import (
 from sindit.knowledge_graph.ai_deployment_model import AIModelDeployment
 from sindit.knowledge_graph.ai_inference_model import AIInferenceProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.runtime_registry import KeyLocks, Tickets, registry_key
-from sindit.util.log import log_error, logger
+from sindit.util.runtime_registry import (
+    KeyLocks,
+    Tickets,
+    registry_key,
+    workspace_gone,
+)
+from sindit.util.log import log_error, logger, node_ref
 from sindit.util.outbound import DestinationRefused
 
 # ---------------------------------------------------------------------------
@@ -154,7 +159,12 @@ def _stop_quietly(invoker) -> None:
     try:
         invoker.stop(no_update_connection_status=True)
     except Exception as exc:
-        log_error("Could not stop AI invoker %s", exc, invoker.uri, level=logging.DEBUG)
+        log_error(
+            "Could not stop AI invoker %s",
+            exc,
+            node_ref(invoker.uri),
+            level=logging.DEBUG,
+        )
 
 
 def _take_out(prop_invoker, detach: bool = False):
@@ -201,7 +211,9 @@ def _set_inactive(uri: str, kg: SINDITKGConnector) -> None:
             False,
         )
     except Exception as exc:
-        log_error("AI deployment %s: could not store isActive=False", exc, uri)
+        log_error(
+            "AI deployment %s: could not store isActive=False", exc, node_ref(uri)
+        )
 
 
 def _tear_down_deployment(key: tuple[str, str], keep_properties: bool) -> list:
@@ -229,7 +241,7 @@ def _tear_down_deployment(key: tuple[str, str], keep_properties: bool) -> list:
     def stop():
         _retire(old)
         _stop_quietly(old)
-        logger.info("AI invoker %s stopped", key[1])
+        logger.info("AI invoker %s stopped", node_ref(key[1]))
 
     return [stop] + taken_out
 
@@ -288,19 +300,30 @@ def update_deployment_invoker(
         try:
             _update()
         except Exception as exc:
-            log_error("update_deployment_invoker (async): failed for %s", exc, key[1])
+            log_error(
+                "update_deployment_invoker (async): failed for %s",
+                exc,
+                node_ref(key[1]),
+            )
 
     _pool.submit(_update_logged)
     return None
 
 
-def _replace_deployment(key, invoker, refused: bool = False) -> None:
+def _replace_deployment(key, invoker, refused: bool = False, kg=None) -> bool:
     """Install ``invoker`` (None: none) as deployment ``key``'s, attach the
     property invokers waiting for it, and stop the one it replaces. The
     registry lock is held only for the swap; the old invoker is stopped
-    after it, and before the new one starts (B6.9)."""
+    after it, and before the new one starts (B6.9). False if ``invoker`` was
+    not installed: the workspace of ``kg`` (the request's) is being deleted
+    (B10.1)."""
     with _registry_lock:
         taken_out = _tear_down_deployment(key, keep_properties=True)
+        if invoker is not None and kg is not None and workspace_gone(kg):
+            invoker = None  # not started: nothing to stop
+            installed = False
+        else:
+            installed = True
         if refused:
             _refused_deployments.add(key)
         if invoker is not None:
@@ -318,6 +341,7 @@ def _replace_deployment(key, invoker, refused: bool = False) -> None:
                         ai_inference_properties[prop_key] = prop_invoker
     # A late answer of the old endpoint is not stored once this returns.
     _release(taken_out)
+    return installed
 
 
 def _update_deployment(
@@ -334,6 +358,8 @@ def _update_deployment(
     node_uri = key[1]
     if not _tickets.is_current(key, ticket):
         return None  # a newer request decides
+    if workspace_gone(kg):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     if reload:
         node = _load_optional(kg, node_uri)
         if not _tickets.is_current(key, ticket):
@@ -364,7 +390,7 @@ def _update_deployment(
         log_error(
             "update_deployment_invoker: no invoker for %s",
             exc,
-            node_uri,
+            node_ref(node_uri),
             level=logging.WARNING,
         )
         _replace_deployment(key, None)
@@ -387,7 +413,7 @@ def _update_deployment(
         log_error(
             "update_deployment_invoker: no invoker for %s",
             exc,
-            node_uri,
+            node_ref(node_uri),
             level=logging.WARNING,
         )
         _replace_deployment(key, None, refused=True)
@@ -396,12 +422,15 @@ def _update_deployment(
 
     # The old invoker stops; its property invokers are rebuilt for the new
     # one (a late answer of the old endpoint is not stored).
-    _replace_deployment(key, invoker)
+    if not _replace_deployment(key, invoker, kg=kg):
+        return None  # never started: its workspace is being deleted
     try:
         invoker.start()
     except Exception as exc:
         log_error(
-            "update_deployment_invoker: failed to start invoker for %s", exc, node_uri
+            "update_deployment_invoker: failed to start invoker for %s",
+            exc,
+            node_ref(node_uri),
         )
         _set_inactive(node_uri, kg)
 
@@ -428,6 +457,36 @@ def remove_deployment_invoker(
     finally:
         _tickets.release(key, ticket)
     return removed
+
+
+def stop_workspace_invokers(graph_uri: str) -> None:
+    """Stop and forget every AI invoker of workspace ``graph_uri`` (its
+    delete, B10.1), as ``remove_deployment_invoker`` does for one deployment:
+    each deployment under a ticket and its lock, so a request still queued
+    for it does nothing and one running has ended first; property invokers
+    with their deployment, any other one (and waiting ones) after. Call after
+    ``close_workspace``: then nothing of the workspace is installed again.
+    No status is written."""
+    with _registry_lock:
+        deployment_keys = [key for key in ai_model_invokers if key[0] == graph_uri]
+    for key in deployment_keys:
+        ticket = _tickets.take(key)
+        try:
+            with _tickets.lock(key):
+                with _registry_lock:
+                    taken_out = _tear_down_deployment(key, keep_properties=False)
+                _release(taken_out)
+        finally:
+            _tickets.release(key, ticket)
+    with _registry_lock:
+        taken_out = []
+        for key in [key for key in ai_inference_properties if key[0] == graph_uri]:
+            taken_out.append(_take_out(ai_inference_properties.pop(key)))
+        for key in [key for key in _orphaned_properties if key[0] == graph_uri]:
+            del _orphaned_properties[key]
+        for key in [key for key in _refused_deployments if key[0] == graph_uri]:
+            _refused_deployments.discard(key)
+    _release(taken_out)
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +540,8 @@ def _update_inference_property(
     reload: bool,
 ) -> AIInferencePropertyInvoker | None:
     node_uri = key[1]
+    if workspace_gone(kg):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     if reload:
         node = _load_optional(kg, node_uri)
         if not isinstance(node, AIInferenceProperty):
@@ -510,7 +571,7 @@ def _update_inference_property(
             logger.debug(
                 "update_inference_property_node: %s has no inferenceDeployment, "
                 "skipping",
-                node_uri,
+                node_ref(node_uri),
             )
             return None
         deployment_key = registry_key(kg, deployment_uri)
@@ -540,10 +601,14 @@ def _update_inference_property(
                 return current
             del ai_inference_properties[key]
             taken_out.append(_take_out(current, detach=True))
+        if workspace_gone(kg):
+            # Its workspace is being deleted (B10.1).
+            _orphaned_properties.pop(key, None)
+            return None
         if invoker is None:
             logger.warning(
                 "update_inference_property_node: no active invoker for deployment %s",
-                deployment_uri,
+                node_ref(deployment_uri),
             )
             _orphaned_properties[key] = deployment_uri
             return None

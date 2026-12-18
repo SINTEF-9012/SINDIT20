@@ -34,6 +34,7 @@ from sindit.dataspace.edc_mapping import (
     build_http_asset,
     contract_definition_id_for,
     edc_asset_id,
+    id_for_log,
     is_legacy_asset,
     legacy_edc_asset_id,
 )
@@ -41,7 +42,7 @@ from sindit.common.semantic_knowledge_graph.rdf_model import UnknownNodeClass
 from sindit.knowledge_graph.dataspace_model import DataspaceManagement
 from sindit.knowledge_graph.graph_model import AbstractAsset, AbstractAssetProperty
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.log import log_error, logger
+from sindit.util.log import log_error, logger, node_ref
 
 # Why a node is in the ``failed`` of a publish, unpublish or sync: fixed
 # texts, never an EDC body or exception text (B3.4c).
@@ -149,7 +150,7 @@ class DataspaceConnector(Connector):
                 "Failed to persist isActive=%s on dataspace %s",
                 e,
                 is_connected,
-                self.uri,
+                node_ref(self.uri),
                 level=logging.WARNING,
             )
 
@@ -161,7 +162,7 @@ class DataspaceConnector(Connector):
         try:
             healthy = self.client.health_check()
             if not healthy:
-                logger.error("Dataspace EDC %s is not reachable", self.uri)
+                logger.error("Dataspace EDC %s is not reachable", node_ref(self.uri))
                 if not no_status:
                     self.update_connection_status(False)
                 return
@@ -171,9 +172,9 @@ class DataspaceConnector(Connector):
             self.is_connected = True
             if not no_status:
                 self.update_connection_status(True)
-            logger.info("Dataspace connector %s started", self.uri)
+            logger.info("Dataspace connector %s started", node_ref(self.uri))
         except EDCManagementClientError as e:
-            log_error("Failed to start dataspace connector %s", e, self.uri)
+            log_error("Failed to start dataspace connector %s", e, node_ref(self.uri))
             if not no_status:
                 self.update_connection_status(False)
 
@@ -182,7 +183,7 @@ class DataspaceConnector(Connector):
         self.is_connected = False
         if not no_status:
             self.update_connection_status(False)
-        logger.info("Dataspace connector %s stopped", self.uri)
+        logger.info("Dataspace connector %s stopped", node_ref(self.uri))
 
     # --------------------------------------------------------------- auth/token
 
@@ -240,9 +241,9 @@ class DataspaceConnector(Connector):
         )
         logger.info(
             "Published SINDIT node %s as EDC asset %s on dataspace %s",
-            getattr(node, "uri", node),
-            asset_id,
-            self.uri,
+            node_ref(getattr(node, "uri", node)),
+            id_for_log(asset_id),
+            node_ref(self.uri),
         )
         return asset_id
 
@@ -304,8 +305,8 @@ class DataspaceConnector(Connector):
         outcome = self._withdraw_asset(legacy_id)
         logger.info(
             "Dataspace %s: old EDC asset %s withdrawn (%s)",
-            self.uri,
-            legacy_id,
+            node_ref(self.uri),
+            id_for_log(legacy_id),
             outcome,
         )
         return outcome
@@ -316,18 +317,18 @@ class DataspaceConnector(Connector):
         if existing is None or not self._published_here(existing):
             logger.info(
                 "Not unpublishing %s from dataspace %s: EDC asset %s is %s",
-                node_uri,
-                self.uri,
-                asset_id,
+                node_ref(node_uri),
+                node_ref(self.uri),
+                id_for_log(asset_id),
                 "absent" if existing is None else "published elsewhere",
             )
             return "absent" if existing is None else "elsewhere"
         outcome = self._withdraw_asset(asset_id)
         logger.info(
             "Unpublished SINDIT node %s from dataspace %s (asset=%s, %s)",
-            node_uri,
-            self.uri,
-            asset_id,
+            node_ref(node_uri),
+            node_ref(self.uri),
+            id_for_log(asset_id),
             outcome,
         )
         return outcome
@@ -345,8 +346,8 @@ class DataspaceConnector(Connector):
             logger.info(
                 "Dataspace %s: kept EDC asset %s for its contract agreements; "
                 "it is no longer offered",
-                self.uri,
-                asset_id,
+                node_ref(self.uri),
+                id_for_log(asset_id),
             )
         return outcome
 
@@ -364,7 +365,10 @@ class DataspaceConnector(Connector):
                 self.unpublish_node(node_uri)
             except Exception as e:  # noqa: BLE001
                 log_error(
-                    "Dataspace %s: offer of %s not withdrawn", e, self.uri, node_uri
+                    "Dataspace %s: offer of %s not withdrawn",
+                    e,
+                    node_ref(self.uri),
+                    node_ref(node_uri),
                 )
                 failed.append(node_uri)
         return failed
@@ -389,7 +393,7 @@ class DataspaceConnector(Connector):
             log_error(
                 "Failed to (re)create public policy on dataspace %s",
                 e,
-                self.uri,
+                node_ref(self.uri),
                 level=logging.WARNING,
             )
             return False
@@ -448,7 +452,7 @@ class DataspaceConnector(Connector):
         try:
             remote_assets = self.client.list_assets()
         except EDCManagementClientError as e:
-            log_error("Failed to list assets during sync of %s", e, self.uri)
+            log_error("Failed to list assets during sync of %s", e, node_ref(self.uri))
             remote_assets = []
             complete = False
         # Only assets this node published: other SINDIT dataspace nodes (e.g. in
@@ -475,7 +479,8 @@ class DataspaceConnector(Connector):
                 )
                 if node is None:
                     logger.warning(
-                        "Skipping publish of %s: node not found in KG", node_uri
+                        "Skipping publish of %s: node not found in KG",
+                        node_ref(node_uri),
                     )
                     failed[node_uri] = NOT_FOUND
                     continue
@@ -487,17 +492,17 @@ class DataspaceConnector(Connector):
                 published_uris.add(node_uri)
             except NodeNotFound as e:
                 # Listed, but no longer stored (the loader raises this).
-                log_error("Failed to publish %s during sync", e, node_uri)
+                log_error("Failed to publish %s during sync", e, node_ref(node_uri))
                 failed[node_uri] = NOT_FOUND
                 complete = False
             except UnknownNodeClass:
                 # Stored, but of a class the node model cannot load.
                 not_publishable.append(node_uri)
             except EDCAssetOwnedElsewhere as e:
-                log_error("Failed to publish %s during sync", e, node_uri)
+                log_error("Failed to publish %s during sync", e, node_ref(node_uri))
                 failed[node_uri] = OWNED_ELSEWHERE
             except Exception as e:
-                log_error("Failed to publish %s during sync", e, node_uri)
+                log_error("Failed to publish %s during sync", e, node_ref(node_uri))
                 failed[node_uri] = PUBLISH_FAILED
                 complete = False
 
@@ -510,7 +515,7 @@ class DataspaceConnector(Connector):
             try:
                 existing = self.client.get_asset(legacy_id)
             except EDCManagementClientError as e:
-                log_error("Failed to read old EDC asset %s", e, legacy_id)
+                log_error("Failed to read old EDC asset %s", e, id_for_log(legacy_id))
                 failed[node_uri] = OLD_OFFER_KEPT
                 complete = False
                 continue
@@ -527,7 +532,9 @@ class DataspaceConnector(Connector):
             # Each id's asset deleted counts, also when the other id failed.
             removed += outcomes.count("deleted")
             if error is not None:
-                log_error("Failed to withdraw the offer of %s", error, node_uri)
+                log_error(
+                    "Failed to withdraw the offer of %s", error, node_ref(node_uri)
+                )
                 failed[node_uri] = UNPUBLISH_FAILED
                 complete = False
             else:
@@ -540,7 +547,7 @@ class DataspaceConnector(Connector):
             try:
                 current = self.client.get_asset(asset_id)
             except EDCManagementClientError as e:
-                log_error("Failed to read orphan asset %s", e, asset_id)
+                log_error("Failed to read orphan asset %s", e, id_for_log(asset_id))
                 # Named only if the inventory record is this workspace's: one
                 # without a workspace may be another's (its URI not shown).
                 if self._published_here(remote[asset_id]):
@@ -559,7 +566,9 @@ class DataspaceConnector(Connector):
                     # references it (decision 11, BE-73).
                     outcome = self._withdraw_asset(asset_id)
                 except EDCManagementClientError as e:
-                    log_error("Failed to remove orphan asset %s", e, asset_id)
+                    log_error(
+                        "Failed to remove orphan asset %s", e, id_for_log(asset_id)
+                    )
                     outcome = None
             removed += outcome == "deleted"
             if outcome is None:
@@ -575,7 +584,9 @@ class DataspaceConnector(Connector):
             "removed": removed,
         }
         # Counts only: the reasons name node URIs.
-        logger.info("Dataspace %s sync: %s, %d failed", self.uri, summary, len(failed))
+        logger.info(
+            "Dataspace %s sync: %s, %d failed", node_ref(self.uri), summary, len(failed)
+        )
         self.last_sync_complete = complete
         return {**summary, "failed": failed}
 
@@ -592,15 +603,15 @@ class DataspaceConnector(Connector):
                 "Dataspace %s: moving old EDC asset %s is incomplete, retried "
                 "on the next sync",
                 e,
-                self.uri,
-                asset_id,
+                node_ref(self.uri),
+                id_for_log(asset_id),
             )
             return None
         if outcome != "referenced":  # a kept asset is logged when kept
             logger.info(
                 "Dataspace %s: old EDC asset %s %s (now %s)",
-                self.uri,
-                asset_id,
+                node_ref(self.uri),
+                id_for_log(asset_id),
                 outcome,
                 self._asset_id(node_uri) if node_uri else "not listed",
             )

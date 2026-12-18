@@ -2,6 +2,7 @@ import contextlib
 import contextvars
 import logging
 import threading
+import time
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 
 from sindit.knowledge_graph.graph_model import (
@@ -17,8 +18,8 @@ from sindit.initialize_vault import (
 from sindit.connectors.connector import Connector
 from sindit.connectors.connector import Property
 from sindit.knowledge_graph.kg_connector import NodeNotFound, SINDITKGConnector
-from sindit.util.runtime_registry import Tickets, registry_key
-from sindit.util.log import account_ref, log_error, logger
+from sindit.util.runtime_registry import Tickets, registry_key, workspace_gone
+from sindit.util.log import account_ref, log_error, logger, node_ref
 from sindit.util.outbound import DestinationRefused
 
 from sindit.connectors.connector_factory import connector_factory, property_factory
@@ -168,11 +169,139 @@ def _retire(runtime) -> None:
         runtime.retired = True
 
 
-def _stop_quietly(connector) -> None:
+# Connectors no longer registered (replaced, removed, never installed) whose
+# own ``stop`` raised, by registry key (B12.2): their threads or clients may
+# still run, and nothing else refers to them. They write no status and are
+# never attached again; ``retry_failed_stops`` calls their ``stop`` again at
+# the next refresh of their workspace, at its delete and at the app's
+# shutdown. Each is forgotten once a stop of it returns, a retry's or any
+# other teardown's (``_stop_quietly``).
+_failed_stops: dict[tuple[str, str], list[Connector]] = {}
+# The kept connectors (by ``id``) whose stop a retry is calling now; they stay
+# listed meanwhile. ``_retry_ended`` is notified when such a call ends.
+_retrying: set[int] = set()
+_retry_ended = threading.Condition(_registry_lock)
+# Those of them whose retry the shutdown no longer waited for: if its stop
+# raises, that retry calls ``stop`` once more itself.
+_handed_over: set[int] = set()
+# Seconds the shutdown's retry waits for retries already under way (a
+# startup loading's or a refresh's) to end, so it can try those that failed.
+SHUTDOWN_RETRY_WAIT = 10
+
+
+def _keep_failed_stop(key: tuple[str, str], connector: Connector) -> None:
+    with _registry_lock:
+        kept = _failed_stops.setdefault(key, [])
+        if not any(other is connector for other in kept):
+            kept.append(connector)
+
+
+def _forget_failed_stop(key: tuple[str, str], connector: Connector) -> None:
+    """Forget ``connector`` (only that instance) as kept under ``key``."""
+    with _registry_lock:
+        kept = _failed_stops.get(key)
+        if kept is None:
+            return
+        kept[:] = [other for other in kept if other is not connector]
+        if not kept:
+            del _failed_stops[key]
+
+
+def _stop_quietly(key: tuple[str, str], connector) -> None:
+    """Stop ``connector``, no longer registered under ``key`` (or about to
+    be taken out). One whose stop raises is kept for another try
+    (``retry_failed_stops``); one whose stop returns is forgotten, also when
+    an earlier stop of it had raised."""
     try:
         connector.stop(no_update_connection_status=True)
     except Exception as e:
-        log_error("Could not stop connector %s", e, connector.uri, level=logging.DEBUG)
+        log_error(
+            "Could not stop connector %s; it is stopped again later",
+            e,
+            node_ref(connector.uri),
+            level=logging.WARNING,
+        )
+        _keep_failed_stop(key, connector)
+    else:
+        _forget_failed_stop(key, connector)
+
+
+def _end_retry(connector) -> None:
+    """The retry of ``connector`` is over (lock held)."""
+    _retrying.discard(id(connector))
+    _handed_over.discard(id(connector))
+    _retry_ended.notify_all()
+
+
+def retry_failed_stops(graph_uri: str | None = None, wait: float = 0) -> None:
+    """Call ``stop`` again on the connectors of workspace ``graph_uri``
+    (every workspace's when None) whose stop raised (B12.2): one whose stop
+    returns is forgotten, one whose stop raises again stays kept. A connector
+    another retry is stopping now is left to it; with ``wait``, that retry
+    is waited for up to ``wait`` seconds first, so those it could not stop
+    are tried here too (the shutdown). One such retry still under way then
+    is handed the last try: if its stop raises, it calls ``stop`` once more
+    itself (``_handed_over``). One registered again under its key (a start
+    that ended while the app shut down) belongs to the registry and is only
+    forgotten here. Never raises; the registry lock is not held during a
+    stop."""
+
+    def matching():
+        return [
+            (key, connector)
+            for key, kept in _failed_stops.items()
+            if graph_uri is None or key[0] == graph_uri
+            for connector in kept
+        ]
+
+    def under_way():
+        return [c for _, c in matching() if id(c) in _retrying]
+
+    with _registry_lock:
+        deadline = time.monotonic() + wait
+        while wait and under_way():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # Not waited for any longer: the last try is theirs.
+                _handed_over.update(id(c) for c in under_way())
+                break
+            _retry_ended.wait(remaining)
+        taken = [(key, c) for key, c in matching() if id(c) not in _retrying]
+        _retrying.update(id(connector) for _, connector in taken)
+    for key, connector in taken:
+        last_try = False
+        while True:
+            try:
+                with _registry_lock:
+                    registered = connections.get(key) is connector
+                if not registered:
+                    connector.stop(no_update_connection_status=True)
+            except Exception as e:  # noqa: BLE001
+                with _registry_lock:
+                    # Decided with the retry's end in one step, so a
+                    # shutdown either hands this over first or no longer
+                    # finds it under way and tries it itself.
+                    again = not last_try and id(connector) in _handed_over
+                    if not again:
+                        _end_retry(connector)
+                if again:
+                    last_try = True
+                    continue
+                log_error(
+                    "Connector %s did not stop again",
+                    e,
+                    node_ref(connector.uri),
+                    level=logging.DEBUG,
+                )
+            else:
+                with _registry_lock:
+                    _forget_failed_stop(key, connector)
+                    _end_retry(connector)
+                if not registered:
+                    logger.info(
+                        "Connector %s stopped on another try", node_ref(connector.uri)
+                    )
+            break
 
 
 # Set by the app's shutdown, cleared by its startup (B7.3): no connector
@@ -195,7 +324,8 @@ def stop_all_connectors() -> None:
     rebuilt with the connection). So an older request does not install or
     start it again, and a start of it under way stops it again when it
     returns, also after a later startup. No connector starts until the next
-    startup (``allow_connector_starts``). Never raises."""
+    startup (``allow_connector_starts``). Connectors whose stop raised
+    earlier are stopped again (``retry_failed_stops``). Never raises."""
     with _registry_lock:
         _shut_down.set()
         keys = list(connections)
@@ -212,7 +342,55 @@ def stop_all_connectors() -> None:
             try:
                 _retire_connector(key, connector)
             except Exception as e:  # noqa: BLE001
-                log_error("Could not stop connector %s", e, connector.uri)
+                log_error("Could not stop connector %s", e, node_ref(connector.uri))
+    # Also those whose stop raised before (B12.2), after retries under way.
+    retry_failed_stops(wait=SHUTDOWN_RETRY_WAIT)
+
+
+def stop_workspace_connectors(graph_uri: str) -> None:
+    """Stop and forget every connector and property of workspace
+    ``graph_uri`` (its delete, B10.1), as ``remove_connection_node`` and
+    ``remove_property_node`` do for one node: each under a ticket of its own,
+    so an update still queued for it does nothing; retired, so no status is
+    written. Call after ``close_workspace``: then nothing of the workspace is
+    installed again, and a start under way stops its connector again when it
+    returns (``_start_and_check``). The workspace's connectors whose stop
+    raised earlier are stopped again (``retry_failed_stops``). Its other
+    workspaces' runtimes, and another workspace's with the same URIs, are
+    left alone."""
+    with _registry_lock:
+        connection_keys = [key for key in connections if key[0] == graph_uri]
+        property_keys = [key for key in properties if key[0] == graph_uri]
+    for key in connection_keys:
+        ticket = _connection_tickets.take(key)
+        try:
+            with _registry_lock:
+                connection = connections.pop(key, None)
+                if connection is not None:
+                    _retire(connection)
+        finally:
+            _connection_tickets.release(key, ticket)
+        if connection is not None:
+            try:
+                _release_observers(connection)
+            finally:
+                _stop_quietly(key, connection)
+            connection.cleanup()
+    for key in property_keys:
+        ticket = _property_tickets.take(key)
+        try:
+            with _registry_lock:
+                prop = properties.pop(key, None)
+        finally:
+            _property_tickets.release(key, ticket)
+        if prop is not None:
+            _detach(prop)
+    with _registry_lock:
+        for key in [key for key in _orphaned_properties if key[0] == graph_uri]:
+            del _orphaned_properties[key]
+    # Also those whose stop raised before (B12.2); one that still does not
+    # stop is tried again at shutdown.
+    retry_failed_stops(graph_uri)
 
 
 def _load_optional(kg: SINDITKGConnector, uri: str):
@@ -274,7 +452,7 @@ def update_property_node(
         else:
             _pending_update(_property_updates, key, ended)
     if ticket is None:
-        logger.debug(f"Property {node.uri} is being updated already")
+        logger.debug(f"Property {node_ref(node.uri)} is being updated already")
         return None
     _collect(ended)
 
@@ -301,7 +479,7 @@ def update_property_node(
         except Exception as e:
             # The route has answered already: the log is where it shows
             # (BE-49).
-            log_error("Error updating property %s", e, key[1])
+            log_error("Error updating property %s", e, node_ref(key[1]))
 
     _submit(_update_logged)
     return None  # Async operations don't return the property immediately
@@ -318,6 +496,8 @@ def _update_property_sync(
 ) -> Property:
     """Update the property ``key`` for the request holding ``ticket``; a
     request superseded by a newer one changes nothing."""
+    if workspace_gone(kg_connector):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     # Warning: connection has to be created before the property.
     # Otherwise, the property will not be attached to the connection
     # or call intialize_connections_and_properties() again
@@ -407,7 +587,7 @@ def remove_connection_node(
     finally:
         # Also when a property's cleanup raises: it is no longer registered,
         # so nothing else would stop it (B7.4).
-        _stop_quietly(connection)
+        _stop_quietly(key, connection)
     connection.cleanup()
     return True
 
@@ -451,7 +631,7 @@ def _retire_connector(connection_key: tuple[str, str], old: Connector) -> None:
                 # Also one still being built: it settles this entry itself.
                 _orphaned_properties[prop_key] = connection_key[1]
     finally:
-        _stop_quietly(old)
+        _stop_quietly(connection_key, old)
 
 
 def _restore_orphans(
@@ -480,7 +660,7 @@ def _restore_orphans(
                 reload=True,
             )
         except Exception as e:
-            log_error("Property %s not rebuilt", e, uri)
+            log_error("Property %s not rebuilt", e, node_ref(uri))
 
 
 # TODO: Add support for other types of properties here
@@ -520,7 +700,7 @@ def create_property(
 
     def wait_for_connection():
         with _registry_lock:
-            if _property_tickets.is_current(key, ticket):
+            if _property_tickets.is_current(key, ticket) and not workspace_gone(kg):
                 _orphaned_properties[key] = connection_uri
 
     # Only a connection of the property's own workspace (BE-12).
@@ -551,7 +731,10 @@ def create_property(
         connection.attach(new_property)
         with _registry_lock:
             current = connections.get(connection_key)
-            superseded = not _property_tickets.is_current(key, ticket)
+            # A workspace being deleted gets no runtime (B10.1).
+            superseded = not _property_tickets.is_current(
+                key, ticket
+            ) or workspace_gone(kg)
             attached = current is connection and new_property.connector is connection
             if attached and not superseded:
                 previous = properties.get(key)
@@ -711,6 +894,8 @@ def _update_connection(
     kg: SINDITKGConnector,
     reload: bool,
 ) -> Connector:
+    if workspace_gone(kg):
+        return None  # its workspace was deleted: changes nothing (B10.1)
     if reload:
         node = _load_optional(kg, key[1])
         if not isinstance(node, Connection):
@@ -735,9 +920,9 @@ def _update_connection(
         if isinstance(e, (UnresolvedSecret, DestinationRefused)):
             # Its text (LogSafe) names the secret path, never the secret,
             # and no destination address.
-            log_error("Connection %s not created", e, node.uri)
+            log_error("Connection %s not created", e, node_ref(node.uri))
         else:
-            log_error("Error updating connection node %s", e, node.uri)
+            log_error("Error updating connection node %s", e, node_ref(node.uri))
         with _registry_lock:
             if not _connection_tickets.is_current(key, ticket):
                 return None  # a newer update decides
@@ -758,14 +943,18 @@ def _update_connection(
             except Exception as err:
                 status_error = err
         if old is not None:
-            logger.info(f"Connection {node.uri} stopped: its replacement was not built")
+            logger.info(
+                "Connection %s stopped: its replacement was not built",
+                node_ref(node.uri),
+            )
             _retire_connector(key, old)
         if status_error is not None:
             raise status_error
         return None
 
     with _registry_lock:
-        current = _connection_tickets.is_current(key, ticket)
+        # A workspace being deleted gets no runtime (B10.1).
+        current = _connection_tickets.is_current(key, ticket) and not workspace_gone(kg)
         if current:
             old_connector = connections.get(key)
             connections[key] = connector
@@ -774,8 +963,9 @@ def _update_connection(
         else:
             registered = connections.get(key)
     if not current:
-        # Never started; a newer update decides.
-        _stop_quietly(connector)
+        # Never started; a newer update decides (or the workspace is being
+        # deleted).
+        _stop_quietly(key, connector)
         return registered
     if old_connector is not None:
         # Its properties are rebuilt for the new connector below.
@@ -810,7 +1000,7 @@ def _start_connector(
         else:
             connector.start_ended = ended
     if ended is None:
-        logger.debug(f"Connector {connector.uri} is starting already")
+        logger.debug(f"Connector {node_ref(connector.uri)} is starting already")
         return
     _collect(ended)
 
@@ -873,7 +1063,9 @@ def _mark_start_failed(key, connector: Connector) -> None:
         # the stored node is read or written back.
         _write_status(connector, False)
     except Exception as e:
-        log_error("Could not mark connector %s as not connected", e, connector.uri)
+        log_error(
+            "Could not mark connector %s as not connected", e, node_ref(connector.uri)
+        )
 
 
 def _start_connector_sync(key, connector: Connector):
@@ -896,18 +1088,18 @@ def _start_and_check(key, connector: Connector):
             log_error(
                 "Could not stop connector %s before starting",
                 e,
-                connector.uri,
+                node_ref(connector.uri),
                 level=logging.DEBUG,
             )
 
         connector.start()
     except Exception as e:
-        log_error("Error starting connector %s", e, connector.uri)
+        log_error("Error starting connector %s", e, node_ref(connector.uri))
         _mark_start_failed(key, connector)
     with _registry_lock:
         current = connections.get(key) is connector and not _shut_down.is_set()
     if not current:
-        _stop_quietly(connector)
+        _stop_quietly(key, connector)
 
 
 def _start_connector_async(key, connector: Connector, release) -> None:
@@ -921,7 +1113,9 @@ def _start_connector_async(key, connector: Connector, release) -> None:
             with _registry_lock:
                 if connections.get(key) is not connector:
                     return
-            logger.info(f"Starting connector {connector.uri} in background...")
+            logger.info(
+                f"Starting connector {node_ref(connector.uri)} in background..."
+            )
             _start_and_check(key, connector)
         finally:
             release()
@@ -984,6 +1178,8 @@ def initialize_connections_and_properties(
     is not undone by older data.
     """
     require_vault_owner(username)
+    # Connectors of the workspace whose stop raised are stopped again (B12.2).
+    retry_failed_stops(kg_connector.get_graph_uri())
     # First initialize all connections
     not_built = set()
     for node in _iter_nodes_by_class(
@@ -1017,7 +1213,8 @@ def initialize_connections_and_properties(
                     )
             if waiting:
                 logger.info(
-                    f"Property {node.uri} not refreshed: its connection was not built"
+                    "Property %s not refreshed: its connection was not built",
+                    node_ref(node.uri),
                 )
                 continue
         update_property_node(
@@ -1145,6 +1342,7 @@ def refresh_connection(
         kg_connector: The KG connector bound to the caller's workspace (see
             ``initialize_connections_and_properties``)
     """
+    retry_failed_stops(kg_connector.get_graph_uri())  # B12.2
     node: Connection = kg_connector.load_node_by_uri(connection_uri)
     if node is not None:
         update_connection_node(
@@ -1176,6 +1374,7 @@ def refresh_property(
         kg_connector: The KG connector bound to the caller's workspace (see
             ``initialize_connections_and_properties``)
     """
+    retry_failed_stops(kg_connector.get_graph_uri())  # B12.2
     node: AbstractAssetProperty = kg_connector.load_node_by_uri(property_uri)
     if node is not None:
         update_property_node(
