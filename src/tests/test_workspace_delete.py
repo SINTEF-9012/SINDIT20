@@ -762,9 +762,11 @@ def test_a_request_binds_the_workspace_it_found(env, monkeypatch):
     record = service.find_workspace(alice, "Plant")
     real_find = service.find_workspace
     meanwhile = []
+    closed = threading.Event()
 
     def delete_and_create():
         runtime_registry.close_workspace(api.plant)
+        closed.set()
         service.delete_workspace(alice, record)
         service.create_workspace(alice, "Plant")
 
@@ -773,6 +775,7 @@ def test_a_request_binds_the_workspace_it_found(env, monkeypatch):
         if not meanwhile:
             meanwhile.append(threading.Thread(target=delete_and_create))
             meanwhile[0].start()
+            assert closed.wait(WAIT)  # the old graph is closed now
             meanwhile[0].join(0.3)  # done now, unless it waits for the lookup
         return found
 
@@ -862,10 +865,12 @@ def test_a_switch_binds_the_workspace_it_created(env, monkeypatch):
     record = service.find_workspace(alice, "Plant")
     real_create = service.create_workspace
     meanwhile, loads = [], []
+    closed = threading.Event()
     real_start = api.setup_dataspace._start_dataspaces
 
     def delete_and_create():
         runtime_registry.close_workspace(api.plant)
+        closed.set()
         service.delete_workspace(alice, record)
         real_create(alice, "Plant")
 
@@ -874,6 +879,7 @@ def test_a_switch_binds_the_workspace_it_created(env, monkeypatch):
         if not meanwhile:
             meanwhile.append(threading.Thread(target=delete_and_create))
             meanwhile[0].start()
+            assert closed.wait(WAIT)  # the old graph is closed now
             meanwhile[0].join(0.3)  # done now, unless it waits for the switch
         return created
 
