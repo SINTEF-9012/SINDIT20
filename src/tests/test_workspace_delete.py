@@ -822,3 +822,70 @@ def test_an_s3_connector_stops_its_thread_when_its_client_fails_to_close():
     connector.stop(no_update_connection_status=True)
     thread.join(WAIT)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("loader", ["lazy", "startup"])
+def test_a_load_whose_workspace_was_deleted_meanwhile_records_nothing(
+    env, monkeypatch, loader
+):
+    """A load that lists the dataspaces while the workspace is deleted and
+    created again does not mark the new workspace as loaded."""
+    api = env
+    graph = api.plant
+    old_kg = api.plant_kg
+
+    def deleted_and_created_meanwhile(self, *args, **kwargs):
+        runtime_registry.close_workspace(graph)
+        runtime_registry.new_workspace(graph)
+        return []
+
+    monkeypatch.setattr(
+        SINDITKGConnector, "get_dataspace_node_uris", deleted_and_created_meanwhile
+    )
+    api.setup_dataspace._initialized_workspaces.discard(graph)
+    if loader == "lazy":
+        api.setup_dataspace.load_dataspaces_for_current_graph(
+            force=True, username="alice", kg_connector=old_kg
+        )
+    else:
+        api.setup_dataspace.start_missing_dataspaces("alice", old_kg)
+    assert graph not in api.setup_dataspace._initialized_workspaces
+
+
+def test_a_switch_binds_the_workspace_it_created(env, monkeypatch):
+    """A delete and a new workspace of the same name made while a switch
+    selects its workspace: the switch loads (and restarts) nothing of the
+    new one."""
+    api = env
+    service = api.workspace_service
+    alice = User(username="alice")
+    record = service.find_workspace(alice, "Plant")
+    real_create = service.create_workspace
+    meanwhile, loads = [], []
+    real_start = api.setup_dataspace._start_dataspaces
+
+    def delete_and_create():
+        runtime_registry.close_workspace(api.plant)
+        service.delete_workspace(alice, record)
+        real_create(alice, "Plant")
+
+    def create(user, name, create_only=False):
+        created = real_create(user, name, create_only=create_only)
+        if not meanwhile:
+            meanwhile.append(threading.Thread(target=delete_and_create))
+            meanwhile[0].start()
+            meanwhile[0].join(0.3)  # done now, unless it waits for the switch
+        return created
+
+    def start(kg_connector, *args, **kwargs):
+        loads.append(kg_connector.get_graph_uri())
+        return real_start(kg_connector, *args, **kwargs)
+
+    monkeypatch.setattr(service, "create_workspace", create)
+    monkeypatch.setattr(api.setup_dataspace, "_start_dataspaces", start)
+    response = api.client.post(
+        "/ws/switch", params={"workspace_name": "Plant"}, headers=_auth(api)
+    )
+    meanwhile[0].join(WAIT)
+    assert response.status_code == 200
+    assert loads == []

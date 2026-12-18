@@ -185,21 +185,24 @@ def switch_workspace(
     (B8.2).
     """
     try:
-        if not create_only:
-            # As before B8.2, when the login dependency read the current
-            # workspace: an account without workspaces gets DefaultWorkspace
-            # too. A create-only request creates only the one it names.
-            workspaceService.get_current_workspace(current_user)
-        new_workspace = workspaceService.create_workspace(
-            current_user, workspace_name, create_only=create_only
-        )
+        # Created (or found) and bound in one step: the connector belongs to
+        # this workspace, not to one created after its delete (B10.1).
+        with workspaceService.selecting():
+            if not create_only:
+                # As before B8.2, when the login dependency read the current
+                # workspace: an account without workspaces gets
+                # DefaultWorkspace too. A create-only request creates only
+                # the one it names.
+                workspaceService.get_current_workspace(current_user)
+            new_workspace = workspaceService.create_workspace(
+                current_user, workspace_name, create_only=create_only
+            )
+            kg = sindit_kg_connector.for_graph(new_workspace.uri.strip())
         # The dataspaces of the workspace switched to, read through a
         # connector bound to it (BE-01). Later
         # requests read the new workspace from the registry.
         load_dataspaces_for_current_graph(
-            force=True,
-            username=current_user.username,
-            kg_connector=sindit_kg_connector.for_graph(new_workspace.uri.strip()),
+            force=True, username=current_user.username, kg_connector=kg
         )
         return new_workspace
         # TODO: switching to a new workspace should also

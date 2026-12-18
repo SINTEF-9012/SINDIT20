@@ -615,10 +615,15 @@ def load_dataspaces_for_current_graph(
         # Not read: whatever was loaded before may be out of date; the next
         # request tries again (BE-21).
         with _lock:
-            _initialized_workspaces.discard(current_graph)
-            _lazy_retry_at.pop(current_graph, None)
+            if not workspace_gone(kg_connector):
+                _initialized_workspaces.discard(current_graph)
+                _lazy_retry_at.pop(current_graph, None)
         return
     with _lock:
+        if workspace_gone(kg_connector):
+            # Deleted meanwhile: its outcome says nothing about a workspace
+            # created since with the same graph (B10.1).
+            return
         if not_running:
             _lazy_retry_at[current_graph] = time.monotonic() + LAZY_RETRY_INTERVAL
             _initialized_workspaces.discard(current_graph)
@@ -650,6 +655,8 @@ def start_missing_dataspaces(
         return False
     if not not_running:
         with _lock:
+            if workspace_gone(kg_connector):
+                return True  # deleted meanwhile: records nothing (B10.1)
             _lazy_retry_at.pop(current_graph, None)
             if _settled(current_graph):
                 _initialized_workspaces.add(current_graph)
