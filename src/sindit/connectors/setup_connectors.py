@@ -229,7 +229,9 @@ def retry_failed_stops(graph_uri: str | None = None, wait: float = 0) -> None:
     returns is forgotten, one whose stop raises again stays kept. A connector
     another retry is stopping now is left to it; with ``wait``, that retry
     is waited for up to ``wait`` seconds first, so those it could not stop
-    are tried here too (the shutdown). One registered again under its key
+    are tried here too (the shutdown); while the app shuts down, a retry
+    whose stop raises tries once more itself, for one the shutdown no longer
+    waited for. One registered again under its key
     (a start that ended while the app shut down) belongs to the registry and
     is only forgotten here. Never raises; the registry lock is not held
     during a stop."""
@@ -262,7 +264,15 @@ def retry_failed_stops(graph_uri: str | None = None, wait: float = 0) -> None:
             with _registry_lock:
                 registered = connections.get(key) is connector
             if not registered:
-                connector.stop(no_update_connection_status=True)
+                try:
+                    connector.stop(no_update_connection_status=True)
+                except Exception:
+                    if not _shut_down.is_set():
+                        raise
+                    # The app is shutting down, and its retry waits for this
+                    # one at most SHUTDOWN_RETRY_WAIT: it may have ended
+                    # already, so one more try here.
+                    connector.stop(no_update_connection_status=True)
         except Exception as e:  # noqa: BLE001
             log_error(
                 "Connector %s did not stop again",

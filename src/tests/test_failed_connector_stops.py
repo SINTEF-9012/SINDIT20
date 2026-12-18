@@ -273,11 +273,17 @@ def test_a_later_stop_that_returns_forgets_a_failed_one(fresh, monkeypatch):
     assert api.connectors._failed_stops == {}
 
 
-def test_the_shutdown_waits_for_a_retry_under_way_and_tries_again(fresh):
+@pytest.mark.parametrize("after_the_wait", [False, True])
+def test_a_retry_under_way_at_shutdown_is_tried_once_more(
+    fresh, monkeypatch, after_the_wait
+):
     """A refresh is stopping a kept connector again when the app shuts down;
-    that stop raises once more after the shutdown's own retry has begun. The
-    shutdown waits for it and calls the connector's stop a third time."""
+    that stop raises after the shutdown's own retry has begun, while the
+    shutdown waits for it or once it no longer does. The connector's stop is
+    called once more, and it is no longer kept."""
     api = fresh
+    if after_the_wait:
+        monkeypatch.setattr(api.connectors, "SHUTDOWN_RETRY_WAIT", 0.1)
     key = isolation._key(api, "alice", CONNECTION)
     stopping, release = threading.Event(), threading.Event()
     stops = []
@@ -301,8 +307,9 @@ def test_the_shutdown_waits_for_a_retry_under_way_and_tries_again(fresh):
     assert stopping.wait(timeout=isolation.MEET_TIMEOUT)
     shutdown = threading.Thread(target=api.connectors.stop_all_connectors, daemon=True)
     shutdown.start()
-    shutdown.join(timeout=0.2)
-    assert shutdown.is_alive()  # waiting for the retry under way
+    shutdown.join(timeout=isolation.MEET_TIMEOUT if after_the_wait else 0.2)
+    # Waiting for the retry under way, or done waiting.
+    assert shutdown.is_alive() is not after_the_wait
     assert len(stops) == 1
 
     release.set()
