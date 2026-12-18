@@ -12,6 +12,7 @@ The MQTT client is the fake of test_workspace_isolation.py; its
 ``loop_stop`` raises once, so the first ``stop`` never disconnects.
 """
 
+import threading
 import types
 
 import pytest
@@ -46,6 +47,7 @@ def _failing_once(connector):
     ``loop_stop`` and ``disconnect`` calls."""
     calls = types.SimpleNamespace(loop_stops=0, disconnects=0)
     client = connector.client
+    real_disconnect = client.disconnect
 
     def loop_stop():
         calls.loop_stops += 1
@@ -54,6 +56,7 @@ def _failing_once(connector):
 
     def disconnect():
         calls.disconnects += 1
+        real_disconnect()
 
     client.loop_stop, client.disconnect = loop_stop, disconnect
     return calls
@@ -87,16 +90,22 @@ def _start_alices_connection(api):
 
 
 def test_a_deleted_connection_whose_stop_raised_is_stopped_at_the_next_refresh(
-    fresh, status_writes
+    fresh, status_writes, monkeypatch
 ):
+    """Its network loop runs on after the failed stop and ends at the next
+    refresh of the workspace."""
     api = fresh
+    isolation._loop_until_disconnected(monkeypatch)
     connector = _start_alices_connection(api)
+    assert connector.handshake.result(timeout=isolation.MEET_TIMEOUT) is None
+    status_writes.clear()  # the broker's answer
     calls = _failing_once(connector)
     key = isolation._key(api, "alice", CONNECTION)
 
     isolation._delete(api, "alice", CONNECTION)
 
     assert calls.disconnects == 0  # the first stop raised
+    assert connector.thread.is_alive()
     assert api.connectors._failed_stops == {key: [connector]}
     assert key not in api.connectors.connections
 
@@ -104,6 +113,8 @@ def test_a_deleted_connection_whose_stop_raised_is_stopped_at_the_next_refresh(
     assert response.status_code == 200, response.text
 
     assert calls.loop_stops == 2 and calls.disconnects == 1
+    connector.thread.join(timeout=isolation.MEET_TIMEOUT)
+    assert not connector.thread.is_alive()
     assert api.connectors._failed_stops == {}
     assert key not in api.connectors.connections
     assert connector.retired and connector._observers == {}
@@ -223,3 +234,80 @@ def test_a_workspace_delete_stops_its_own_connectors_whose_stop_raised(env):
     assert calls.loop_stops == 2 and calls.disconnects == 1
     assert other_stops == []
     assert api.connectors._failed_stops == {other_key: [other]}
+
+
+def test_a_later_stop_that_returns_forgets_a_failed_one(fresh, monkeypatch):
+    """Alice deletes her connection while its start is connecting: the
+    delete's stop raises, the start's own stop when it returns succeeds, and
+    the connector is no longer kept."""
+    api = fresh
+    isolation._loop_until_disconnected(monkeypatch)
+    pool = isolation.QueuedPool()
+    monkeypatch.setattr(api.connectors, "_connection_pool", pool)
+    connecting, connect = threading.Event(), threading.Event()
+    counted_connect = isolation.FakeMQTTClient.connect
+
+    def slow_connect(client, *args):
+        connecting.set()
+        assert connect.wait(timeout=isolation.MEET_TIMEOUT)
+        counted_connect(client, *args)
+
+    isolation._post(
+        api, "alice", "/kg/connection", isolation._mqtt_connection("alice.invalid")
+    )
+    key = isolation._key(api, "alice", CONNECTION)
+    connector = api.connectors.connections[key]
+    monkeypatch.setattr(isolation.FakeMQTTClient, "connect", slow_connect)
+    start = threading.Thread(target=pool.drain, daemon=True)
+    start.start()
+    assert connecting.wait(timeout=isolation.MEET_TIMEOUT)
+    calls = _failing_once(connector)
+
+    isolation._delete(api, "alice", CONNECTION)
+    assert api.connectors._failed_stops == {key: [connector]}
+
+    connect.set()
+    start.join(timeout=isolation.MEET_TIMEOUT)
+    assert not start.is_alive()
+    assert calls.disconnects == 1
+    assert api.connectors._failed_stops == {}
+
+
+def test_the_shutdown_waits_for_a_retry_under_way_and_tries_again(fresh):
+    """A refresh is stopping a kept connector again when the app shuts down;
+    that stop raises once more after the shutdown's own retry has begun. The
+    shutdown waits for it and calls the connector's stop a third time."""
+    api = fresh
+    key = isolation._key(api, "alice", CONNECTION)
+    stopping, release = threading.Event(), threading.Event()
+    stops = []
+
+    class Kept:
+        uri = CONNECTION
+
+        def stop(self, **kwargs):
+            stops.append(kwargs)
+            if len(stops) == 1:
+                stopping.set()
+                assert release.wait(timeout=isolation.MEET_TIMEOUT)
+                raise RuntimeError("stop failed")
+
+    kept = Kept()
+    api.connectors._failed_stops[key] = [kept]
+    retry = threading.Thread(
+        target=api.connectors.retry_failed_stops, args=(key[0],), daemon=True
+    )
+    retry.start()
+    assert stopping.wait(timeout=isolation.MEET_TIMEOUT)
+    shutdown = threading.Thread(target=api.connectors.stop_all_connectors, daemon=True)
+    shutdown.start()
+    shutdown.join(timeout=0.2)
+    assert shutdown.is_alive()  # waiting for the retry under way
+    assert len(stops) == 1
+
+    release.set()
+    retry.join(timeout=isolation.MEET_TIMEOUT)
+    shutdown.join(timeout=isolation.MEET_TIMEOUT)
+    assert not shutdown.is_alive()
+    assert len(stops) == 2
+    assert api.connectors._failed_stops == {}

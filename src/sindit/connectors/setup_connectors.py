@@ -2,6 +2,7 @@ import contextlib
 import contextvars
 import logging
 import threading
+import time
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 
 from sindit.knowledge_graph.graph_model import (
@@ -173,8 +174,16 @@ def _retire(runtime) -> None:
 # still run, and nothing else refers to them. They write no status and are
 # never attached again; ``retry_failed_stops`` calls their ``stop`` again at
 # the next refresh of their workspace, at its delete and at the app's
-# shutdown, and forgets each once its stop returns.
+# shutdown. Each is forgotten once a stop of it returns, a retry's or any
+# other teardown's (``_stop_quietly``).
 _failed_stops: dict[tuple[str, str], list[Connector]] = {}
+# The kept connectors (by ``id``) whose stop a retry is calling now; they stay
+# listed meanwhile. ``_retry_ended`` is notified when such a call ends.
+_retrying: set[int] = set()
+_retry_ended = threading.Condition(_registry_lock)
+# Seconds the shutdown's retry waits for retries already under way (a
+# startup loading's or a refresh's) to end, so it can try those that failed.
+SHUTDOWN_RETRY_WAIT = 10
 
 
 def _keep_failed_stop(key: tuple[str, str], connector: Connector) -> None:
@@ -184,10 +193,22 @@ def _keep_failed_stop(key: tuple[str, str], connector: Connector) -> None:
             kept.append(connector)
 
 
+def _forget_failed_stop(key: tuple[str, str], connector: Connector) -> None:
+    """Forget ``connector`` (only that instance) as kept under ``key``."""
+    with _registry_lock:
+        kept = _failed_stops.get(key)
+        if kept is None:
+            return
+        kept[:] = [other for other in kept if other is not connector]
+        if not kept:
+            del _failed_stops[key]
+
+
 def _stop_quietly(key: tuple[str, str], connector) -> None:
     """Stop ``connector``, no longer registered under ``key`` (or about to
-    be taken out); one whose stop raises is kept for another try
-    (``retry_failed_stops``)."""
+    be taken out). One whose stop raises is kept for another try
+    (``retry_failed_stops``); one whose stop returns is forgotten, also when
+    an earlier stop of it had raised."""
     try:
         connector.stop(no_update_connection_status=True)
     except Exception as e:
@@ -198,39 +219,67 @@ def _stop_quietly(key: tuple[str, str], connector) -> None:
             level=logging.WARNING,
         )
         _keep_failed_stop(key, connector)
+    else:
+        _forget_failed_stop(key, connector)
 
 
-def retry_failed_stops(graph_uri: str | None = None) -> None:
+def retry_failed_stops(graph_uri: str | None = None, wait: float = 0) -> None:
     """Call ``stop`` again on the connectors of workspace ``graph_uri``
     (every workspace's when None) whose stop raised (B12.2): one whose stop
-    returns is forgotten, one whose stop raises again is kept. One that is
-    registered again (a start that ended while the app shut down) belongs to
-    the registry and is only forgotten here. Never raises."""
-    with _registry_lock:
-        taken = [
-            (key, _failed_stops.pop(key))
-            for key in list(_failed_stops)
+    returns is forgotten, one whose stop raises again stays kept. A connector
+    another retry is stopping now is left to it; with ``wait``, that retry
+    is waited for up to ``wait`` seconds first, so those it could not stop
+    are tried here too (the shutdown). One registered again under its key
+    (a start that ended while the app shut down) belongs to the registry and
+    is only forgotten here. Never raises; the registry lock is not held
+    during a stop."""
+
+    def under_way():
+        return any(
+            id(connector) in _retrying
+            for key, kept in _failed_stops.items()
             if graph_uri is None or key[0] == graph_uri
+            for connector in kept
+        )
+
+    with _registry_lock:
+        deadline = time.monotonic() + wait
+        while wait and under_way():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _retry_ended.wait(remaining)
+        taken = [
+            (key, connector)
+            for key, kept in _failed_stops.items()
+            if graph_uri is None or key[0] == graph_uri
+            for connector in kept
+            if id(connector) not in _retrying
         ]
-    for key, kept in taken:
-        for connector in kept:
+        _retrying.update(id(connector) for _, connector in taken)
+    for key, connector in taken:
+        try:
             with _registry_lock:
-                if connections.get(key) is connector:
-                    continue
-            try:
+                registered = connections.get(key) is connector
+            if not registered:
                 connector.stop(no_update_connection_status=True)
-            except Exception as e:  # noqa: BLE001
-                log_error(
-                    "Connector %s did not stop again",
-                    e,
-                    node_ref(connector.uri),
-                    level=logging.DEBUG,
-                )
-                _keep_failed_stop(key, connector)
-            else:
+        except Exception as e:  # noqa: BLE001
+            log_error(
+                "Connector %s did not stop again",
+                e,
+                node_ref(connector.uri),
+                level=logging.DEBUG,
+            )
+        else:
+            _forget_failed_stop(key, connector)
+            if not registered:
                 logger.info(
                     "Connector %s stopped on another try", node_ref(connector.uri)
                 )
+        finally:
+            with _registry_lock:
+                _retrying.discard(id(connector))
+                _retry_ended.notify_all()
 
 
 # Set by the app's shutdown, cleared by its startup (B7.3): no connector
@@ -272,8 +321,8 @@ def stop_all_connectors() -> None:
                 _retire_connector(key, connector)
             except Exception as e:  # noqa: BLE001
                 log_error("Could not stop connector %s", e, node_ref(connector.uri))
-    # Also those whose stop raised before (B12.2).
-    retry_failed_stops()
+    # Also those whose stop raised before (B12.2), after retries under way.
+    retry_failed_stops(wait=SHUTDOWN_RETRY_WAIT)
 
 
 def stop_workspace_connectors(graph_uri: str) -> None:
