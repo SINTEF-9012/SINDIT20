@@ -3,7 +3,7 @@
 ## Project Overview
 SINDIT (SINTEF Digital Twin) is a Python-based digital twin framework developed by SINTEF. It provides a semantic knowledge graph backend for managing digital twin assets, their properties, and connections to various data sources. The framework exposes a REST API for interacting with the knowledge graph and supports real-time data streaming from IoT devices and databases.
 
-**Version:** 2.4.0
+**Version:** 2.4.1
 **Python:** 3.11 - 3.12
 **License:** MIT
 **Repository:** https://github.com/SINTEF-9012/SINDIT20
@@ -93,7 +93,8 @@ sindit/
 │   │   │   ├── config.cfg
 │   │   │   ├── dev_environment_backend.env
 │   │   │   └── docker_environment_backend.env
-│   │   ├── run_sindit.py            # Application entry point
+│   │   ├── run_sindit.py            # Application entry point (`serve()`; a checkout or the image)
+│   │   ├── cli.py                   # The package's command `sindit` (B11.1)
 │   │   ├── initialize_kg_connectors.py
 │   │   ├── initialize_vault.py
 │   │   └── initialize_authentication.py
@@ -110,7 +111,8 @@ sindit/
 ├── scripts/check-compose-config.sh  # Renders every Compose option (CI job compose-config)
 ├── setup.sh                         # One-command Docker setup (B9.2): .env, Vault, start, first user
 ├── Dockerfile
-├── pyproject.toml                   # Project and dependency configuration (uv)
+├── pyproject.toml                   # Project and dependency configuration (uv); what the package ships
+├── README.pypi.md                   # The package's PyPI page (absolute links)
 └── .gitlab-ci.yml                   # CI/CD pipeline
 ```
 
@@ -190,7 +192,7 @@ All endpoints require OAuth2 authentication token.
 - `POST /kg/node` - Update a node (PATCH-style). If it changes the stored value of a setting of a connection, property, AI deployment or AI inference property (any key but `label`, descriptions, `propertyName`, `propertySemanticID`, `propertyUnit`, values, status: `_DESCRIPTIVE_KEYS` in `kg_endpoints.py`; `update_node(changed_keys=...)` reports what changed), the node's runtime is rebuilt from the stored node in the caller's workspace, as its create endpoint does (BE-18; an AI node's invoker with `update_deployment_invoker`/`update_inference_property_node`, `replace=True`, `reload=True`, owner's vault, a deployment's properties attached to its new invoker, B6.6; a rebuild that failed after the write is done by the next update of the node, also an unchanged one: `_unrefreshed`); a changed S3 object reference clears the old URL in the same graph update (`clear_when_changed`). Nested nodes in the body are not refreshed. An MQTT property without a topic gets no runtime; a topic filter no attached property uses any more is unsubscribed
 - `DELETE /kg/node` - Delete by URI. An asset (`assetProperties`) or `PropertyCollection` (`collectionProperties`) takes the named properties of a known class it lists, directly or through inline (blank-node) collections at any depth, that no other node of the workspace refers to (`SINDITKGConnector.properties_owned_by`: links and relationships from `referrers`, links from blank nodes and inline AI properties' `inputMapping`s from `inline_links`, named AI `inputMapping`s from `input_mapping_users`; a dataspace's published list and a relationship with another end deleted with it don't count; nodes that only refer to each other go together), each with its own cleanup, and the inline property collections reached that way (`InlineLinks.deleted_with`); other blank nodes stay as they are. All dataspace lists are read once, then every node's runtime is stopped and its offer withdrawn, then one update request deletes everything (`delete_with_owned`: marks the inline nodes with a mark of its own, unmarks those something staying refers to, deletes the named nodes and the marked ones), then the runtimes are stopped again, also when it fails; a failed delete is finished by a retry (BE-72, decision 10)
 - `DELETE /kg/relationship` - Deletes relationships only: 404 for a URI without a class, 422 for a node of another class (`SINDITKGConnector.stored_classes`) or an invalid URI; `SINDITKGConnector.delete_relationship` deletes the relationship's triples and the triples referring to it, only while it has a relationship class (`delete_relationship.sparql`). A relationship has no runtime and is never published, so it has no other cleanup (BE-34)
-- `GET /kg/stream` - A stream of JSON chunks (not SSE), one per new value of a streaming, timeseries or AI inference property
+- `GET /kg/stream` - A stream of JSON chunks (not SSE), one per new value of a streaming, timeseries or AI inference property. It ends when the server begins to shut down (`api/shutdown.py`, marked by `run_sindit.Server`, which `serve()` runs with `run_server`), also during a GraphDB read (`call_unless_shutting_down`: a daemon thread, not waited for; at most `STREAM_READ_LIMIT` reads at once, a slot freed when its read returns); one still running `STALLED_STREAM_GRACE` seconds later (a client that stopped reading) is cut (`StreamUntilShutdown`), and the server drops the connections of streams that ended during the shutdown, cut or finished, while their buffered data are not taken (by the peer address `KeepPeer`, the outermost middleware, keeps before proxy headers; other connections are left alone). uvicorn waits for open responses before the app's shutdown handlers run, so Ctrl+C or SIGTERM with a stream open waited for ever (B11.2)
 - `GET /kg/advanced_search_node` - Search with filters
 - The node routes (`/kg/node`, `/kg/nodes`, `/kg/nodes_by_type`, advanced search) answer with one union of every node class, `AnyNode` in `kg_endpoints.py`; a class added to `NodeURIClassMapping` goes there too
 
@@ -231,6 +233,9 @@ bash graphdb_start.sh
 # query templates and config.cfg are found from the package folder)
 uv run --no-sync python src/sindit/run_sindit.py
 ```
+
+### The Python package (B11.1, decisions 59-61)
+`pip install sindit` installs the command `sindit` (`[project.scripts]`, `sindit/cli.py`): it fills in defaults for the settings `run_sindit.py` requires (API on `127.0.0.1:9017`, GraphDB at `localhost:7200`, repository `SINDIT`, empty GraphDB credentials, Keycloak realm and client `sindit`, `LOG_LEVEL=INFO`) where the environment has none, puts `USER_PATH`, `WORKSPACE_PATH` and `FSVAULT_PATH` into the data folder (`--data-dir` or `SINDIT_DATA_DIR`, created 0700, refused if another user owns it or group or others can write to it; relative paths from it; refuses to start without one unless all three are absolute), and calls `run_sindit.serve()`; it never loads `dev_environment_backend.env` (`run_sindit.py` loads it only when run as a script: `load_checkout_settings`). The package's long description is `README.pypi.md`. `[tool.hatch.build]` `include` is an allow-list (hatchling reads only the top-level `.gitignore`, and local data can sit anywhere in `src/sindit`): `*.py`, the query templates, `connectors/README.md` and, of `environment_and_configuration`, `config.cfg`, the two env templates and `user.example.json`; a new kind of packaged file goes there and into the test's allow-list. No tests, no `src/sindit/docs`. `src/tests/test_package_contents.py` builds both with `uv build` from a copy with local data files added and checks the file lists against an allow-list. The API's version falls back to the installed package's metadata when there is no `pyproject.toml`. Nothing is uploaded from CI (docs/install.md, "The Python package (PyPI)").
 
 ### Running with Docker
 ```bash
@@ -333,7 +338,7 @@ Placeholders are filled with `fill_template()` from `knowledge_graph/sparql_valu
 CI and the Docker image install the versions in `uv.lock` (`uv sync --locked`, which fails when the lock does not match `pyproject.toml`; run `uv lock` after changing either). uv itself is pinned to one version in the `Dockerfile` and in `.locked-install` in `.gitlab-ci.yml` (decision 29); upgrade both together. Tag pipelines run `pytest` before the image builds (BE-67).
 
 Stages:
-1. `test` - pytest, coverage, shellcheck (`setup.sh` and `scripts/*.sh`, image `koalaman/shellcheck-alpine` pinned; MRs and branches, not tags: no image contains the scripts; B9.7)
+1. `test` - pytest, coverage, shellcheck (`setup.sh` and `scripts/*.sh`, image `koalaman/shellcheck-alpine` pinned; MRs and branches, not tags: no image contains the scripts; B9.7), `newest-dependencies` (the `slow` test `test_newest_dependencies.py`: the built wheel installed with the newest versions `pyproject.toml` allows, as pip does, started, signed in to, stopped by SIGINT and SIGTERM without a traceback; not tags; B11.2)
 2. `build` - Docker images (sindit, sindit-graphdb, sindit-keycloak), push to GitHub mirror
 
 ## Common Tasks

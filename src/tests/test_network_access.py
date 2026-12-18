@@ -334,15 +334,16 @@ def test_a_proxy_entry_that_is_not_an_address_stops_the_start(entry):
 
 
 def test_run_sindit_leaves_uvicorns_own_proxy_headers_off():
-    """uvicorn.run would also read the headers from FORWARDED_ALLOW_IPS
-    (default 127.0.0.1), outside TRUSTED_PROXIES."""
+    """uvicorn would also read the headers from FORWARDED_ALLOW_IPS (default
+    127.0.0.1), outside TRUSTED_PROXIES. The server's settings are given to
+    ``uvicorn.Config`` (``uvicorn.run`` before B11.2)."""
     tree = ast.parse(RUN_SINDIT.read_text())
     calls = [
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "run"
+        and node.func.attr in ("run", "Config")
         and isinstance(node.func.value, ast.Name)
         and node.func.value.id == "uvicorn"
     ]

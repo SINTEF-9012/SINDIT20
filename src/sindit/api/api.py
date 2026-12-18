@@ -1,8 +1,10 @@
 import tomllib
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import fastapi
 
+from sindit.api import shutdown
 from sindit.api.errors import install_error_handlers
 from sindit.api.network_access import install_from_environment
 from sindit.util.environment_and_configuration import (
@@ -78,6 +80,12 @@ def get_version_from_pyproject():
     except Exception as e:
         print(f"Failed to read version from pyproject.toml: {e}")
 
+    # The installed package (the command sindit) has no pyproject.toml.
+    try:
+        return version("sindit")
+    except PackageNotFoundError:
+        pass
+
     # Fallback to configuration
     return get_configuration(ConfigGroups.GENERIC, "sindit_version")
 
@@ -108,6 +116,15 @@ install_error_handlers(app)
 # CORS_ALLOWED_ORIGINS; both default to none (BE-70). Added after the error
 # handlers, so error answers get CORS headers too.
 install_from_environment(app)
+
+# A server started again in the same process (tests) serves streams again;
+# run_sindit.serve marks the shutdown when uvicorn begins it (B11.2).
+app.router.add_event_handler("startup", shutdown.reset)
+
+# The peer address of each request, before proxy headers replace it, for the
+# shutdown to drop the connections of stalled streams it cut (B11.2). Added
+# last, so it is the outermost middleware.
+app.add_middleware(shutdown.KeepPeer)
 
 # uvicorn's access log keeps the path, without the query string (B8.4); set
 # here too, so it holds however this app is served.

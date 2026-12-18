@@ -1,8 +1,5 @@
-import asyncio
 from typing import Union, List
 from fastapi import HTTPException, Depends, Query
-from fastapi.responses import StreamingResponse
-from fastapi.concurrency import run_in_threadpool
 from sindit.api.authentication_endpoints import (
     RequestWorkspace,
     User,
@@ -12,6 +9,7 @@ from sindit.api.authentication_endpoints import (
 from sindit.api.create_only import Overwrite, node_exists_error
 from sindit.api.errors import api_error
 from sindit.api.paging import Depth, Limit
+from sindit.api import shutdown
 from sindit.api.workspace_writes import one_write_per_workspace
 from sindit.initialize_kg_connectors import sindit_kg_connector
 from sindit.ai_inference.setup_ai_inference import (
@@ -839,16 +837,21 @@ async def get_streaming_property(
     refresh_rate: int = 5,
 ):
     """Yield ``node_uri`` from ``kg`` (the requesting workspace's graph, BE-01)
-    each time its value timestamp changes."""
+    each time its value timestamp changes, until the client leaves or the
+    server shuts down (``api/shutdown.py``: the server waits for the response
+    to end before it stops, B11.2)."""
     if refresh_rate < 1:
         refresh_rate = 1
 
     pre_timestamp = None
 
-    while True:
-        # A GraphDB query blocks: run it in the thread pool, not on the
-        # event loop that serves every other request (BE-24).
-        node = await run_in_threadpool(kg.load_node_by_uri, node_uri)
+    while not shutdown.begun():
+        # A GraphDB query blocks: run it in a thread, not on the
+        # event loop that serves every other request (BE-24); not waited for
+        # once the server shuts down (B11.2).
+        node = await shutdown.call_unless_shutting_down(kg.load_node_by_uri, node_uri)
+        if node is shutdown.SHUTTING_DOWN:
+            return
 
         cur_timestamp = node.propertyValueTimestamp
 
@@ -856,7 +859,8 @@ async def get_streaming_property(
             yield node.model_dump_json(indent=4) + "\n"
             pre_timestamp = cur_timestamp
 
-        await asyncio.sleep(refresh_rate)
+        if await shutdown.wait_unless_shutting_down(refresh_rate):
+            return
 
 
 # Properties whose value a background runtime updates (BE-61).
@@ -879,9 +883,10 @@ def stream_property(
     streaming new data to the client in real time.
 
     **Important**: The client must handle this continuous stream of data, as the
-    loop will not terminate unless the connection is closed by the client or a
-    server error occurs. Each new chunk of data is sent whenever the node's
-    `propertyValueTimestamp` is updated.
+    loop will not terminate unless the connection is closed by the client, a
+    server error occurs or the server shuts down (the response then ends; one
+    whose client stops reading is cut a few seconds later). Each new chunk of
+    data is sent whenever the node's `propertyValueTimestamp` is updated.
 
     Parameters:
     - node_uri (str): The URI of the node to stream. Must refer to a
@@ -919,7 +924,7 @@ def stream_property(
             )
 
         # If the pre-check passes, then start the streaming response
-        return StreamingResponse(
+        return shutdown.StreamUntilShutdown(
             get_streaming_property(
                 kg=workspace.kg, node_uri=node_uri, refresh_rate=refresh_rate
             ),

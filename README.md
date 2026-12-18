@@ -22,7 +22,7 @@ With Docker (Compose 2.20 or later; on Windows in WSL 2) and git:
    ```bash
    ./setup.sh
    ```
-3. Open the URL it prints, `http://localhost:5173`, and sign in with that user: click *Sign in* at the top right to open the sign-in form (in frontend releases up to 0.4.1, which the frontend's main branch has until release 0.4.2, click the round avatar *U* there instead). Keycloak's account page (*Manage Account*, to change the password) asks for the username and password again: it has a sign-in of its own.
+3. Open the URL it prints, `http://localhost:5173`, and sign in with that user: click *Sign in* at the top right to open the sign-in form. Keycloak's account page (*Manage Account*, to change the password) asks for the username and password again: it has a sign-in of its own.
 
 `./setup.sh stop`, `start`, `status` and `reset` manage it later; [D1](docs/install.md#d1-everything-with-keycloak) has the details and the same steps without the script. Some data to try: [Load demo data](docs/install.md#load-demo-data).
 
@@ -39,7 +39,7 @@ The quick start is D1. Every option has numbered steps in [docs/install.md](docs
 | [D6 Frontend only, in Docker](docs/install.md#d6-frontend-only-in-docker) | the frontend in Docker, from its own checkout | the backend's | a frontend against a backend its container reaches (a server, L1 or L2 on this machine; not D4 on this machine, whose API port is on the loopback) |
 | [L1 Everything local, without Keycloak](docs/install.md#l1-everything-local-without-keycloak) | GraphDB from its distribution, backend (uv) and frontend (npm), no Docker | accounts file | no Docker available |
 | [L2 Everything local, with your own Keycloak](docs/install.md#l2-everything-local-with-your-own-keycloak) | as L1; Keycloak elsewhere | your Keycloak | no Docker, with Keycloak |
-| [Python package (PyPI)](docs/install.md#the-python-package-pypi) | not supported | – | never: the package on PyPI is old; install from source |
+| [Python package (PyPI)](docs/install.md#the-python-package-pypi): `pip install 'sindit>=2.4.1'`, then `sindit` | the backend from PyPI in a virtual environment; GraphDB from its distribution or Docker; frontend (npm) from its checkout | accounts file or your Keycloak | the backend without a checkout of this repository |
 
 ## Development
 Install the dependency versions pinned in `uv.lock`, with the test tools (the Docker image and CI install the same, with `uv sync --locked`, and fail when `uv.lock` does not match `pyproject.toml`), and run the tests that need no services:
